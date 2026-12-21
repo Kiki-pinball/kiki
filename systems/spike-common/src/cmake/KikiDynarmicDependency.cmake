@@ -1,11 +1,18 @@
-set(KIKI_DYNARMIC_SUBMODULES
-  externals/fmt externals/mcl externals/robin-map
-  externals/xbyak externals/zycore externals/zydis)
+set(KIKI_DYNARMIC_SUBMODULES externals/fmt externals/mcl externals/robin-map externals/xbyak externals/zycore externals/zydis)
+set(_kiki_dynarmic_target_arch "${CMAKE_SYSTEM_PROCESSOR}")
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+  list(GET CMAKE_OSX_ARCHITECTURES 0 _kiki_dynarmic_target_arch)
+endif()
+set(_kiki_dynarmic_active_submodules ${KIKI_DYNARMIC_SUBMODULES})
+if(_kiki_dynarmic_target_arch MATCHES "^(aarch64|arm64|ARM64)$")
+  set(_kiki_dynarmic_active_submodules externals/fmt externals/mcl externals/robin-map externals/oaknut)
+endif()
+unset(_kiki_dynarmic_target_arch)
 FetchContent_Declare(
   dynarmic
   GIT_REPOSITORY https://github.com/Kiki-pinball/dynarmic.git
   GIT_TAG ${KIKI_DYNARMIC_COMMIT}
-  GIT_SUBMODULES ${KIKI_DYNARMIC_SUBMODULES}
+  GIT_SUBMODULES ${_kiki_dynarmic_active_submodules}
   # Third-party headers must not trip Kiki's -Werror backend flags.
   SYSTEM)
 
@@ -28,11 +35,11 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Check supplied dependency trees before evaluating any of their CMake code.
 set(verified_export FALSE)
 if(FETCHCONTENT_SOURCE_DIR_DYNARMIC AND NOT EXISTS "${FETCHCONTENT_SOURCE_DIR_DYNARMIC}/.git")
-  if(NOT KIKI_DYNARMIC_EXPECTED_LOCAL_COMMIT STREQUAL "a5566d60f5f71982cf2d4b7a265f2d62bc2429fa")
+  if(NOT KIKI_DYNARMIC_EXPECTED_LOCAL_COMMIT STREQUAL "c46734c341471234e2f247e6153b27e6b2f4769b")
     message(FATAL_ERROR "No matching exported CPU source pin")
   endif()
   execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/verify_tree.py"
-    "${FETCHCONTENT_SOURCE_DIR_DYNARMIC}" 779493e5cb98ff763631773dd4c0ba26c8c4c13392c8db48ace1cd21a85bbcc1
+    "${FETCHCONTENT_SOURCE_DIR_DYNARMIC}" 3d63d032a3cbd3eae8b242c997f6175a95a3c116aef8b11ab9883df315f7f2f0
     COMMAND_ERROR_IS_FATAL ANY)
   set(KIKI_DYNARMIC_ACTUAL "${KIKI_DYNARMIC_EXPECTED_LOCAL_COMMIT}")
   set(verified_export TRUE)
@@ -54,9 +61,9 @@ function(verify_cpu_git dynarmic_SOURCE_DIR)
     endif()
     # A missing submodule may leave git status clean. Require every gitlink.
     execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${dynarmic_SOURCE_DIR}"
-        submodule status -- ${KIKI_DYNARMIC_SUBMODULES}
+        submodule status -- ${_kiki_dynarmic_active_submodules}
       OUTPUT_VARIABLE state COMMAND_ERROR_IS_FATAL ANY)
-    foreach(module IN LISTS KIKI_DYNARMIC_SUBMODULES)
+    foreach(module IN LISTS _kiki_dynarmic_active_submodules)
       if(NOT state MATCHES "(^|\n) [0-9a-f]+ ${module}([ \n]|$)")
         message(FATAL_ERROR "Dynarmic submodule ${module} missing or changed.")
       endif()
@@ -74,7 +81,7 @@ endif()
 # Link the engine into the runtime without installing its SDK or static archives.
 set_property(DIRECTORY "${dynarmic_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 install(FILES "${dynarmic_SOURCE_DIR}/LICENSE.txt" DESTINATION licenses/dynarmic)
-foreach(module IN LISTS KIKI_DYNARMIC_SUBMODULES)
+foreach(module IN LISTS _kiki_dynarmic_active_submodules)
   get_filename_component(dependency "${module}" NAME)
   set(notice LICENSE)
   if(dependency STREQUAL "xbyak")
@@ -83,6 +90,7 @@ foreach(module IN LISTS KIKI_DYNARMIC_SUBMODULES)
   install(FILES "${dynarmic_SOURCE_DIR}/${module}/${notice}"
     DESTINATION "licenses/dynarmic/${dependency}")
 endforeach()
+unset(_kiki_dynarmic_active_submodules)
 # Stage consumers compare the resolved pin and actual frontend set before
 # reading notices or copying any runtime variant.
 set(KIKI_DYNARMIC_REVISION "${KIKI_DYNARMIC_ACTUAL}" CACHE INTERNAL "Resolved CPU source revision" FORCE)

@@ -22,6 +22,8 @@
 #  include <sys/mman.h>
 #endif
 
+#include <dynarmic/common/map_jit_arena.h>
+#include <dynarmic/common/spin_lock.h>
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/A32/config.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -380,12 +382,136 @@ int test_exclusive_monitor_multi_word(void)
     return 0;
 }
 
+int test_map_jit_range_allocator(void)
+{
+    /* Verify macOS shared MAP_JIT range suballocator logic (16 KiB alignment,
+     * splitting, coalescing across both neighbors, reuse, and exhaustion). */
+    constexpr size_t kPage16k = 16384u;
+    constexpr size_t kArena = 256u * kPage16k; /* 4 MiB test arena */
+    Dynarmic::Common::MapJitRangeAllocator alloc{kArena};
+
+    /* 4 KiB request (e.g. SpinLock) rounds up to 16 KiB host page. */
+    auto a = alloc.Allocate(4096u, kPage16k);
+    CHECK(a.has_value() && a->offset == 0u && a->size == kPage16k);
+
+    auto b = alloc.Allocate(100u * kPage16k, kPage16k);
+    auto c = alloc.Allocate(100u * kPage16k, kPage16k);
+    CHECK(b.has_value() && b->offset == kPage16k && b->size == 100u * kPage16k);
+    CHECK(c.has_value() && c->offset == 101u * kPage16k && c->size == 100u * kPage16k);
+    CHECK(alloc.UsedBytes() == 201u * kPage16k);
+
+    /* Request exceeding remaining 55 pages must fail cleanly without corrupting state. */
+    CHECK(!alloc.Allocate(56u * kPage16k, kPage16k).has_value());
+
+    /* Free a, then c, then b -> must coalesce all three + tail back into 1 full free range! */
+    alloc.Free(a->offset, a->size);
+    CHECK(alloc.FreeBlockCount() == 2u);
+    alloc.Free(c->offset, c->size);
+    CHECK(alloc.FreeBlockCount() == 2u); /* c coalesced with tail */
+    alloc.Free(b->offset, b->size);
+    CHECK(alloc.UsedBytes() == 0u);
+    CHECK(alloc.FreeBlockCount() == 1u);
+
+    /* Full arena allocation now succeeds again. */
+    auto full = alloc.Allocate(kArena, kPage16k);
+    CHECK(full.has_value() && full->offset == 0u && full->size == kArena);
+    CHECK(alloc.FreeBlockCount() == 0u);
+    alloc.Free(full->offset, full->size);
+    CHECK(alloc.FreeBlockCount() == 1u);
+    return 0;
+}
+
+int test_dual_simultaneous_jit_instances(void)
+{
+    /* Exercise two live A32::Jit instances alongside Dynarmic::SpinLock in the
+     * same process (validating single-MAP_JIT shared arena behavior under
+     * Apple Hardened Runtime on both macOS ARM64 and macOS Intel). */
+    Dynarmic::SpinLock spin_lock;
+    spin_lock.Lock();
+    spin_lock.Unlock();
+
+    HostPage code_a;
+    HostPage code_b;
+    CHECK(code_a.alloc_rw());
+    CHECK(code_b.alloc_rw());
+    const u32 prog_a[2] = { 0xe3a0002au, 0xef000000u }; /* mov r0, #42 ; svc #0 */
+    const u32 prog_b[2] = { 0xe3a00063u, 0xef000000u }; /* mov r0, #99 ; svc #0 */
+    std::memcpy(code_a.ptr, prog_a, sizeof(prog_a));
+    std::memcpy(code_b.ptr, prog_b, sizeof(prog_b));
+
+    struct SimpleCb final : public A32::UserCallbacks {
+        u8 *code = nullptr;
+        A32::Jit *jit = nullptr;
+        std::optional<u32> MemoryReadCode(A32::VAddr v) override {
+            if (v < 0x10000u || v + 4u > 0x11000u) return std::nullopt;
+            u32 w = 0;
+            std::memcpy(&w, code + (v - 0x10000u), sizeof(w));
+            return w;
+        }
+        u8 MemoryRead8(A32::VAddr) override { return 0; }
+        u16 MemoryRead16(A32::VAddr) override { return 0; }
+        u32 MemoryRead32(A32::VAddr) override { return 0; }
+        u64 MemoryRead64(A32::VAddr) override { return 0; }
+        void MemoryWrite8(A32::VAddr, u8) override {}
+        void MemoryWrite16(A32::VAddr, u16) override {}
+        void MemoryWrite32(A32::VAddr, u32) override {}
+        void MemoryWrite64(A32::VAddr, u64) override {}
+        void InterpreterFallback(A32::VAddr, size_t) override { jit->HaltExecution(); }
+        void CallSVC(u32) override { jit->HaltExecution(); }
+        void ExceptionRaised(A32::VAddr, A32::Exception) override { jit->HaltExecution(); }
+        void AddTicks(u64) override {}
+        u64 GetTicksRemaining() override { return 1000; }
+    };
+
+    SimpleCb cb_a;
+    SimpleCb cb_b;
+    cb_a.code = code_a.ptr;
+    cb_b.code = code_b.ptr;
+
+    A32::UserConfig cfg_a{};
+    cfg_a.callbacks = &cb_a;
+    cfg_a.code_cache_size = 4u * 1024u * 1024u;
+    A32::UserConfig cfg_b{};
+    cfg_b.callbacks = &cb_b;
+    cfg_b.code_cache_size = 4u * 1024u * 1024u;
+
+    A32::Jit jit_a{cfg_a};
+    A32::Jit jit_b{cfg_b};
+    cb_a.jit = &jit_a;
+    cb_b.jit = &jit_b;
+
+    jit_a.SetCpsr(0x10);
+    jit_a.Regs()[15] = 0x10000u;
+    jit_b.SetCpsr(0x10);
+    jit_b.Regs()[15] = 0x10000u;
+    jit_a.Run();
+    jit_b.Run();
+    CHECK(jit_a.Regs()[0] == 42u);
+    CHECK(jit_b.Regs()[0] == 99u);
+
+    jit_a.ClearCache();
+    jit_b.ClearCache();
+    jit_a.Reset();
+    jit_b.Reset();
+    jit_a.SetCpsr(0x10);
+    jit_a.Regs()[15] = 0x10000u;
+    jit_b.SetCpsr(0x10);
+    jit_b.Regs()[15] = 0x10000u;
+    jit_a.Run();
+    jit_b.Run();
+    CHECK(jit_a.Regs()[0] == 42u);
+    CHECK(jit_b.Regs()[0] == 99u);
+    return 0;
+}
+
 } // namespace
 
 int main(void)
 {
     if (test_tagged_page_table_and_ordered_ro() != 0 ||
-        test_exclusive_monitor_multi_word() != 0) {
+        test_exclusive_monitor_multi_word() != 0 ||
+        test_map_jit_range_allocator() != 0 ||
+        test_dual_simultaneous_jit_instances() != 0) {
         std::fprintf(stderr, "DYNARMIC MEMORY CONTRACT FAIL\n");
         return 1;
     }

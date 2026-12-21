@@ -39,10 +39,9 @@ case "$(uname -s)-$(uname -m)" in
     py=python
     ;;
   Linux-x86_64) platform=linux-x64; py=python3 ;;
-  Linux-aarch64|Darwin-arm64)
-    echo "The full Dynarmic runtime requires x86-64. ARM64 supports CPU diagnostics only." >&2
-    exit 2
-    ;;
+  Linux-aarch64) platform=linux-arm64; py=python3 ;;
+  Darwin-arm64) platform=macos-arm64; py=python3 ;;
+  Darwin-x86_64) platform=macos-x64; py=python3 ;;
   *) echo "Unsupported host architecture." >&2; exit 2 ;;
 esac
 runtime_build="$out/runtime"
@@ -71,6 +70,12 @@ if [[ "$platform" == windows-* ]]; then
     tar --occurrence=1 -xf - -C "$runtime_build" --strip-components=2 "$cef/Release/libEGL.dll" "$cef/Release/libGLESv2.dll"
 fi
 ctest --test-dir "$runtime_build" --no-tests=error --output-on-failure
+
+if [[ "$platform" == macos-* ]]; then
+  # The pinned SDK inventory uses the POSIX .so spelling while keeping the
+  # Mach-O install name and bytes unchanged.
+  cp "$runtime_build/kiki_runtime.dylib" "$runtime_build/kiki_runtime.so"
+fi
 
 stage=(--build "$runtime_build" --output "$sdk")
 [[ "$mode" == local ]] && stage+=(--local)

@@ -6,19 +6,18 @@
 # Entries with fixed names: documented options, internal results and the
 # FFmpeg build's own settings and tool lookups.
 set(KIKI_PUBLIC_CACHE_KEYS
-  KIKI_ENABLE_DYNARMIC KIKI_ENABLE_FFMPEG_MEDIA KIKI_REQUIRE_FULL_RUNTIME
+  KIKI_ENABLE_DYNARMIC KIKI_ENABLE_FFMPEG_MEDIA KIKI_ENABLE_LINUX_MEDIA_VAAPI KIKI_REQUIRE_FULL_RUNTIME
   KIKI_ANGLE_RUNTIME_DIR KIKI_ANGLE_LICENSE_DIR
   KIKI_BUILD_ID KIKI_DYNARMIC_REVISION KIKI_ENGINE_ROOT KIKI_TARGET_X86_64
   KIKI_FFMPEG_BUILD_ROOT KIKI_FFMPEG_JOBS KIKI_FFMPEG_MAKE KIKI_FFMPEG_REUSE_INSTALL KIKI_FFMPEG_SHELL)
-# The one generated family: the pkg-config probe for the FFmpeg headers
-# (pkg_check_modules(KIKI_FFMPEG_HEADERS ...)) on Linux.
-set(KIKI_PUBLIC_CACHE_PREFIXES KIKI_FFMPEG_HEADERS_)
+# Generated families: the pkg-config probes for Linux FFmpeg headers and optional libva/libdrm.
+set(KIKI_PUBLIC_CACHE_PREFIXES KIKI_FFMPEG_HEADERS_ KIKI_LIBVA_)
 # Composition hooks that only another composition root may set.
 set(KIKI_PUBLIC_CACHE_HOOKS KIKI_ADAPTER_HOOK)
 # Projects whose <name>_SOURCE_DIR the public configure writes: the root and
 # the pinned CPU recompiler with its dependencies. Another project's source,
 # such as an extra decoder, means another composition.
-set(KIKI_PUBLIC_CACHE_PROJECTS Kiki dynarmic FMT mcl tsl-robin-map xbyak Zycore Zydis)
+set(KIKI_PUBLIC_CACHE_PROJECTS Kiki dynarmic FMT mcl tsl-robin-map xbyak Zycore Zydis oaknut)
 
 # Sets <out> to an error message for one cache entry, or to "" if accepted.
 function(kiki_public_cache_error out key value)

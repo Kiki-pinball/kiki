@@ -14,7 +14,7 @@ sys.path.insert(0, str(HOME / "tools"))
 import stage_sdk
 
 VERSION = "8.0.1"
-DYNARMIC = "a5566d60f5f71982cf2d4b7a265f2d62bc2429fa"
+DYNARMIC = "c46734c341471234e2f247e6153b27e6b2f4769b"
 BUILD_ID = "ab" * 32
 EXPECTED = {
     "generated/identity.txt", "generated/kiki_host_catalog.h", "generated/kiki_profile_manifest_ids.inc",
@@ -240,6 +240,21 @@ class StageSdkTest(unittest.TestCase):
         cache = self.build/"CMakeCache.txt"
         write(cache, cache.read_text().replace("public-A32-" + DYNARMIC, "public-A32-" + "0" * 40))
         self.assertRaises(ValueError, self.stage)
+
+    def test_arm64_oaknut_sdk_staging(self):
+        for name in ("kiki_runtime.dll", "libkiki_runtime.dll.a"):
+            (self.build/name).unlink()
+        write(self.build/"kiki_runtime.so")
+        deps = self.root/"deps"
+        write(deps/"oaknut"/"LICENSE", "oaknut\n")
+        cache_lines = [line for line in (self.build/"CMakeCache.txt").read_text().splitlines()
+                       if not any(line.startswith(k + "_SOURCE_DIR:") for k, _, _ in stage_sdk.CPU_NOTICES_X86)]
+        cache_lines.append(f"oaknut_SOURCE_DIR:STATIC={(deps/'oaknut').as_posix()}")
+        write(self.build/"CMakeCache.txt", "\n".join(cache_lines) + "\n")
+        sdk = self.stage()
+        self.assertTrue((sdk/"kiki_runtime.so").is_file())
+        self.assertTrue((sdk/"notices/DYNARMIC-OAKNUT-LICENSE.txt").is_file())
+        self.assertFalse((sdk/"notices/DYNARMIC-XBYAK-COPYRIGHT.txt").exists())
 
     def test_identity_hook_uses_own_checkout(self):
         text = (HOME/"CMakeLists.txt").read_text()

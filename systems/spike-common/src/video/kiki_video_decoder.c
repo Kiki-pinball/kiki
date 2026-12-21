@@ -257,6 +257,7 @@ typedef struct kiki_media_slot {
 	FILE *spool;
 	kiki_video_media_t *media;
 	uint8_t d3d11_counted;
+	uint8_t last_published_native;
 	/* Protected by manager->lock so rejection checks are atomic with
 	 * publish_owned_frame_locked and scale without a fixed-size table limit. */
 	int native_failed;
@@ -4055,12 +4056,12 @@ kiki_video_status_t kiki_video_manager_set_graphics_device(
 	if (kind == KIKI_VIDEO_GRAPHICS_DEVICE_D3D11) {
 		return KIKI_VIDEO_STATUS_BACKEND_UNAVAILABLE;
 	}
-#if !defined(KIKI_HAVE_FFMPEG_VAAPI)
+#if !defined(KIKI_HAVE_FFMPEG_VAAPI) && !defined(KIKI_HAVE_MEDIA_VAAPI)
 	if (kind == KIKI_VIDEO_GRAPHICS_DEVICE_DRM_RENDER_NODE) {
 		return KIKI_VIDEO_STATUS_BACKEND_UNAVAILABLE;
 	}
 #endif
-#if !defined(KIKI_HAVE_VIDEOTOOLBOX)
+#if !defined(KIKI_HAVE_VIDEOTOOLBOX) && !defined(KIKI_HAVE_MEDIA_VIDEOTOOLBOX)
 	if (kind == KIKI_VIDEO_GRAPHICS_DEVICE_IOSURFACE) {
 		return KIKI_VIDEO_STATUS_BACKEND_UNAVAILABLE;
 	}
@@ -4266,10 +4267,14 @@ kiki_video_status_t kiki_video_manager_start(kiki_video_manager_t *manager)
 	else if (manager->graphics_device_kind == KIKI_VIDEO_GRAPHICS_DEVICE_D3D11)
 		manager->selected_backend = native_reference_requested
 			? KIKI_VIDEO_BACKEND_MEDIA_FOUNDATION_D3D11 : KIKI_VIDEO_BACKEND_FFMPEG_D3D11;
+#if defined(KIKI_HAVE_FFMPEG_VAAPI)
 	else if (manager->graphics_device_kind == KIKI_VIDEO_GRAPHICS_DEVICE_DRM_RENDER_NODE)
 		manager->selected_backend = KIKI_VIDEO_BACKEND_FFMPEG_VAAPI;
+#endif
+#if defined(KIKI_HAVE_VIDEOTOOLBOX)
 	else if (manager->graphics_device_kind == KIKI_VIDEO_GRAPHICS_DEVICE_IOSURFACE)
 		manager->selected_backend = KIKI_VIDEO_BACKEND_VIDEOTOOLBOX;
+#endif
 #if defined(KIKI_TEST_OPENH264_REFERENCE)
 	if (openh264_reference_requested)
 		manager->selected_backend = KIKI_VIDEO_BACKEND_OPENH264;
@@ -5325,7 +5330,8 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 			if (slot->spool && !slot->media &&
 			    slot->received == slot->length) {
 				FILE *file = slot->spool; slot->spool = NULL;
-				void *d3d11_device = NULL;
+				void *hw_device = NULL;
+				char *render_node_copy = NULL;
 				host_mutex_lock(&manager->lock);
 				slot->native_failed = 0;
 				host_mutex_unlock(&manager->lock);
@@ -5335,18 +5341,37 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 					host_mutex_lock(&manager->lock);
 					if (manager->graphics_device_kind == KIKI_VIDEO_GRAPHICS_DEVICE_D3D11 &&
 					    manager->graphics_device) {
-						d3d11_device = manager->graphics_device;
-						kiki_video_mf_device_retain(d3d11_device);
+						hw_device = manager->graphics_device;
+						kiki_video_mf_device_retain(hw_device);
 					}
+					host_mutex_unlock(&manager->lock);
+				}
+#elif defined(KIKI_HAVE_MEDIA_VAAPI)
+				if (!media_software_override_enabled()) {
+					host_mutex_lock(&manager->lock);
+					if (manager->graphics_device_kind == KIKI_VIDEO_GRAPHICS_DEVICE_DRM_RENDER_NODE &&
+					    manager->graphics_device) {
+						render_node_copy = strdup((const char *)manager->graphics_device);
+						hw_device = render_node_copy;
+					}
+					host_mutex_unlock(&manager->lock);
+				}
+#elif defined(KIKI_HAVE_MEDIA_VIDEOTOOLBOX)
+				if (!media_software_override_enabled()) {
+					host_mutex_lock(&manager->lock);
+					if (manager->graphics_device_kind == KIKI_VIDEO_GRAPHICS_DEVICE_IOSURFACE)
+						hw_device = (void *)(uintptr_t)1u;
 					host_mutex_unlock(&manager->lock);
 				}
 #endif
 				slot->media = kiki_video_media_open_file_extent_with_device(
-					file, NULL, d3d11_device);
+					file, NULL, hw_device);
 #if defined(_WIN32)
-				kiki_video_mf_device_release(d3d11_device);
+				kiki_video_mf_device_release(hw_device);
 #endif
+				free(render_node_copy);
 				if (slot->media) {
+					slot->last_published_native = 0;
 					slot->d3d11_counted =
 						kiki_video_media_using_d3d11(slot->media) ? 1u : 0u;
 					host_mutex_lock(&manager->lock);
@@ -5363,7 +5388,8 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 			break;
 		case KIKI_MEDIA_OPEN_FD: {
 			if (!created || !input || !*input) break;
-			void *d3d11_device = NULL;
+			void *hw_device = NULL;
+			char *render_node_copy = NULL;
 			host_mutex_lock(&manager->lock);
 			slot->native_failed = 0;
 			host_mutex_unlock(&manager->lock);
@@ -5373,19 +5399,38 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 				host_mutex_lock(&manager->lock);
 				if (manager->graphics_device_kind == KIKI_VIDEO_GRAPHICS_DEVICE_D3D11 &&
 				    manager->graphics_device) {
-					d3d11_device = manager->graphics_device;
-					kiki_video_mf_device_retain(d3d11_device);
+					hw_device = manager->graphics_device;
+					kiki_video_mf_device_retain(hw_device);
 				}
+				host_mutex_unlock(&manager->lock);
+			}
+#elif defined(KIKI_HAVE_MEDIA_VAAPI)
+			if (!media_software_override_enabled()) {
+				host_mutex_lock(&manager->lock);
+				if (manager->graphics_device_kind == KIKI_VIDEO_GRAPHICS_DEVICE_DRM_RENDER_NODE &&
+				    manager->graphics_device) {
+					render_node_copy = strdup((const char *)manager->graphics_device);
+					hw_device = render_node_copy;
+				}
+				host_mutex_unlock(&manager->lock);
+			}
+#elif defined(KIKI_HAVE_MEDIA_VIDEOTOOLBOX)
+			if (!media_software_override_enabled()) {
+				host_mutex_lock(&manager->lock);
+				if (manager->graphics_device_kind == KIKI_VIDEO_GRAPHICS_DEVICE_IOSURFACE)
+					hw_device = (void *)(uintptr_t)1u;
 				host_mutex_unlock(&manager->lock);
 			}
 #endif
 			slot->media = kiki_video_media_open_file_extent_with_device(
-				*input, input_extent, d3d11_device);
+				*input, input_extent, hw_device);
 #if defined(_WIN32)
-			kiki_video_mf_device_release(d3d11_device);
+			kiki_video_mf_device_release(hw_device);
 #endif
+			free(render_node_copy);
 			*input = NULL;
 			if (slot->media) {
+				slot->last_published_native = 0;
 				slot->d3d11_counted =
 					kiki_video_media_using_d3d11(slot->media) ? 1u : 0u;
 				host_mutex_lock(&manager->lock);
@@ -5400,7 +5445,10 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 		}
 		case KIKI_MEDIA_SEEK:
 			info.status = kiki_video_media_seek(slot->media, request.value);
-			if (!info.status) clear_stream_frames(manager, request.cookie);
+			if (!info.status) {
+				slot->last_published_native = 0;
+				clear_stream_frames(manager, request.cookie);
+			}
 			break;
 		case KIKI_MEDIA_NEXT: {
 			kiki_video_media_rgba_allocator_t allocator = {
@@ -5415,8 +5463,11 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 				if (!native_failed)
 					native_failed = stream_has_native_failure(manager, request.cookie);
 				if (slot->media && native_failed &&
-				    kiki_video_media_using_d3d11(slot->media)) {
-					int sw_rc = kiki_video_media_disable_hardware(slot->media);
+				    kiki_video_media_using_hardware(slot->media)) {
+					int sw_rc = slot->last_published_native
+						? kiki_video_media_disable_hardware_replay_last(slot->media)
+						: kiki_video_media_disable_hardware(slot->media);
+					slot->last_published_native = 0;
 					if (slot->d3d11_counted && !kiki_video_media_using_d3d11(slot->media)) {
 						slot->d3d11_counted = 0;
 						host_mutex_lock(&manager->lock);
@@ -5449,13 +5500,17 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 				 * under manager->lock so a concurrent rejection cannot race
 				 * publish_owned_frame_locked(). */
 				host_mutex_lock(&manager->lock);
-				if (frame.d3d11_texture && slot->native_failed) {
+				if ((frame.d3d11_texture || frame.native_frame) && slot->native_failed) {
 					host_mutex_unlock(&manager->lock);
-					if (frame.discard_d3d11 && frame.d3d11_owner)
-						frame.discard_d3d11(frame.d3d11_owner);
-					else if (frame.release_d3d11)
-						frame.release_d3d11(
-							frame.d3d11_owner ? frame.d3d11_owner : frame.d3d11_texture);
+					if (frame.d3d11_texture) {
+						if (frame.discard_d3d11 && frame.d3d11_owner)
+							frame.discard_d3d11(frame.d3d11_owner);
+						else if (frame.release_d3d11)
+							frame.release_d3d11(
+								frame.d3d11_owner ? frame.d3d11_owner : frame.d3d11_texture);
+					}
+					if (frame.native_frame && frame.release_native_frame)
+						frame.release_native_frame(frame.native_frame);
 					memset(&frame, 0, sizeof(frame));
 					continue;
 				}
@@ -5478,6 +5533,19 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 					incoming.token = 0;
 					incoming.timestamp_ns = pts_ns;
 					status = publish_owned_frame_locked(manager, &incoming);
+				} else if (frame.native_frame) {
+					kiki_video_frame_slot_t incoming;
+					memset(&incoming, 0, sizeof(incoming));
+					incoming.native_handle = frame.native_frame;
+					incoming.release_native = frame.release_native_frame;
+					incoming.frame_kind = (kiki_video_frame_kind_t)frame.native_frame_kind;
+					incoming.storage_bytes = frame.storage_bytes;
+					incoming.width = frame.width;
+					incoming.height = frame.height;
+					incoming.stream_cookie = request.cookie;
+					incoming.token = 0;
+					incoming.timestamp_ns = pts_ns;
+					status = publish_owned_frame_locked(manager, &incoming);
 				} else {
 					status = publish_owned_strided_rgba_locked(
 						manager, request.cookie, 0, pts_ns,
@@ -5490,8 +5558,11 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 					acquire_frame_locked(manager, &acquire, &frame_response);
 				}
 				host_mutex_unlock(&manager->lock);
-				if (frame_response.status == KIKI_VIDEO_FRAME_RESPONSE_READY)
+				if (frame_response.status == KIKI_VIDEO_FRAME_RESPONSE_READY) {
+					slot->last_published_native =
+						(frame.d3d11_texture || frame.native_frame) ? 1u : 0u;
 					kiki_video_media_commit_pts(slot->media, frame.pts_ns);
+				}
 				break;
 			}
 			break;
@@ -5505,6 +5576,7 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 				host_mutex_unlock(&manager->lock);
 			}
 			slot->d3d11_counted = 0;
+			slot->last_published_native = 0;
 			host_mutex_lock(&manager->lock);
 			slot->native_failed = 0;
 			host_mutex_unlock(&manager->lock);

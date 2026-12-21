@@ -176,7 +176,7 @@ class Signer(unittest.TestCase):
                 release.public_key(gadget, {"repositories": {"kiki-gadget": head}}, out)
 
     def test_host_abi_is_read_from_the_generator(self):
-        self.assertEqual(release.host_abi(), 3)
+        self.assertEqual(release.host_abi(), 4)
         with tempfile.TemporaryDirectory() as temp:
             generator = Path(temp) / "runtime/src/host_api/generate_catalog.py"
             generator.parent.mkdir(parents=True)

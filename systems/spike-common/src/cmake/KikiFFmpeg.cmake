@@ -56,10 +56,34 @@ if(MINGW AND CMAKE_C_COMPILER_LAUNCHER)
 endif()
 
 set(KIKI_FFMPEG_PLATFORM_ARGS)
+set(KIKI_FFMPEG_HAS_VAAPI FALSE)
+set(KIKI_FFMPEG_HAS_VIDEOTOOLBOX FALSE)
 if(WIN32)
   # Both entries are required for FFmpeg's modern AV_PIX_FMT_D3D11 device path.
   list(APPEND KIKI_FFMPEG_PLATFORM_ARGS --enable-d3d11va
     --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2)
+elseif(APPLE)
+  list(APPEND KIKI_FFMPEG_PLATFORM_ARGS --enable-videotoolbox
+    --enable-hwaccel=h264_videotoolbox,hevc_videotoolbox)
+  set(KIKI_FFMPEG_HAS_VIDEOTOOLBOX TRUE)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Opt-in so portable release runtimes do not acquire a load-time DT_NEEDED
+  # dependency on libva/libva-drm/libdrm on systems without VA-API installed.
+  option(KIKI_ENABLE_LINUX_MEDIA_VAAPI
+    "Link libva/libdrm into static FFmpeg for Linux direct-media VA-API decode" OFF)
+  if(KIKI_ENABLE_LINUX_MEDIA_VAAPI)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+      pkg_check_modules(KIKI_LIBVA QUIET libva libva-drm libdrm)
+    endif()
+    if(KIKI_LIBVA_FOUND)
+      # Both --enable-vaapi and --enable-libdrm are required under --disable-autodetect
+      # so FFmpeg compiles CONFIG_LIBDRM and AV_PIX_FMT_DRM_PRIME export.
+      list(APPEND KIKI_FFMPEG_PLATFORM_ARGS --enable-vaapi --enable-libdrm
+        --enable-hwaccel=h264_vaapi,hevc_vaapi,vp8_vaapi,vp9_vaapi)
+      set(KIKI_FFMPEG_HAS_VAAPI TRUE)
+    endif()
+  endif()
 endif()
 set(KIKI_FFMPEG_LIB_PREFIX lib)
 set(KIKI_FFMPEG_LIB_SUFFIX .a)
@@ -246,6 +270,17 @@ if(WIN32)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(kiki_ffmpeg_static INTERFACE Threads::Threads m)
+  if(KIKI_FFMPEG_HAS_VAAPI)
+    target_link_libraries(kiki_ffmpeg_static INTERFACE ${KIKI_LIBVA_LINK_LIBRARIES})
+  endif()
+  if(KIKI_FFMPEG_HAS_VIDEOTOOLBOX)
+    target_link_libraries(kiki_ffmpeg_static INTERFACE
+      "-framework VideoToolbox"
+      "-framework CoreMedia"
+      "-framework CoreVideo"
+      "-framework CoreFoundation"
+      "-framework IOSurface")
+  endif()
 endif()
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
   execute_process(COMMAND "${CMAKE_C_COMPILER}" -print-file-name=libatomic.a

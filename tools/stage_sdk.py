@@ -20,15 +20,21 @@ HEADERS = ("include/kiki/kiki_runtime.h", "include/kiki/kiki_game_formats.h", "h
 LICENSES = ("LICENSING.md", "THIRD_PARTY_COMPONENTS.md")
 CHECK = "cmake/KikiSdk.cmake"
 # Notices of the configured Dynarmic sources: cache key, source notice, staged name.
-CPU_NOTICES = (
+CPU_NOTICES_COMMON = (
     ("dynarmic", "LICENSE.txt", "DYNARMIC-LICENSE.txt"),
     ("FMT", "LICENSE", "DYNARMIC-FMT-LICENSE.txt"),
     ("mcl", "LICENSE", "DYNARMIC-MCL-LICENSE.txt"),
     ("tsl-robin-map", "LICENSE", "DYNARMIC-ROBIN-MAP-LICENSE.txt"),
+)
+CPU_NOTICES_X86 = (
     ("xbyak", "COPYRIGHT", "DYNARMIC-XBYAK-COPYRIGHT.txt"),
     ("Zycore", "LICENSE", "DYNARMIC-ZYCORE-LICENSE.txt"),
     ("Zydis", "LICENSE", "DYNARMIC-ZYDIS-LICENSE.txt"),
 )
+CPU_NOTICES_ARM64 = (
+    ("oaknut", "LICENSE", "DYNARMIC-OAKNUT-LICENSE.txt"),
+)
+CPU_NOTICES = CPU_NOTICES_COMMON + CPU_NOTICES_X86
 FFMPEG_HEADERS = ("libavcodec/avcodec.h", "libavcodec/packet.h", "libavcodec/version_major.h",
                   "libavutil/avutil.h", "libavutil/frame.h", "libavutil/pixfmt.h", "libavutil/mem.h",
                   "libavutil/version.h", "libavutil/ffversion.h")
@@ -110,8 +116,17 @@ def cpu_notices(values, selector, notices):
     if selector == "A32" and any((re.match(r"KIKI_(ENABLE_)?DYNARMIC_", key) and key != "KIKI_DYNARMIC_REVISION")
                                  or key == "WebP_SOURCE_DIR" for key in values):
         raise ValueError("Unexpected CPU or decoder options in A32 build")
+    selected = list(CPU_NOTICES_COMMON)
+    has_x86 = any(values.get(key + "_SOURCE_DIR") for key, _, _ in CPU_NOTICES_X86)
+    has_arm64 = any(values.get(key + "_SOURCE_DIR") for key, _, _ in CPU_NOTICES_ARM64)
+    if not has_x86 and not has_arm64:
+        raise ValueError("Enabled Dynarmic has no backend architecture source notices")
+    if has_x86:
+        selected.extend(CPU_NOTICES_X86)
+    if has_arm64:
+        selected.extend(CPU_NOTICES_ARM64)
     inventory = {}
-    for key, notice, name in CPU_NOTICES:
+    for key, notice, name in selected:
         source = Path(values.get(key + "_SOURCE_DIR", "")) / notice
         if not values.get(key + "_SOURCE_DIR") or not regular(source):
             raise ValueError("Enabled Dynarmic has no producing source notice for " + key)

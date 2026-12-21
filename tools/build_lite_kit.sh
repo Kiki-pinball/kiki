@@ -37,7 +37,7 @@ PY
 revision=$(python3 -B "$home/tools/runtime_revision.py" --repo "$home")
 mkdir -p "$out"
 common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON)
-if [[ $target == linux-x64 ]]; then
+if [[ $target == linux-* ]]; then
   runtime_build="$home/build/runtime"
   sdk="$home/build/sdk"
   bash "$home/build.sh"
@@ -53,21 +53,22 @@ else
   git -C "$work/dynarmic" remote add origin https://github.com/Kiki-pinball/dynarmic.git
   git -C "$work/dynarmic" fetch --depth 1 origin "$cpu"
   git -C "$work/dynarmic" checkout --detach "$cpu"
-  deps=(fmt mcl robin-map xbyak zycore zydis)
-  if [[ $arch == arm64 ]]; then deps+=(oaknut); fi
+  deps=(fmt mcl robin-map)
+  if [[ $arch == arm64 ]]; then
+    deps+=(oaknut)
+  else
+    deps+=(xbyak zycore zydis)
+  fi
   git -C "$work/dynarmic" submodule update --init --jobs 4 -- "${deps[@]/#/externals/}"
-  # Both SDKs carry the pinned CPU notices, including x86-only dependencies.
-  ext="$work/dynarmic/externals"
   cmake -S "$home" -B "$work/runtime" "${common[@]}" \
-    -DFETCHCONTENT_SOURCE_DIR_DYNARMIC="$work/dynarmic" -DKIKI_FFMPEG_JOBS=3 \
-    -Dxbyak_SOURCE_DIR="$ext/xbyak" -DZycore_SOURCE_DIR="$ext/zycore" -DZydis_SOURCE_DIR="$ext/zydis"
-  cmake --build "$work/runtime" --target kiki_runtime host_session --parallel 3
-  ctest --test-dir "$work/runtime" -R '^host_session$' --no-tests=error --output-on-failure
-  # The SDK inventory uses the POSIX .so spelling. Keep the Mach-O install
-  # name and bytes unchanged, and restore the .dylib spelling in the package.
+    -DFETCHCONTENT_SOURCE_DIR_DYNARMIC="$work/dynarmic" -DKIKI_FFMPEG_JOBS=3
+  cmake --build "$work/runtime" --parallel 3
+  ctest --test-dir "$work/runtime" --no-tests=error --output-on-failure
   runtime="$work/runtime/kiki_runtime.dylib"
   lipo "$runtime" -verify_arch "$arch"
   otool -D "$runtime" | grep -Fx '@rpath/kiki_runtime.dylib'
+  # The pinned SDK inventory uses the POSIX .so spelling. Keep the Mach-O
+  # install name and bytes unchanged, and restore the .dylib spelling in the package.
   cp "$runtime" "$work/runtime/kiki_runtime.so"
   python3 -B "$home/tools/stage_sdk.py" --build "$work/runtime" --output "$sdk"
   cmp "$runtime" "$sdk/kiki_runtime.so"
@@ -127,16 +128,51 @@ else
   mkdir -p "$pair/assets"
   cp "$work/plugin/stage/kiki-plugin.so" "$pair/kiki-plugin.dylib"
   cp "$runtime" "$pair/"
+  if [[ -n "${KIKI_MACOS_ANGLE_DIR:-}" ]]; then
+    for angle_lib in libEGL.dylib libGLESv2.dylib; do
+      cp "$KIKI_MACOS_ANGLE_DIR/$angle_lib" "$pair/$angle_lib"
+      lipo "$pair/$angle_lib" -verify_arch "$arch"
+    done
+  fi
   cp "$plugin/assets/kikicontroller.vbs" "$pair/assets/"
   cp "$plugin/VPX_VERSION" "$pair/"
   printf 'public\n' > "$pair/KIKI_CHANNEL"
   sed '/^\[libraries\]/,$d' "$plugin/src/plugin.cfg" > "$pair/plugin.cfg"
   printf '[libraries]\nmacos.%s = "kiki-plugin.dylib"\n' "${target#macos-}" >> "$pair/plugin.cfg"
   install_name_tool -add_rpath '@loader_path' "$pair/kiki-plugin.dylib"
-  for item in "$pair"/*.dylib "$app"; do
-    codesign --force --sign - "$item"
-    codesign --verify --strict --deep "$item"
-  done
+  sign_id="${APPLE_SIGNING_IDENTITY:--}"
+  if [[ "$sign_id" != "-" ]]; then
+    entitlements="$work/kiki-hardened-jit.plist"
+    cat > "$entitlements" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+    for item in "$pair"/*.dylib; do
+      codesign --force --options runtime --timestamp --sign "$sign_id" "$item"
+      codesign --verify --strict "$item"
+    done
+    codesign --force --options runtime --timestamp --entitlements "$entitlements" --sign "$sign_id" "$app"
+    codesign --verify --strict --deep "$app"
+    # Exercise two concurrent JIT instances + SpinLock under the exact same
+    # Developer ID + Hardened Runtime allow-jit entitlements as the shipped app.
+    jit_smoke="$work/jit_smoke_signed"
+    cp "$work/runtime/cpu_dynarmic_memory_contract" "$jit_smoke"
+    codesign --force --options runtime --timestamp --entitlements "$entitlements" --sign "$sign_id" "$jit_smoke"
+    codesign --verify --strict "$jit_smoke"
+    "$jit_smoke"
+    rm -f "$jit_smoke"
+  else
+    for item in "$pair"/*.dylib "$app"; do
+      codesign --force --sign - "$item"
+      codesign --verify --strict --deep "$item"
+    done
+  fi
   exe="$app/Contents/MacOS/kiki-gadget-lite"
   for bin in "$exe" "$pair"/*.dylib; do
     lipo "$bin" -verify_arch "$arch"
@@ -151,7 +187,6 @@ else
   cp "$plugin/licenses/README.md" "$kit/notices/KIKI-VPX-LICENSE-SCOPE.md"
   cp "$plugin/LICENSES.txt" "$kit/notices/KIKI-VPX-LICENSES.txt"
   cp "$plugin/third-party/runtime-libs/$target/VPX-SDK-LICENSE.txt" "$kit/notices/"
-  if [[ $arch == arm64 ]]; then cp "$ext/oaknut/LICENSE"* "$kit/notices/OAKNUT-LICENSE.txt"; fi
 fi
 test "$("$exe" --release-identity)" = "$version public kiki_runtime"
 (cd "$pair"; python3 -c 'import ctypes,sys; ctypes.CDLL("./"+sys.argv[1])' "$player"
@@ -176,9 +211,28 @@ verify_sources
 printf 'Public %s %s\nHome %s\nGadget %s\nPlugin %s\nRuntime %s\n' \
   "$version" "$target" "$RELEASE_COMMIT" "$GADGET" "$PLUGIN" "$revision" > "$kit/BUILD.txt"
 cp "$home/tools/lite-${target%%-*}.txt" "$kit/README.txt"
+if [[ $target == macos-* && -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
+  python3 -B - "$kit/README.txt" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+old = (
+    "Apple has not notarized this build. macOS may warn you or block the app\n"
+    "or VPX plugin. Download only from the official Kiki GitHub release.\n"
+    "If blocked, leave security settings in place and report the message.\n"
+)
+new = (
+    "This build is signed and notarized with Apple Developer ID.\n"
+    "Download only from the official Kiki GitHub release.\n"
+)
+if old in text:
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+PY
+fi
 cd "$work"
 name=${kit##*/}
-if [[ $target == linux-x64 ]]; then
+if [[ $target == linux-* ]]; then
   asset="$name.tar.gz"
   tar -czf "$out/$asset" "$name"
   mkdir unpacked
@@ -187,6 +241,12 @@ if [[ $target == linux-x64 ]]; then
 else
   asset="$name.zip"
   ditto -c -k --norsrc --keepParent "$kit" "$out/$asset"
+  if [[ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
+    xcrun notarytool submit "$out/$asset" --keychain-profile "$APPLE_NOTARY_KEYCHAIN_PROFILE" --wait
+    xcrun stapler staple "$kit/kiki-gadget-lite.app"
+    rm -f "$out/$asset"
+    ditto -c -k --norsrc --keepParent "$kit" "$out/$asset"
+  fi
   ditto -x -k "$out/$asset" unpacked
   codesign --verify --strict --deep "unpacked/$name/kiki-gadget-lite.app"
   extracted="unpacked/$name/kiki-gadget-lite.app/Contents/MacOS/kiki-gadget-lite"

@@ -1029,6 +1029,79 @@ cleanup:
     return result;
 }
 
+/* Verify 4 KiB guest-page granularity within a 16 KiB aligned group (required
+ * on 16 KiB host-page platforms such as Apple Silicon and 16K Linux ARM64):
+ * mixed RO / RW / PROT_NONE / unmapped 4 KiB pages inside one 16 KiB block,
+ * sub-16-KiB protect(), cross-4-KiB-page unaligned loads/stores, and partial
+ * 4 KiB unmap + remap. */
+static int sub_16k_page_granularity_contract(void)
+{
+    int result = 0;
+    kiki_cpu_domain_t *domain = NULL;
+    kiki_cpu_t *cpu = NULL;
+    const uint32_t base16k = 0x80000u; /* 16 KiB aligned: 4 x 4 KiB pages */
+
+    OK(kiki_cpu_domain_create_ex(kiki_cpu_dynarmic_backend(), KIKI_CPU_ARMV7,
+        KIKI_CPU_DOMAIN_SHARED_ADDRESS_SPACE | KIKI_CPU_DOMAIN_ANNOUNCED_CODE_WRITES, &domain));
+    OK(kiki_cpu_create(domain, &cpu));
+    OK(kiki_cpu_map_anonymous(cpu, 0x10000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_EXEC));
+    /* Map 16 KiB as RW, then carve 4 distinct 4 KiB permissions inside it:
+     *   +0x0000: RW
+     *   +0x1000: RO
+     *   +0x2000: PROT_NONE (0)
+     *   +0x3000: unmapped */
+    OK(kiki_cpu_map_anonymous(cpu, base16k, 4u * PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_WRITE));
+    OK(kiki_cpu_protect(cpu, base16k + PAGE_BYTES, PAGE_BYTES, KIKI_CPU_READ));
+    OK(kiki_cpu_protect(cpu, base16k + 2u * PAGE_BYTES, PAGE_BYTES, 0u));
+    OK(kiki_cpu_unmap(cpu, base16k + 3u * PAGE_BYTES, PAGE_BYTES));
+
+    const uint32_t seed0 = UINT32_C(0x11223344);
+    const uint32_t seed1 = UINT32_C(0x55667788);
+    OK(kiki_cpu_write_memory(cpu, base16k + PAGE_BYTES - 2u, &seed0, 2u));
+    OK(kiki_cpu_write_memory(cpu, base16k + PAGE_BYTES, &seed1, sizeof(seed1)));
+
+    /* 0x10000: ldr r0, [r4]
+     * 0x10004: str r1, [r4] */
+    uint32_t ldr_prog[] = {UINT32_C(0xe5940000)};
+    uint32_t str_prog[] = {UINT32_C(0xe5841000)};
+    OK(kiki_cpu_write_memory(cpu, 0x10000, ldr_prog, sizeof(ldr_prog)));
+    OK(kiki_cpu_write_memory(cpu, 0x10010, str_prog, sizeof(str_prog)));
+    const kiki_cpu_run_t run_ldr = {0x10000, 0x10004, 0, 0};
+    const kiki_cpu_run_t run_str = {0x10010, 0x10014, 0, 0};
+
+    /* Cross-4-KiB-page unaligned load spanning RW (+0x0ffe) -> RO (+0x1001) succeeds. */
+    OK(set_gpr(cpu, 4, base16k + PAGE_BYTES - 2u));
+    OK(kiki_cpu_execute(cpu, &run_ldr));
+    CHECK(gpr(cpu, 0) == UINT32_C(0x77883344));
+
+    /* Cross-4-KiB-page unaligned store spanning RW (+0x0ffe) -> RO (+0x1001) faults cleanly. */
+    OK(set_gpr(cpu, 4, base16k + PAGE_BYTES - 2u));
+    OK(set_gpr(cpu, 1, UINT32_C(0xdeadbeef)));
+    CHECK(kiki_cpu_execute(cpu, &run_str) == KIKI_CPU_WRITE_PROTECTED);
+
+    /* PROT_NONE 4 KiB page (+0x2000) faults with READ_PROTECTED; unmapped (+0x3000) faults READ_UNMAPPED. */
+    OK(set_gpr(cpu, 4, base16k + 2u * PAGE_BYTES));
+    CHECK(kiki_cpu_execute(cpu, &run_ldr) == KIKI_CPU_READ_PROTECTED);
+    OK(set_gpr(cpu, 4, base16k + 3u * PAGE_BYTES));
+    CHECK(kiki_cpu_execute(cpu, &run_ldr) == KIKI_CPU_READ_UNMAPPED);
+
+    /* Remap the unmapped 4 KiB slice (+0x3000) as RW and verify store + load works without disturbing +0x2000. */
+    OK(kiki_cpu_map_anonymous(cpu, base16k + 3u * PAGE_BYTES, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_WRITE));
+    OK(set_gpr(cpu, 4, base16k + 3u * PAGE_BYTES));
+    OK(set_gpr(cpu, 1, UINT32_C(0xcafebabe)));
+    OK(kiki_cpu_execute(cpu, &run_str));
+    OK(set_gpr(cpu, 4, base16k + 3u * PAGE_BYTES));
+    OK(kiki_cpu_execute(cpu, &run_ldr));
+    CHECK(gpr(cpu, 0) == UINT32_C(0xcafebabe));
+    OK(set_gpr(cpu, 4, base16k + 2u * PAGE_BYTES));
+    CHECK(kiki_cpu_execute(cpu, &run_ldr) == KIKI_CPU_READ_PROTECTED);
+
+cleanup:
+    kiki_cpu_destroy(cpu);
+    if (domain) (void)kiki_cpu_domain_destroy(domain);
+    return result;
+}
+
 int main(void)
 {
     int failures = domain_flags();
@@ -1041,6 +1114,7 @@ int main(void)
     failures |= direct_ro_page_table_contract();
     failures |= exclusive_monitor_and_announced_strex(false);
     failures |= exclusive_monitor_and_announced_strex(true);
+    failures |= sub_16k_page_granularity_contract();
     if (failures) {
         fprintf(stderr, "ANNOUNCED CODE WRITES FAIL\n");
         return 1;

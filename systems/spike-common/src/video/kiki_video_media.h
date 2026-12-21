@@ -22,8 +22,9 @@ typedef struct kiki_video_media_rgba_allocator {
 } kiki_video_media_rgba_allocator_t;
 
 /* Extended decoded frame for host consumers (e.g. kiki_video_decoder) that can
- * accept either a zero-copy native D3D11 BGRA8 texture or a stride-aligned,
- * caller-owned RGBA8 buffer without an extra full-frame copy. */
+ * accept a zero-copy native surface (D3D11 BGRA8 on Windows, DRM PRIME NV12
+ * DMA-BUF on Linux, BGRA8 IOSurface on macOS) or a stride-aligned, caller-owned
+ * RGBA8 buffer without an extra full-frame copy. */
 typedef struct kiki_video_media_decoded_frame {
 	uint8_t *rgba;
 	uint32_t stride_bytes;
@@ -35,6 +36,9 @@ typedef struct kiki_video_media_decoded_frame {
 	void (*release_d3d11)(void *owner_or_texture);
 	void (*discard_d3d11)(void *owner_or_texture);
 	uint64_t d3d11_surface_id;
+	void *native_frame;
+	void (*release_native_frame)(void *native_frame);
+	uint32_t native_frame_kind;
 	uint32_t storage_bytes;
 	uint32_t width, height;
 	int64_t pts_ns;
@@ -50,16 +54,23 @@ kiki_video_media_t *kiki_video_media_open_file(FILE *file);
  * extent's bytes are read. NULL or an unbounded extent means the whole file. */
 kiki_video_media_t *kiki_video_media_open_file_extent(
 	FILE *file, const kiki_host_fs_extent_t *extent);
-/* Same as kiki_video_media_open_file_extent, optionally enabling D3D11VA
- * hardware decode on Windows when a D3D11 device is supplied. Falls back to
- * software decoding cleanly when hardware decoding is unavailable or unsupported. */
+/* Same as kiki_video_media_open_file_extent, optionally enabling hardware
+ * decode (D3D11VA on Windows with an ID3D11Device*, VA-API on Linux with a DRM
+ * render node path string, or VideoToolbox on macOS with a non-NULL sentinel).
+ * Falls back to software decoding cleanly when unavailable or unsupported. */
 kiki_video_media_t *kiki_video_media_open_file_extent_with_device(
-	FILE *file, const kiki_host_fs_extent_t *extent, void *d3d11_device);
+	FILE *file, const kiki_host_fs_extent_t *extent, void *hw_device);
 /* Non-zero while hardware D3D11 decoding is active on this clip. */
 int kiki_video_media_using_d3d11(const kiki_video_media_t *media);
+/* Non-zero while any hardware backend (D3D11, VA-API, or VideoToolbox) is active. */
+int kiki_video_media_using_hardware(const kiki_video_media_t *media);
 /* Switch an active hardware-decoded clip to software decoding and resume from
  * the current playback position. Safe to call repeatedly (no-op if already SW). */
 int kiki_video_media_disable_hardware(kiki_video_media_t *media);
+/* Same as kiki_video_media_disable_hardware, but replays the most recently
+ * committed frame in software (used when the renderer rejected a native frame
+ * after it was published, so even a 1-frame clip displays in software). */
+int kiki_video_media_disable_hardware_replay_last(kiki_video_media_t *media);
 /* SIMD-aligned RGBA allocation helpers matching FFmpeg's swscale alignment. */
 uint8_t *kiki_video_media_aligned_alloc(size_t bytes);
 void kiki_video_media_aligned_free(void *ptr);
