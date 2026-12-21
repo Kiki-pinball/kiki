@@ -1,0 +1,172 @@
+name: Windows signing rehearsal
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: windows-signing-rehearsal
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: >-
+      github.repository == 'Kiki-pinball/kiki' && !github.event.repository.private &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      github.actor == github.triggering_actor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.main.outputs.commit }}
+      workflow: ${{ steps.main.outputs.workflow }}
+    steps:
+      - name: Require the configured GitHub account ID before checkout
+        shell: bash
+        env:
+          OPERATOR: ${{ vars.KIKI_SIGNING_REHEARSAL_ACTOR_ID }}
+          ACTOR: ${{ github.actor_id }}
+        run: |
+          set -euo pipefail
+          [[ "$OPERATOR" =~ ^[1-9][0-9]*$ && "$ACTOR" == "$OPERATOR" ]] ||
+            { echo 'Signing rehearsal requires the configured operator' >&2; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Bind the dispatch to the current main commit
+        id: main
+        shell: bash
+        env:
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse --verify HEAD)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ && "$commit" == "$DISPATCH_SHA" ]] ||
+            { echo 'main moved. Start a new rehearsal.' >&2; exit 1; }
+          workflow=$(cat .github/workflows/signing-rehearsal.yml .github/workflows/windows-build.yml | sha256sum | cut -d' ' -f1)
+          printf 'commit=%s\nworkflow=%s\n' "$commit" "$workflow" >> "$GITHUB_OUTPUT"
+
+  candidate:
+    needs: gate
+    if: github.run_attempt == '1'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows-build.yml
+    with:
+      commit: ${{ needs.gate.outputs.commit }}
+      workflow: ${{ needs.gate.outputs.workflow }}
+      rebuild: true
+      rehearsal: true
+
+  qualify:
+    needs: [gate, candidate]
+    if: github.run_attempt == '1'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Recheck main after building and run the release validation suite
+        shell: pwsh
+        env:
+          EXPECTED: ${{ needs.gate.outputs.commit }}
+        run: |
+          if ((git rev-parse HEAD) -cne $env:EXPECTED) { throw 'main changed during the build' }
+          python -B -m unittest discover -s tests -p 'test_*.py'
+
+  sign_windows:
+    needs: [gate, candidate, qualify]
+    if: github.run_attempt == '1' && github.actor_id == vars.KIKI_SIGNING_REHEARSAL_ACTOR_ID
+    permissions:
+      id-token: write
+    uses: ./.github/workflows/windows-sign.yml
+    with:
+      rehearsal: true
+      images: ${{ needs.candidate.outputs.images }}
+
+  finalize:
+    needs: [gate, candidate, sign_windows]
+    if: github.run_attempt == '1'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      report: ${{ steps.verify.outputs.report }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.gate.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read the locked Gadget revision
+        run: python -I -B tools/release_lock.py --github-env "$env:GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: Kiki-pinball/kiki-gadget
+          ref: ${{ env.GADGET }}
+          path: gadget
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signing-rehearsal
+          path: handoff
+      - name: Reconstruct, finalize and verify locally on this runner
+        id: verify
+        env:
+          RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}
+          UNSIGNED_SHA256: ${{ needs.candidate.outputs.unsigned }}
+          SIGNED_SHA256: ${{ needs.sign_windows.outputs.signed }}
+          FULL_PROOF: ${{ needs.sign_windows.outputs.full }}
+          LITE_PROOF: ${{ needs.sign_windows.outputs.lite }}
+          PLUGIN_PROOF: ${{ needs.sign_windows.outputs.plugin }}
+          RUNTIME_PROOF: ${{ needs.sign_windows.outputs.runtime }}
+        run: python -B tools/signing_rehearsal.py verify
+
+  report:
+    needs: [gate, candidate, qualify, sign_windows, finalize]
+    if: always() && github.run_attempt == '1' && needs.gate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Record verification or failure, even after a partial handoff
+        id: status
+        env:
+          VERIFIED: ${{ needs.finalize.result }}
+          REPORT: ${{ needs.finalize.outputs.report }}
+        run: |
+          set -euo pipefail
+          if [[ "$VERIFIED" == success && -n "$REPORT" ]]; then
+            printf '%s\n' "$REPORT" > report.json
+            echo 'verified=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '{"rehearsal":true,"verified":false}' > report.json
+          fi
+      # Replace the same run's single temporary artifact without actions:write.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signing-rehearsal
+          path: report.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Read back the remaining run artifacts without a repository token
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: retained
+      - name: Require the report to be the sole retained file
+        run: |
+          set -euo pipefail
+          test "$(find retained -mindepth 1 -maxdepth 1 -printf '%f\n')" = signing-rehearsal
+          test "$(find retained/signing-rehearsal -mindepth 1 -printf '%P\n')" = report.json
+          cmp report.json retained/signing-rehearsal/report.json
+      - name: Require successful verification
+        if: steps.status.outputs.verified != 'true'
+        run: exit 1

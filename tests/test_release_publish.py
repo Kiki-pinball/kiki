@@ -387,6 +387,7 @@ class Publish(unittest.TestCase):
         answers = private if isinstance(private, list) else [private, private]
         args = type("Args", (), dict(tag=TAG, run=77, home=HOME, candidate=self.candidate.folder,
                                      candidate_sha256=sha((self.candidate.folder / "candidate.json").read_bytes()),
+                                     signed_sha256=json.dumps({name: "1" * 64 for name in release.authenticode.FILES}),
                                      signer=self.signer, signer_sha256=signer_sha or sha(b"publisher"),
                                      gadget=self.gadget, work=self.work, key=self.root / "private.bcrypt"))
         self.work.mkdir(exist_ok=True)
@@ -716,6 +717,26 @@ class Publish(unittest.TestCase):
             self.run_publish(github, sign=rejecting)
         self.assertTrue(github.by_tag(TAG)["draft"])
         self.assertNotIn(release.FEED, self.assets(github))
+
+    def test_code_signing_preflight_refuses_moved_and_published_tags(self):
+        github = FakeGitHub(tag_commit="0" * 40)
+        with patch.object(release, "api", side_effect=github.api), \
+                patch.object(release, "published_releases", side_effect=github.list):
+            with self.assertRaisesRegex(ValueError, "no longer points"):
+                release.check_signing(TAG, HOME)
+            github.tag_commit = HOME
+            release.check_signing(TAG, HOME)
+            github.releases.append(dict(id=1, tag_name=TAG, draft=False))
+            with self.assertRaisesRegex(ValueError, "already published"):
+                release.check_signing(TAG, HOME)
+
+    def test_rehearsal_marker_blocks_even_a_matching_candidate_before_upload(self):
+        self.candidate.record["rehearsal"] = True
+        github = FakeGitHub()
+        with self.assertRaisesRegex(ValueError, "rehearsal cannot be published"):
+            self.run_publish(github)
+        self.assertEqual(github.calls, [])
+        self.assertEqual(self.signed, [])
 
     def test_inputs_must_match_the_build_jobs(self):
         with self.assertRaisesRegex(ValueError, "signer job"):

@@ -6,7 +6,7 @@ That workflow runs these steps:
     candidate job:  python -B tools/release.py check-tag --tag TAG --gadget gadget
     signer job:     python -B tools/release.py host-abi
     publish job:    python -B tools/release.py prepare --tag TAG --run RUN --home SHA --work DIR \
-                        --candidate candidate --candidate-sha256 SHA256 \
+                        --candidate candidate --candidate-sha256 SHA256 --signed-sha256 JSON \
                         --signer signer --signer-sha256 SHA256 --gadget gadget
                     python -B tools/release.py sign --work DIR --key PRIVATE.bcrypt
                     python -B tools/release.py finish --work DIR
@@ -34,6 +34,7 @@ import tempfile
 import time
 from zipfile import ZipFile
 
+import authenticode
 from candidate import check_candidate, digest, package_name
 from desktop import APP, LITE_APP, asset_names
 import release_lock
@@ -476,12 +477,23 @@ def check_remote_tag(tag, home):
 STATE = "release-state.json"
 
 
+def check_signing(tag, home):
+    """Refuse a stale or already published tag before requesting code signatures."""
+    check_remote_tag(tag, home)
+    releases = published_releases()
+    release_for(tag, releases)
+    check_channel({"kind": "combined", "gadget_version": tag.removeprefix("v")}, releases)
+
+
 def prepare(args):
     """With the GitHub token, before the key exists: check everything, fill a draft with the binaries."""
     lock = release_lock.load()
     if digest(args.candidate / "candidate.json") != args.candidate_sha256:
-        raise ValueError("Candidate differs from the build job")
-    record, files = check_candidate(args.candidate, str(args.run), args.home)
+        raise ValueError("Candidate differs from the finalization job")
+    record, files = check_candidate(args.candidate, str(args.run), args.home,
+                                    signed_hashes=authenticode.hashes(args.signed_sha256))
+    if "rehearsal" in record:
+        raise ValueError("A signing rehearsal cannot be published")
     # Recomputed here from the tagged commit's own history, not taken from the build job.
     if runtime_revision.revision(HOME, args.home) != record["runtime_revision"]:
         raise ValueError("The candidate's runtime revision is not the one of the tagged commit")
@@ -511,7 +523,7 @@ def prepare(args):
     draft = prepare_draft(args.tag, notes, releases)
     remove_stale_assets(draft, {p.name for p in files} | {FEED})
     upload(args.tag, *files)
-    # A tag moved during the upload fails here, before anything is signed.
+    # A tag moved during the upload fails here, before the feed is signed.
     check_remote_tag(args.tag, args.home)
     metadata = args.work / "package-metadata.json"
     metadata.write_text(json.dumps(package_metadata(record, args.candidate, inputs["minimum_gadget_version"])),
@@ -594,6 +606,9 @@ def main(argv=None):
     step.add_argument("--tag", required=True)
     step.add_argument("--gadget", type=Path, required=True)
     steps.add_parser("host-abi")
+    step = steps.add_parser("check-signing")
+    step.add_argument("--tag", required=True)
+    step.add_argument("--home", required=True)
     step = steps.add_parser("prepare")
     step.add_argument("--tag", required=True)
     step.add_argument("--run", type=int, required=True)
@@ -601,6 +616,7 @@ def main(argv=None):
     step.add_argument("--work", type=Path, required=True)
     step.add_argument("--candidate", type=Path, required=True)
     step.add_argument("--candidate-sha256", required=True)
+    step.add_argument("--signed-sha256", required=True)
     step.add_argument("--signer", type=Path, required=True)
     step.add_argument("--signer-sha256", required=True)
     step.add_argument("--gadget", type=Path, required=True)
@@ -614,6 +630,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.step == "check-tag":
         check_tag(args.tag, args.gadget)
+    elif args.step == "check-signing":
+        check_signing(args.tag, args.home)
     elif args.step == "host-abi":
         value = host_abi()
         write_output("abi", value)

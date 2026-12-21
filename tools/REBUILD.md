@@ -47,8 +47,14 @@ The two relocatable kits in `relink/` contain the exact original object
 files, archives and compiler identity for each DLL. The runtime kit records
 the original link output in `original_dll_sha256`. Match that value to
 `unstripped_sha256` in `kiki/runtime-source.json`. The `files` entry for
-`kiki_runtime.dll` identifies the smaller, stripped DLL in the player ZIP.
-The plugin kit records the shipped `kiki-plugin.dll` directly. Read
+`kiki_runtime.dll` identifies the stripped, signed DLL in the player ZIP.
+The plugin kit records the original unsigned `kiki-plugin.dll` link output.
+Match it to `versions.json` under `authenticode` → `kiki-plugin.dll` →
+`unsigned_sha256`. The runtime's corresponding entry describes the stripped
+image before signing. Each entry also records the original byte length and
+PE checksum for independent verification by `tools/authenticode.py`.
+The shipped DLL hashes are in `kiki/SHA256SUMS`. Local rebuilding and
+relinking require no signing credentials. Read
 `relink/WINDOWS_RELINK.md` for the required MinGW compiler and instructions.
 To substitute a compatible FFmpeg build, use a clean extraction of the kits
 and point both commands to your rebuilt static libraries.

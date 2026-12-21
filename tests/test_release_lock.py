@@ -2,7 +2,10 @@
 import contextlib
 import io
 import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -13,7 +16,124 @@ sys.path.insert(0, str(HOME / "tools"))
 import release_lock
 
 
+def shared_workflow(name):
+    return (HOME / f".github/workflows/windows-{name}.yml").read_text(encoding="utf-8")
+
+
 class ReleaseLockTests(unittest.TestCase):
+    def test_signing_rehearsal_has_no_release_path(self):
+        text = (HOME / ".github/workflows/signing-rehearsal.yml").read_text(encoding="utf-8")
+        self.assertIn("\non:\n  workflow_dispatch:\n\npermissions: {}\n", text)
+        self.assertEqual(re.findall(r"^  (\w+):$", text.split("\njobs:\n")[1], re.M),
+                         ["gate", "candidate", "qualify", "sign_windows", "finalize", "report"])
+        self.assertEqual(re.findall(r"^      ([\w-]+): write$", text, re.M), ["id-token"])
+        self.assertNotIn("secrets", text)
+        self.assertNotIn("KIKI_GOOGLE_CLIENT_JSON", text)
+        self.assertIn("!inputs.rehearsal && vars.KIKI_LIBRARY_HOST || ''", shared_workflow("build"))
+        self.assertIn("!inputs.rehearsal && secrets.KIKI_GOOGLE_CLIENT_JSON || ''", shared_workflow("build"))
+        self.assertEqual(text.count("rehearsal: true"), 2)
+        self.assertIn("needs: [gate, candidate, qualify]", text)
+        self.assertIn("needs: [gate, candidate, sign_windows]", text)
+        self.assertIn("github.ref == 'refs/heads/main'", text)
+        self.assertIn("github.actor == github.triggering_actor", text)
+        self.assertIn("github.repository == 'Kiki-pinball/kiki' && !github.event.repository.private", text)
+        self.assertIn('"$commit" == "$DISPATCH_SHA"', text)
+        self.assertIn("main changed during the build", text)
+        self.assertEqual(text.count("github.run_attempt == '1'"), 6)
+        self.assertIn("if: always() &&", text)
+        self.assertEqual(text.count("actions/upload-artifact@"), 1)
+        self.assertIn("name: signing-rehearsal\n          path: report.json", text)
+        self.assertIn("overwrite: true", text)
+        self.assertIn("steps.status.outputs.verified != 'true'", text)
+        self.assertIn("python -B tools/signing_rehearsal.py verify", text)
+        for item in ("windows-build", "windows-sign"):
+            self.assertIn(f"uses: ./.github/workflows/{item}.yml", text)
+        for workflow in (text, shared_workflow("build"), shared_workflow("sign")):
+            for forbidden in ("contents: write", "actions: write", "KIKI_UPDATE_SIGNING_KEY", "secrets: inherit",
+                              "release.py prepare", "release.py sign", "release.py finish", "gh release",
+                              "gh workflow", "release-signer", "windows-candidate", "publish:"):
+                self.assertNotIn(forbidden, workflow)
+            for action in re.findall(r"uses: (\S+)", workflow):
+                self.assertRegex(action, r"^(?:\./\.github/workflows/windows-(?:build|sign)\.yml|[\w.-]+/[\w./-]+@[a-f0-9]{40})$")
+
+    def test_rehearsal_cleanup_checks_all_artifacts_even_after_failure(self):
+        text = (HOME / ".github/workflows/signing-rehearsal.yml").read_text(encoding="utf-8")
+        report = text.split("\n  report:\n", 1)[1]
+        self.assertIn("if: always() && github.run_attempt == '1' && needs.gate.result == 'success'", report)
+        self.assertIn("permissions: {}", report)
+        self.assertIn("overwrite: true\n          retention-days: 14", report)
+        handoff = shared_workflow("build").split("name: signing-rehearsal\n", 1)[1]
+        self.assertIn("unsigned/\n            to-sign/", handoff)
+        self.assertIn("retention-days: 1\n", handoff)
+        readback = report.split("actions/download-artifact@", 1)[1].split("\n      - name:", 1)[0]
+        self.assertEqual(readback.split("with:\n", 1)[1].strip(), "path: retained")
+        status, check = [block.split("\n      - ", 1)[0] for block in report.split("        run: |\n")[1:]]
+        bash = shutil.which("bash")
+        if not bash or "system32" in bash.lower() or "windowsapps" in bash.lower():
+            self.skipTest("requires Bash")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            retained = root / "retained/signing-rehearsal"
+            retained.mkdir(parents=True)
+            original = root / "report.json"
+            copy = retained / "report.json"
+
+            def run_script(script, **env):
+                return subprocess.run([bash, "-c", "export PATH=/usr/bin:$PATH\n" + script], cwd=root,
+                                      env=dict(os.environ, GITHUB_OUTPUT="outputs", **env), capture_output=True)
+
+            for result in ("failure", "cancelled", "skipped", "success"):
+                data = '{"rehearsal":true,"verified":true}'
+                result_script = run_script(status, VERIFIED=result, REPORT=data)
+                self.assertEqual(result_script.returncode, 0, result_script.stderr)
+                self.assertEqual(json.loads(original.read_bytes()), {"rehearsal": True, "verified": result == "success"})
+                self.assertEqual((root / "outputs").exists(), result == "success")
+                shutil.copyfile(original, copy)
+                self.assertEqual(run_script(check).returncode, 0)
+            copy.write_bytes(b"changed")
+            self.assertNotEqual(run_script(check).returncode, 0)
+            shutil.copyfile(original, copy)
+            for extra in (retained / "unsigned", retained.parent / "other-artifact"):
+                extra.mkdir()
+                self.assertNotEqual(run_script(check).returncode, 0)
+                extra.rmdir()
+
+    def test_shared_windows_workflows_bind_caller_and_mode(self):
+        for text in (shared_workflow("build"), shared_workflow("sign")):
+            self.assertIn("\non:\n  workflow_call:\n", text)
+            self.assertNotIn("\n  workflow_dispatch:", text)
+            self.assertIn("rehearsal:\n        type: boolean\n        default: false", text)
+            guard = text.split("    if: >-\n")[1].split("    runs-on:")[0]
+            self.assertEqual(guard.count("("), guard.count(")"))
+            self.assertIn("github.repository == 'Kiki-pinball/kiki' && github.ref == 'refs/heads/main'", guard)
+            self.assertIn("!inputs.rehearsal && github.workflow_ref == 'Kiki-pinball/kiki/.github/workflows/release.yml@refs/heads/main'", guard)
+            self.assertIn("(inputs.rehearsal && github.workflow_ref == 'Kiki-pinball/kiki/.github/workflows/signing-rehearsal.yml@refs/heads/main'", guard)
+            self.assertIn("github.actor_id == vars.KIKI_SIGNING_REHEARSAL_ACTOR_ID", guard)
+            self.assertIn("github.run_attempt == '1'", guard)
+            for step in text.split("\n      - ")[1:]:
+                if any(token in step for token in ("actions/cache/", "release.py check-tag", "release.py check-signing",
+                                                    "name: windows-signed", "name: windows-to-sign", "name: windows-unsigned")):
+                    self.assertIn("!inputs.rehearsal", step)
+                if "name: signing-rehearsal" in step or "id: proof" in step:
+                    self.assertIn("if: inputs.rehearsal", step)
+        self.assertIn("cache: ${{ !inputs.rehearsal }}", shared_workflow("build"))
+        self.assertIn("retention-days: 1", shared_workflow("build"))
+        self.assertEqual(shared_workflow("sign").count("actions/upload-artifact@"), 1)
+
+    def test_rehearsal_operator_check_fails_closed(self):
+        text = (HOME / ".github/workflows/signing-rehearsal.yml").read_text(encoding="utf-8")
+        self.assertIn("OPERATOR: ${{ vars.KIKI_SIGNING_REHEARSAL_ACTOR_ID }}", text)
+        self.assertIn("ACTOR: ${{ github.actor_id }}", text)
+        gate = text.split("        run: |\n", 1)[1].split("      - uses: actions/checkout@", 1)[0]
+        bash = shutil.which("bash")
+        if not bash or "system32" in bash.lower() or "windowsapps" in bash.lower():
+            self.skipTest("requires Bash")
+        for operator, actor, expected in (("", "", False), ("1", "2", False), ("0", "0", False),
+                                           ("01", "01", False), ("abc", "abc", False), ("123", "123", True)):
+            result = subprocess.run([bash, "-c", gate], capture_output=True,
+                                    env=dict(os.environ, ACTOR=actor, OPERATOR=operator))
+            self.assertEqual(result.returncode == 0, expected, (operator, actor, result.stderr))
+
     def test_next_tag_is_visible_to_existing_clients(self):
         key = release_lock.version_key
         versions = ["1.0.0-" + suffix for suffix in
@@ -72,8 +192,7 @@ class ReleaseLockTests(unittest.TestCase):
             if "inputs." in line:
                 self.assertRegex(line, r"^(run-name: Release \$\{\{ inputs\.tag \}\}|  group: release-\$\{\{ inputs\.tag \}\}"
                                        r"|          TAG: \$\{\{ inputs\.tag \}\}|          EXPECTED: \$\{\{ inputs\.commit \}\}"
-                                       r"|        if: \$\{\{ !inputs\.rebuild \}\}"
-                                       r"|        if: \$\{\{ steps\.sdk\.outputs\.cache-hit != 'true' && !inputs\.rebuild \}\})$")
+                                       r"|      rebuild: \$\{\{ inputs\.rebuild \}\})$")
         gate = workflow.split("\n  gate:\n")[1].split("\n  candidate:\n")[0]
         for line in workflow.splitlines():
             if "inputs.tag" in line or "inputs.commit" in line:
@@ -82,9 +201,14 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertIn("    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    permissions:\n      contents: read\n", gate)
         self.assertNotIn("secrets.", gate)
         self.assertNotIn("python", gate)
-        # It reads one path of the tagged tree with git and runs nothing from it.
-        self.assertEqual([line.strip() for line in gate.splitlines() if "tools/" in line],
-                         ['git cat-file -e "$commit:tools/runtime_revision.py" ||'])
+        # It checks the required tools with git and runs nothing from the tree.
+        checks = [f'git cat-file -e "$commit:tools/{tool}" ||' for tool in
+                  ("runtime_revision.py", "authenticode.py", "verify_authenticode.ps1")]
+        self.assertEqual([line.strip() for line in gate.splitlines() if "tools/" in line], checks)
+        for command in checks:
+            self.assertLess(gate.index('git merge-base --is-ancestor'), gate.index(command))
+            self.assertLess(gate.index(command), gate.index('>> "$GITHUB_OUTPUT"'))
+            self.assertRegex(gate, re.escape(command) + r"\n +\{ echo [^\n]+ >&2; exit 1; \}")
         self.assertNotIn("bash ", gate)
         # The commit is required: a retry names the commit the original push named.
         self.assertIn("      commit:\n        description: The commit the tag must name (40 hex), the one its push named\n"
@@ -92,9 +216,7 @@ class ReleaseLockTests(unittest.TestCase):
         for check in ('[[ "$TAG" =~ ^v[0-9][0-9A-Za-z.-]{0,31}$ ]]', '[[ "$EXPECTED" =~ ^[0-9a-f]{40}$ ]]',
                       'commit=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}")',
                       'if [[ "$commit" != "$EXPECTED" ]]; then',
-                      'git merge-base --is-ancestor "$commit" refs/remotes/origin/main',
-                      # A tag from before this workflow cannot be built by it.
-                      'git cat-file -e "$commit:tools/runtime_revision.py" ||'):
+                      'git merge-base --is-ancestor "$commit" refs/remotes/origin/main'):
             self.assertIn(check, gate)
         self.assertIn("          name: release-gate\n", gate)
         # Every job after it builds the commit it resolved, never the tag name.
@@ -103,10 +225,15 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertEqual(rest.count("          ref: ${{ needs.gate.outputs.commit }}\n"), 4)
         for job in rest.split("\n  signer:\n")[0], rest.split("\n  signer:\n")[1].split("\n  publish:\n")[0]:
             self.assertIn("    needs: gate\n", job)
-        self.assertIn("    needs: [gate, candidate, signer, lite_linux, lite_intel, lite_apple]\n", rest)
+        self.assertIn("    needs: [gate, candidate, signer, sign_windows, finalize, lite_linux, lite_intel, lite_apple]\n", rest)
         self.assertNotIn("KIKI_SHA", workflow)
         self.assertNotIn("config.sh", workflow)
-        build = workflow.split("\n  candidate:\n")[1].split("\n  lite_linux:\n")[0]
+        caller = workflow.split("\n  candidate:\n")[1].split("\n  lite_linux:\n")[0]
+        self.assertIn("uses: ./.github/workflows/windows-build.yml", caller)
+        for field in ("tag", "commit", "workflow"):
+            self.assertIn("      " + field + ": ${{ needs.gate.outputs." + field + " }}", caller)
+        self.assertNotIn("rehearsal:", caller)
+        build = shared_workflow("build")
         read = build.index("tools/release_lock.py --github-env")
         for name, variable, path in (("kiki-vpx-plugin", "PLUGIN", "plugin"), ("kiki-gadget", "GADGET", "gadget")):
             checkout = (f"          repository: Kiki-pinball/{name}\n          ref: ${{{{ env.{variable} }}}}\n"
@@ -120,14 +247,16 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertIn("GIT_CONFIG_KEY_0: core.autocrlf\n          GIT_CONFIG_VALUE_0: 'false'\n", engine)
         self.assertNotIn("repository:", engine)
         # The checked-out commit is the one the gate resolved; check-tag proves it again.
-        self.assertIn("      RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}\n", build)
+        self.assertIn("      RELEASE_COMMIT: ${{ inputs.commit }}\n", build)
+        self.assertIn("          ref: ${{ inputs.commit }}\n", build)
+        self.assertIn("      RELEASE_TAG: ${{ inputs.tag }}\n", build)
         self.assertLess(build.index('verify . "$RELEASE_COMMIT"'), build.index("release.py check-tag"))
         self.assertIn('release.py check-tag --tag "$env:RELEASE_TAG"', build)
         self.assertNotIn("GITHUB_SHA", workflow)
         self.assertNotIn("GITHUB_REF", workflow)
         # Both hosts accept only the SDK staged from this commit's runtime revision.
-        self.assertEqual(workflow.count('"-Dexpected_sdk_revision=$runtime"'), 2)
-        self.assertEqual(workflow.count("runtime=$(python -B tools/runtime_revision.py)"), 2)
+        self.assertEqual(build.count('"-Dexpected_sdk_revision=$runtime"'), 2)
+        self.assertEqual(build.count("runtime=$(python -B tools/runtime_revision.py)"), 2)
 
     def test_a_tag_push_only_starts_the_release_on_main(self):
         tag = (HOME / ".github/workflows/tag.yml").read_text(encoding="utf-8")
@@ -154,12 +283,16 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertTrue(trigger.startswith("  workflow_dispatch:\n    inputs:\n      tag:\n"), trigger)
         self.assertNotIn("push:", trigger)
         gate, rest = workflow.split("\n  candidate:\n")
-        build, rest = rest.split("\n  signer:\n")
-        signer, publish = rest.split("\n  publish:\n")
+        caller, rest = rest.split("\n  signer:\n")
+        signer, rest = rest.split("\n  sign_windows:\n")
+        sign_call, rest = rest.split("\n  finalize:\n")
+        finalize, publish = rest.split("\n  publish:\n")
+        build = shared_workflow("build").split("\njobs:\n")[1]
+        windows = shared_workflow("sign").split("\njobs:\n")[1]
         # Only the gate decides whether anything runs; the other jobs need it.
         self.assertIn("    if: github.repository == 'Kiki-pinball/kiki' && github.ref == 'refs/heads/main'\n", gate)
         self.assertEqual(workflow.count("    if: github.repository"), 1)
-        for job in (build, signer):
+        for job in (caller, build, signer, finalize):
             self.assertIn("    permissions:\n      contents: read\n", job)
             self.assertNotIn("KIKI_UPDATE_SIGNING_KEY", job)
             self.assertNotIn("environment:", job)
@@ -169,8 +302,8 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertEqual(sorted(set(re.findall(r"secrets\.\w+", workflow))),
                          ["secrets.KIKI_GADGET_READ_KEY", "secrets.KIKI_GOOGLE_CLIENT_JSON",
                           "secrets.KIKI_UPDATE_SIGNING_KEY", "secrets.KIKI_VPX_PLUGIN_READ_KEY"])
-        for step in workflow.split("\n      - "):
-            if re.search(r"secrets\.\w+_READ_KEY", step):
+        for step in (workflow + build + windows).split("\n      - "):
+            if "ssh-key:" in step:
                 self.assertRegex(step, r"^name: [^\n]+\n        uses: actions/checkout@")
                 self.assertEqual(len(re.findall(r"secrets\.\w+", step)), 1)
                 self.assertRegex(step, r"\n          ssh-key: \$\{\{ secrets\.KIKI_(GADGET|VPX_PLUGIN)_READ_KEY \}\}\n")
@@ -180,7 +313,38 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertIn("-S gadget/tools/publisher", signer)
         self.assertIn("smoke_test.py", signer)
         self.assertNotIn("kiki_update_publisher", build)
-        self.assertIn("    needs: [gate, candidate, signer, lite_linux, lite_intel, lite_apple]\n", publish)
+        self.assertIn("    needs: [gate, candidate, signer, sign_windows, finalize, lite_linux, lite_intel, lite_apple]\n", publish)
+        self.assertEqual(workflow.count("id-token:"), 1)
+        self.assertIn("    needs: [gate, candidate, signer]\n", sign_call)
+        self.assertIn("uses: ./.github/workflows/windows-sign.yml", sign_call)
+        self.assertIn("images: ${{ needs.candidate.outputs.images }}", sign_call)
+        self.assertNotIn("rehearsal:", sign_call)
+        self.assertIn("    environment: release\n    permissions:\n      id-token: write\n    outputs:", windows)
+        for forbidden in ("secrets.", "checkout@", "actions/cache", "github.token", "GH_TOKEN",
+                          "files-folder", "continue-on-error", "python ", "windows-unsigned", "release-signer"):
+            self.assertNotIn(forbidden, windows)
+        self.assertEqual(set(re.findall(r"vars\.(AZURE_\w+)", windows)), {
+            "AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_SUBSCRIPTION_ID",
+            "AZURE_SIGNING_ACCOUNT_NAME", "AZURE_SIGNING_PROFILE_NAME", "AZURE_SIGNING_ENDPOINT"})
+        for required in ("azure/login@", "azure/artifact-signing-action@", "cache-dependencies: false",
+                         "timestamp-digest: SHA256", "file-digest: SHA256", "TimeStamperCertificate",
+                         "inputs.images", "Get-AuthenticodeSignature", "SignatureType"):
+            self.assertIn(required, windows)
+        self.assertLess(windows.index("Get-FileHash"), windows.index("azure/login@"))
+        self.assertLess(windows.index("azure/login@"), windows.index("azure/artifact-signing-action@"))
+        self.assertLess(windows.index("azure/artifact-signing-action@"), windows.index("TimeStamperCertificate"))
+        self.assertLess(windows.index("TimeStamperCertificate"), windows.index("upload-artifact@"))
+        self.assertEqual(re.findall(r"^ +\${{ github.workspace }}\\images\\(\S+)$", windows, re.M),
+                         ["kiki-gadget.exe", "kiki-gadget-lite.exe", "kiki-plugin.dll", "kiki_runtime.dll"])
+        self.assertIn("needs: [gate, candidate, sign_windows]", finalize)
+        self.assertLess(finalize.index("tools/candidate.py --finalize"), finalize.index("candidate/candidate.json"))
+        self.assertIn("needs.candidate.outputs.unsigned", finalize)
+        self.assertIn("needs.sign_windows.outputs.signed", finalize)
+        self.assertIn("needs.sign_windows.outputs.signed", publish)
+        self.assertIn("needs.finalize.outputs.candidate", publish)
+        self.assertIn('--signed-sha256 "$env:SIGNED_SHA256"', publish)
+        for job in ("sign_windows", "finalize"):
+            self.assertIn(f"needs.{job}.result == 'success' &&", publish)
         self.assertIn("    environment: release\n    permissions:\n      contents: write\n", publish)
         self.assertIn("      group: kiki-public-release\n      cancel-in-progress: false\n      queue: max\n", publish)
         self.assertIn("cache: false", signer)
@@ -202,11 +366,12 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertIn("          ref: ${{ needs.gate.outputs.commit }}\n", publish)
         self.assertIn("          RELEASE_TAG: ${{ needs.gate.outputs.tag }}\n", publish)
         self.assertIn('--home "$env:RELEASE_COMMIT"', publish)
+        workflow += build + windows
         self.assertEqual(workflow.count("actions/upload-artifact@"), workflow.count("overwrite: true"))
         # Every action is pinned to a full commit.
         for line in workflow.splitlines():
             if "uses:" in line:
-                self.assertRegex(line, r"uses: [\w.-]+/[\w./-]+@[0-9a-f]{40}( #.*)?$")
+                self.assertRegex(line, r"uses: (?:\./\.github/workflows/windows-(?:build|sign)\.yml|[\w.-]+/[\w./-]+@[0-9a-f]{40}( #.*)?)$")
         # Only the big build uses caches: the toolchain's package files, which the install step
         # verifies, the compiler cache, which it restores before it builds, the plugin's archives,
         # which the plugin verifies, and the runtime SDK under the exact key of its inputs.
@@ -227,11 +392,11 @@ class ReleaseLockTests(unittest.TestCase):
         # The building run records its entry; the key's recipe includes this workflow file as main has it.
         self.assertIn("--record build/runtime-record.json", steps["Build, test and stage the Kiki runtime SDK"])
         self.assertEqual(workflow.count("            build/runtime-record.json\n"), 2)
-        self.assertIn("WORKFLOW_SHA256: ${{ needs.gate.outputs.workflow }}", steps["Name the runtime SDK of this commit"])
-        self.assertIn("workflow=$(sha256sum .github/workflows/release.yml | cut -d' ' -f1)", gate)
+        self.assertIn("WORKFLOW_SHA256: ${{ inputs.workflow }}", steps["Name the runtime SDK of this commit"])
+        self.assertIn("workflow=$(cat .github/workflows/release.yml .github/workflows/windows-build.yml | sha256sum | cut -d' ' -f1)", gate)
         # rebuild ignores the stored runtime and stores nothing.
-        self.assertIn("if: ${{ !inputs.rebuild }}", steps["Restore the runtime SDK of this runtime revision"])
-        self.assertIn("&& !inputs.rebuild", steps["Save the runtime SDK of this runtime revision"])
+        self.assertIn("if: ${{ !inputs.rehearsal && !inputs.rebuild }}", steps["Restore the runtime SDK of this runtime revision"])
+        self.assertIn("&& !inputs.rebuild && !inputs.rehearsal", steps["Save the runtime SDK of this runtime revision"])
         # Both editions are waited for by their own process IDs; wait -n is never trusted for that.
         editions = steps["Build Full and Lite with the public GitHub feed"]
         self.assertNotIn("wait -n", editions)
@@ -246,7 +411,7 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertIn("-print -quit", stats)
         self.assertNotIn("| head", stats)
         # The compiler cache is saved only when the run added to it.
-        self.assertIn("if: ${{ !cancelled() && steps.ccache.outputs.save == 'true' }}", steps["Save the compiler cache"])
+        self.assertIn("if: ${{ !inputs.rehearsal && !cancelled() && steps.ccache.outputs.save == 'true' }}", steps["Save the compiler cache"])
         self.assertNotIn("actions/cache", signer)
         packages = build.index("key: toolchain-packages-candidate-${{ hashFiles('tools/msys2_toolchain.sh') }}")
         install = build.index("run: bash tools/msys2_toolchain.sh ccache\n")

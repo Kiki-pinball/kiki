@@ -140,6 +140,15 @@ DYNARMIC_MODULES = {
 CPU_LIBRARIES = {"libkiki_cpu_dynarmic.a", "libdynarmic.a"}
 
 
+def archive_digest(archive: ZipFile, name: str) -> str:
+    """Hash a ZIP member using only the IO[bytes] read interface."""
+    digest = hashlib.sha256()
+    with archive.open(name) as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def check_engine_sources(archive, record):
     if "unicorn" in record:
         raise ValueError("Retired CPU recorded in candidate")
@@ -158,9 +167,8 @@ def check_engine_sources(archive, record):
     if set(engine["archives"]) != sources:
         raise ValueError("Unexpected Dynarmic source inventory")
     for name in sources:
-        with archive.open(name) as source:
-            if hashlib.file_digest(source, "sha256").hexdigest() != engine["archives"][name]:
-                raise ValueError(f"Dynarmic archive differs from producer: {name}")
+        if archive_digest(archive, name) != engine["archives"][name]:
+            raise ValueError(f"Dynarmic archive differs from producer: {name}")
 
 
 def check_sources(archive, record):

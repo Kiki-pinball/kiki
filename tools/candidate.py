@@ -1,19 +1,20 @@
 """Collect the tested Windows binaries and bind them to their source revisions."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 
+import authenticode
 import desktop
 import release_lock
 import runtime_revision
 from desktop import APP, APP_NOTICE, file_hash as digest
-from sources import DYNARMIC_PIN, check_guest_images
+from sources import DYNARMIC_PIN, archive_digest, check_guest_images
 from sources import SOURCE, TARGETS, approved_revision, collect_sources, check_relink, check_sdk, check_sources
 from sources import media_pin, repositories
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -79,9 +80,8 @@ def check_package(path, record):
         for name, expected_hash in entries.items():
             if not z.getinfo("kiki/" + name).file_size:
                 raise ValueError(f"Empty packaged file: {name}")
-            with z.open("kiki/" + name) as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != expected_hash:
-                    raise ValueError(f"Incorrect packaged file: {name}")
+            if archive_digest(z, "kiki/" + name) != expected_hash:
+                raise ValueError(f"Incorrect packaged file: {name}")
         if z.read("kiki/VPX_VERSION").strip() != b"10.9":
             raise ValueError("Unexpected host version")
         meta = json.loads(z.read("kiki/runtime-source.json"))
@@ -117,9 +117,15 @@ def check_package(path, record):
         return entries, meta["unstripped_sha256"]
 
 
-def check_candidate(folder, run, home, legacy=False):
+def images(folder, record):
+    with ZipFile(folder / package_name(record)) as package:
+        return {**{name: (folder / name).read_bytes() for name in desktop.asset_names(record)},
+                **{name: package.read("kiki/" + name) for name in TARGETS.values()}}
+
+
+def check_candidate(folder, run, home, legacy=False, *, signed_hashes=None, inventory="candidate.json"):
     """legacy: the candidate of a tag-push run from before runtime revisions, whose runtime names home."""
-    record = json.loads((folder / "candidate.json").read_bytes())
+    record = json.loads((folder / inventory).read_bytes())
     stated = dict(record)
     if legacy and "runtime_revision" not in record:
         record["runtime_revision"] = home
@@ -135,7 +141,7 @@ def check_candidate(folder, run, home, legacy=False):
     if record["kind"] == "combined":
         files = [folder / APP, package, folder / APP_NOTICE, folder / SOURCE,
                  folder / desktop.asset_names(record)[1]]
-    if {p.name for p in folder.iterdir()} != {"candidate.json", *(p.name for p in files)}:
+    if {p.name for p in folder.iterdir()} != {inventory, *(p.name for p in files)}:
         raise ValueError("Unexpected candidate contents")
     if record["sha256"] != {p.name: digest(p) for p in files}:
         raise ValueError("Candidate checksums differ")
@@ -149,6 +155,17 @@ def check_candidate(folder, run, home, legacy=False):
         lite = desktop.asset_names(record)[1]
         check_application((folder / lite).read_bytes(), lite, full=False)
     binaries, linked_runtime = check_package(package, record)
+    if signed_hashes is not None or "authenticode" in record:
+        if record["kind"] != "combined" or "authenticode" not in record:
+            raise ValueError("Missing Windows signing evidence")
+        evidence = record["authenticode"]
+        authenticode.verify(images(folder, record), evidence, signed_hashes)
+        # The plugin kit describes the original link output. Only use this
+        # digest after recovering it from the authenticated package member.
+        plugin = TARGETS["plugin"]
+        binaries[plugin] = evidence[plugin]["unsigned_sha256"]
+        if linked_runtime == evidence[TARGETS["runtime"]]["unsigned_sha256"]:
+            raise ValueError("Expected a stripped runtime before signing")
     with ZipFile(folder / SOURCE) as archive:
         versions = json.loads(archive.read("versions.json"))
         if versions != {k: v for k, v in stated.items() if k != "sha256"}:
@@ -158,24 +175,103 @@ def check_candidate(folder, run, home, legacy=False):
         pin = media_pin(archive.read("KikiFFmpeg.cmake").decode())
         if pin != record["ffmpeg"]:
             raise ValueError("FFmpeg pin differs from the packaged build recipe")
-        with archive.open(f"upstream/ffmpeg-{pin['version']}.tar.xz") as source:
-            if hashlib.file_digest(source, "sha256").hexdigest() != pin["sha256"]:
-                raise ValueError("FFmpeg archive differs from the packaged build recipe")
+        if archive_digest(archive, f"upstream/ffmpeg-{pin['version']}.tar.xz") != pin["sha256"]:
+            raise ValueError("FFmpeg archive differs from the packaged build recipe")
         check_sources(archive, record)
     return record, files
 
 
-def add_app(out, record, package, gadget):
-    sys.path.insert(0, str((gadget / "tools").resolve()))
-    from prepare_update_packages import prepare
-
+def check_gadget_package(record, package: Path, gadget: Path):
+    # Run the locked checkout's standalone verifier, independent of sys.path
+    # and of any prepare_update_packages already imported by the caller.
+    verifier = (gadget / "tools/prepare_update_packages.py").resolve(strict=True)
     with tempfile.TemporaryDirectory() as temp:
-        prepare(package, Path(temp), record["gadget_version"])
-    desktop.stage(out, gadget, record)
+        subprocess.run([sys.executable, "-I", "-B", str(verifier), "--package", str(package.resolve()),
+                        "--output-directory", temp, "--minimum-gadget-version", record["gadget_version"]],
+                       cwd=temp, check=True)
+
+
+def plugin_version(header: str) -> str:
+    parts = []
+    for part in ("MAJOR", "MINOR", "PATCH"):
+        matches = re.findall(rf"^#define KIKI_PLUGIN_VERSION_{part}[ \t]+([0-9]+)[ \t]*(?://.*)?$", header, re.M)
+        if len(matches) != 1:
+            raise ValueError(f"Expected one numeric KIKI_PLUGIN_VERSION_{part} in KikiVersion.h")
+        parts.append(matches[0])
+    return ".".join(parts)
+
+
+def stage_signing(folder, target, run, home):
+    """Copy only the four verified release images, never an SDK or build tree."""
+    record, _ = check_candidate(folder, run, home, inventory="build.json")
+    if record["kind"] != "combined" or "authenticode" in record:
+        raise ValueError("Expected the unsigned combined build")
+    target.mkdir()
+    hashes = {}
+    for name, data in images(folder, record).items():
+        hashes[name] = authenticode.original(data, name)["unsigned_sha256"]
+        (target / name).write_bytes(data)
+    return hashes
+
+
+def rewrite_archive(source, destination, replacements):
+    """Produce a fresh archive, retaining every other member byte for byte."""
+    with ZipFile(source) as old, ZipFile(destination, "x", ZIP_DEFLATED) as new:
+        if not replacements.keys() <= set(old.namelist()):
+            raise ValueError("Missing archive member to replace")
+        for item in old.infolist():
+            name = item.filename
+            if name in replacements:
+                new.writestr(name, replacements[name])
+            else:
+                with old.open(item) as src, new.open(name, "w", force_zip64=item.file_size >= 2**31) as dst:
+                    shutil.copyfileobj(src, dst)
+
+
+def finalize(unsigned, signed, out, gadget, *, run, home, unsigned_sha256, signed_hashes):
+    """Signatures must pass before creating any final release asset."""
+    if digest(unsigned / "build.json") != unsigned_sha256:
+        raise ValueError("Unsigned inventory differs from the build job")
+    record, _ = check_candidate(unsigned, run, home, inventory="build.json")
+    if record["kind"] != "combined" or "authenticode" in record or signed_hashes is None:
+        raise ValueError("Expected unsigned inputs and Windows signing digests")
+    if ({p.name for p in signed.iterdir()} != set(authenticode.FILES)
+            or any(p.is_symlink() or not p.is_file() for p in signed.iterdir())):
+        raise ValueError("Unexpected signed files")
+    evidence = {name: authenticode.original(data, name) for name, data in images(unsigned, record).items()}
+    copies = {name: (signed / name).read_bytes() for name in authenticode.FILES}
+    authenticode.verify(copies, evidence, signed_hashes)
+
+    out.mkdir()
+    del record["sha256"]
+    record["authenticode"] = evidence
+    for name in desktop.asset_names(record):
+        (out / name).write_bytes(copies[name])
+    shutil.copyfile(unsigned / APP_NOTICE, out / APP_NOTICE)
+    record["lite_sha256"] = digest(out / desktop.LITE_APP)
+
+    package = package_name(record)
+    entries, _ = check_package(unsigned / package, record)
+    with ZipFile(unsigned / package) as archive:
+        meta = json.loads(archive.read("kiki/runtime-source.json"))
+    runtime = TARGETS["runtime"]
+    meta["files"] = {runtime: authenticode.sha(copies[runtime])}
+    updates = {"kiki/" + name: copies[name] for name in TARGETS.values()}
+    updates["kiki/runtime-source.json"] = (json.dumps(meta, indent=2) + "\n").encode()
+    # The unsigned inventory has already passed exact set and digest checks.
+    # Retain all other hashes, including ANGLE, licenses and plugin.cfg.
+    for path, data in updates.items():
+        entries[path.removeprefix("kiki/")] = authenticode.sha(data)
+    updates["kiki/SHA256SUMS"] = "".join(f"{entries[n]}  {n}\n" for n in sorted(entries)).encode()
+    rewrite_archive(unsigned / package, out / package, updates)
+    check_gadget_package(record, out / package, gadget)
+    rewrite_archive(unsigned / SOURCE, out / SOURCE,
+                    {"versions.json": (json.dumps(record, indent=2) + "\n").encode()})
+    write_inventory(out, record, "candidate.json", signed_hashes=signed_hashes)
 
 
 def collect(out=Path("candidate"), plugin=Path("plugin"), build_dir="build", gadget=Path("gadget"), *,
-            runtime_build=Path("build/runtime"), sdk=Path("build/sdk"), context=None):
+            runtime_build=Path("build/runtime"), sdk=Path("build/sdk"), context=None, for_signing=False):
     if context is None:
         context = os.environ
     # The workflow passes relative paths. Source verification also runs
@@ -198,15 +294,14 @@ def collect(out=Path("candidate"), plugin=Path("plugin"), build_dir="build", gad
             or (library, cpu) != ("kiki_runtime", "A32") or source.get("build_id") != build_id):
         raise ValueError("Staged runtime differs from the approved Kiki revision, Kiki SDK or ABI header")
     header = (plugin / "src/KikiVersion.h").read_text()
-    plugin_version = ".".join(re.search(
-        rf"^#define KIKI_PLUGIN_VERSION_{part}\s+(\d+)", header, re.M
-    )[1] for part in ("MAJOR", "MINOR", "PATCH"))
     record = {
         "kind": "combined" if context.get("GADGET") else "vpx",
         "home": home, "runtime_revision": runtime, "run": context["GITHUB_RUN_ID"],
-        "plugin": context["PLUGIN"], "plugin_version": plugin_version,
+        "plugin": context["PLUGIN"], "plugin_version": plugin_version(header),
         "abi": source["runtime_abi"], "build_id": build_id,
     }
+    if for_signing and context.get("REHEARSAL", "").lower() == "true":
+        record["rehearsal"] = True
     # The release workflow records which run built and tested this runtime: this run, or an
     # earlier one of the same runtime revision whose SDK it reused.
     built = sdk.parent / "runtime-record.json"
@@ -239,12 +334,17 @@ def collect(out=Path("candidate"), plugin=Path("plugin"), build_dir="build", gad
     if record["kind"] == "combined":
         record["gadget"] = context["GADGET"]
         record["gadget_build"] = desktop.public_number(context["GITHUB_RUN_NUMBER"])
-        add_app(out, record, package, gadget)
+        check_gadget_package(record, package, gadget)
+        desktop.stage(out, gadget, record)
     collect_sources(out, record, Path.cwd(), plugin, plugin_build, gadget, runtime_build=runtime_build, sdk=sdk)
+    write_inventory(out, record, "build.json" if for_signing else "candidate.json")
+
+
+def write_inventory(out, record, inventory, *, signed_hashes=None):
     record["sha256"] = {path.name: digest(path) for path in sorted(out.iterdir())}
     text = json.dumps(record, indent=2)
-    (out / "candidate.json").write_text(text + "\n", encoding="utf-8")
-    check_candidate(out, record["run"], record["home"])
+    (out / inventory).write_text(text + "\n", encoding="utf-8")
+    check_candidate(out, record["run"], record["home"], signed_hashes=signed_hashes, inventory=inventory)
     print(text)
 
 
@@ -267,9 +367,27 @@ def check_local():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check-local", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-local", action="store_true",
                         help="Only test the existing sibling Windows builds, with no release output")
-    if parser.parse_args().check_local:
+    mode.add_argument("--build-inputs", action="store_true")
+    mode.add_argument("--stage-signing", action="store_true")
+    mode.add_argument("--finalize", action="store_true")
+    args = parser.parse_args()
+    if args.check_local:
         check_local()
+    elif args.build_inputs:
+        collect(Path("unsigned"), for_signing=True)
+    elif args.stage_signing:
+        folder = Path("unsigned")
+        hashes = stage_signing(folder, Path("to-sign"), os.environ["GITHUB_RUN_ID"], os.environ["RELEASE_COMMIT"])
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("unsigned=" + digest(folder / "build.json"), file=output)
+            print("images=" + json.dumps(hashes), file=output)
+    elif args.finalize:
+        finalize(Path("unsigned"), Path("signed"), Path("candidate"), Path("gadget"),
+                 run=os.environ["GITHUB_RUN_ID"], home=os.environ["RELEASE_COMMIT"],
+                 unsigned_sha256=os.environ["UNSIGNED_SHA256"],
+                 signed_hashes=authenticode.hashes(os.environ["SIGNED_SHA256"]))
     else:
         collect()

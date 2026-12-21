@@ -1,5 +1,4 @@
 """Asset-free regression checks for the Windows candidate and promotion tools."""
-import argparse
 import base64
 import contextlib
 import hashlib
@@ -8,19 +7,23 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 HOME = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HOME / "tools"))
 import candidate
+import authenticode
 import desktop
 import check_launch
 import public_inventory
 import release
+import signing_rehearsal
 import sources
 
 
@@ -74,7 +77,6 @@ PUBLIC_PAYLOAD = b"\0".join([
 
 def pe_image(exports, unnamed=0):
     """A minimal PE32+ image exporting the given names, plus `unnamed` ordinal-only functions."""
-    import struct
     names = sorted(exports)
     functions = len(names) + unnamed
     section_rva, section_offset = 0x1000, 0x200
@@ -167,7 +169,7 @@ class CandidateTests(unittest.TestCase):
                          "header_sha256": sha(self.header)}
         self.header_files = ("VPXPlugin.h", "MsgPlugin.h", "ControllerPlugin.h")
 
-    def collect(self, mutate=lambda data: None):
+    def collect(self, mutate=lambda data: None, *, for_signing=False):
         runtime = sources.TARGETS["runtime"]
         self.metadata["files"] = {runtime: sha(self.payload[runtime])}
         self.payload["runtime-source.json"] = json_bytes(self.metadata)
@@ -193,8 +195,9 @@ class CandidateTests(unittest.TestCase):
                 patch.object(candidate.runtime_revision, "revision", side_effect=runtime_revision), \
                 contextlib.chdir(self.root), contextlib.redirect_stdout(io.StringIO()):
             # Exercise the workflow's relative checkout paths.
-            candidate.collect(self.out, context=self.context)
-        return candidate.check_candidate(self.out, "77", self.context["RELEASE_COMMIT"])
+            candidate.collect(self.out, context=self.context, for_signing=for_signing)
+        return candidate.check_candidate(self.out, "77", self.context["RELEASE_COMMIT"],
+                                         inventory="build.json" if for_signing else "candidate.json")
 
     def desktop_fixture(self):
         self.context.update(GADGET="4" * 40, GITHUB_RUN_NUMBER="2")
@@ -209,9 +212,300 @@ class CandidateTests(unittest.TestCase):
             write(root / "build/package" / name, b"Full " + name.encode())
         write(root / "lite/build/portable" / desktop.LITE_APP, b"Lite")
         # Standalone project tests need no sibling source tree.
-        helper = argparse.Namespace(prepare=lambda *_: None)
-        self.enterContext(patch.dict(sys.modules, {"prepare_update_packages": helper}))
+        write(root / "tools/prepare_update_packages.py", b"")
         return root
+
+    def test_gadget_verifier_uses_locked_cli_and_propagates_failure(self):
+        gadget = self.desktop_fixture()
+        script = gadget / "tools/prepare_update_packages.py"
+        package = self.root / "release copy.zip"
+        package.write_bytes(b"package fixture")
+        script.write_text("""
+import sys
+from pathlib import Path
+assert sys.flags.isolated and sys.flags.dont_write_bytecode
+assert sys.argv[1::2] == ['--package', '--output-directory', '--minimum-gadget-version']
+assert Path(sys.argv[2]).read_bytes() == b'package fixture'
+assert Path(sys.argv[4]).samefile(Path.cwd()) and not list(Path.cwd().iterdir())
+assert sys.argv[6] == '0.300'
+""")
+        with contextlib.chdir(self.root):
+            candidate.check_gadget_package({"gadget_version": "0.300"}, Path(package.name), Path("gadget"))
+        script.write_text("raise SystemExit(17)")
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            candidate.check_gadget_package({"gadget_version": "0.300"}, package, gadget)
+        self.assertEqual(failure.exception.returncode, 17)
+
+    def test_archive_digest_streams_exact_uncompressed_bytes(self):
+        data = bytes(range(256)) * 8192 + b"tail"
+        with ZipFile(self.root / "digest.zip", "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("empty", b"")
+            archive.writestr("large", data)
+        with ZipFile(self.root / "digest.zip") as archive:
+            self.assertEqual(sources.archive_digest(archive, "large"), sha(data))
+            self.assertEqual(sources.archive_digest(archive, "empty"), sha(b""))
+            with self.assertRaises(KeyError):
+                sources.archive_digest(archive, "missing")
+
+    def test_plugin_version_requires_each_numeric_component_once(self):
+        header = ("#define KIKI_PLUGIN_VERSION_MAJOR 1 // version\n"
+                  "#define KIKI_PLUGIN_VERSION_MINOR 23\n#define KIKI_PLUGIN_VERSION_PATCH 4\n")
+        self.assertEqual(candidate.plugin_version(header), "1.23.4")
+        for bad in (header.replace("MINOR", "OTHER"), header.replace("23", "23x"),
+                    header + "#define KIKI_PLUGIN_VERSION_MINOR 7\n"):
+            with self.assertRaisesRegex(ValueError, "KIKI_PLUGIN_VERSION_MINOR"):
+                candidate.plugin_version(bad)
+
+    def test_verify_trust_runs_in_empty_directory_with_absolute_paths(self):
+        executable = self.root / "installed" / "pwsh.exe"
+        images = self.root / "images"
+        write(images / desktop.APP, b"input")
+        visited = []
+
+        def inspect(command, *, cwd, check):
+            work = Path(cwd)
+            visited.append(work)
+            self.assertTrue(check)
+            self.assertEqual(list(work.iterdir()), [])
+            self.assertNotIn(work.resolve(), (Path.cwd().resolve(), images.resolve()))
+            self.assertEqual(command, [str(executable.resolve()), "-NoProfile", "-NonInteractive", "-File",
+                                       str(HOME / "tools/verify_authenticode.ps1"), str(images.resolve())])
+            raise subprocess.CalledProcessError(1, command)
+
+        with contextlib.chdir(self.root), patch.object(shutil, "which", return_value=str(executable)), \
+                patch.object(subprocess, "run", side_effect=inspect), self.assertRaises(subprocess.CalledProcessError):
+            authenticode.verify_trust(Path("images"))
+        self.assertEqual(len(visited), 1)
+        self.assertFalse(visited[0].exists())
+
+    def test_verify_trust_rejects_missing_or_shadowed_powershell(self):
+        images = self.root / "images"
+        with patch.object(subprocess, "run") as launch:
+            with patch.object(shutil, "which", return_value=None), self.assertRaises(FileNotFoundError):
+                authenticode.verify_trust(images)
+            for directory in (Path.cwd(), HOME / "tools", images):
+                with patch.object(shutil, "which", return_value=str(directory / "pwsh.exe")), \
+                        self.assertRaisesRegex(ValueError, "Refusing PowerShell"):
+                    authenticode.verify_trust(images)
+            launch.assert_not_called()
+
+    def signing_fixture(self):
+        """Synthetic x64 images. Only the Windows certificate trust decision is mocked."""
+        def image(name, payload):
+            header = bytearray(pe_image([]))
+            header[:2] = b"MZ"
+            if name.endswith(".dll"):
+                header[0x80 + 23] = 0x20
+            struct.pack_into("<I", header, 0x80 + 24 + 108, 16)
+            struct.pack_into("<I", header, 0x80 + 24 + 64, 1234)
+            return header + payload
+
+        gadget = self.desktop_fixture()
+        for path in (gadget / "build/package" / desktop.APP, gadget / "lite/build/portable" / desktop.LITE_APP):
+            path.write_bytes(image(path.name, path.read_bytes()))
+        for name in sources.TARGETS.values():
+            self.payload[name] = bytes(image(name, self.payload[name]))
+        record, _ = self.collect(for_signing=True)
+        self.assertFalse((self.out / "candidate.json").exists())
+        self.signed = self.root / "signed"
+        self.final = self.root / "final"
+        before = candidate.stage_signing(self.out, self.signed, "77", record["home"])
+        self.assertEqual(set(before), set(authenticode.FILES))
+        self.assertEqual(set(before), {p.name for p in self.signed.iterdir()})
+        hashes = {}
+        for path in self.signed.iterdir():
+            data = bytearray(path.read_bytes())
+            self.assertEqual(before[path.name], sha(data))
+            checksum, directory = authenticode.offsets(data, path.name)
+            data.extend(bytes(-len(data) % 8))
+            struct.pack_into("<I", data, checksum, 9876)
+            struct.pack_into("<II", data, directory, len(data), 16)
+            data.extend(struct.pack("<IHH", 16, 0x200, 2) + b"testcert")
+            path.write_bytes(data)
+            hashes[path.name] = sha(data)
+        self.options = dict(run="77", home=record["home"], gadget=gadget, signed_hashes=hashes,
+                            unsigned_sha256=candidate.digest(self.out / "build.json"))
+        self.trust = self.enterContext(patch.object(authenticode, "verify_trust"))
+        return record
+
+    def finalize(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            candidate.finalize(self.out, self.signed, self.final, **self.options)
+
+    def rehearsal_fixture(self):
+        self.context["REHEARSAL"] = "true"
+        write(self.sdk / "kiki_runtime.dll", b"linked runtime")
+        write(self.sdk.parent / "runtime-record.json", json_bytes({
+            "run": "77", "kiki_runtime.dll": sha(b"linked runtime"), "inputs": {"runtime_revision": self.runtime}}))
+        record = self.signing_fixture()
+        self.assertIs(record["rehearsal"], True)
+        env = dict(self.context, UNSIGNED_SHA256=self.options["unsigned_sha256"],
+                   SIGNED_SHA256=json.dumps(self.options["signed_hashes"]))
+        for name, key in signing_rehearsal.PROOFS.items():
+            data = (self.signed / name).read_bytes()
+            checksum, directory = authenticode.offsets(data, name)
+            start, length = struct.unpack_from("<II", data, directory)
+            env[key] = ".".join((base64.b64encode(data[checksum:checksum+4]).decode(),
+                                 base64.b64encode(data[start:start+length]).decode(), "A"*64, "B"*64))
+        locked = {"kiki-gadget": record["gadget"], "kiki-vpx-plugin": record["plugin"]}
+        self.enterContext(patch.object(signing_rehearsal, "check_inputs", return_value=("0.300", locked)))
+        self.enterContext(patch.object(signing_rehearsal.runtime_revision, "revision", return_value=self.runtime))
+        return env
+
+    def test_rehearsal_round_trip_retains_only_the_report(self):
+        env = self.rehearsal_fixture()
+        before = set(self.root.rglob("*"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            report = signing_rehearsal.verify(self.out, self.options["gadget"], env)
+        self.assertEqual(before, set(self.root.rglob("*")))
+        self.assertEqual(self.trust.call_count, 2)
+        self.assertIs(report["verified"], True)
+        self.assertEqual(report["signed_sha256"], self.options["signed_hashes"])
+        self.assertEqual(len(report["assets_sha256"]), 5)
+        self.assertEqual(set(report["certificates"]), set(authenticode.FILES))
+        for key in signing_rehearsal.PROOFS.values():
+            self.assertNotIn(env[key], json.dumps(report))
+        for call in self.trust.call_args_list:
+            self.assertFalse(call.args[0].exists())
+
+    def test_rehearsal_rejects_mixed_proofs_bad_inventory_and_wrong_run(self):
+        env = self.rehearsal_fixture()
+        for change in ({"UNSIGNED_SHA256": "0"*64}, {"GITHUB_RUN_ID": "78"}, {"GITHUB_RUN_NUMBER": "20"},
+                       {"SIGNED_SHA256": "{}"}, {"LITE_PROOF": ""}, {"FULL_PROOF": "!!!!.AAAA.0.0"},
+                       {"PLUGIN_PROOF": env["PLUGIN_PROOF"].replace(
+                           env["PLUGIN_PROOF"].split(".")[1], base64.b64encode(b"x"*16).decode())}):
+            with self.subTest(field=next(iter(change))), self.assertRaises(ValueError):
+                signing_rehearsal.verify(self.out, self.options["gadget"], {**env, **change})
+        self.trust.assert_not_called()
+        self.trust.side_effect = subprocess.CalledProcessError(1, "pwsh")
+        with self.assertRaises(subprocess.CalledProcessError):
+            signing_rehearsal.verify(self.out, self.options["gadget"], env)
+
+    def test_rehearsal_validates_main_and_locked_notes_without_a_tag(self):
+        gadget = self.desktop_fixture()
+        write(gadget / "release-notes/latest.json", json_bytes({"gadget": {"version":"0.300", "plain":["Test"]}}))
+        lock = candidate.release_lock.load(self.root / "release.lock.json")
+        commit = self.context["RELEASE_COMMIT"]
+        check = signing_rehearsal.check_inputs
+        with patch.object(candidate.release_lock, "load", return_value=lock):
+            with patch.object(subprocess, "check_output", side_effect=[commit, "0"*40]), \
+                    self.assertRaisesRegex(ValueError, "main tip"):
+                check(commit, gadget)
+            for head, dirty in (("0"*40, ""), (self.context["GADGET"], " M VERSION")):
+                with patch.object(subprocess, "check_output", side_effect=[commit, commit, head, dirty]), \
+                        self.assertRaisesRegex(ValueError, "clean locked"):
+                    check(commit, gadget)
+            good = [commit, commit, self.context["GADGET"], ""]
+            with patch.object(subprocess, "check_output", side_effect=good):
+                self.assertEqual(check(commit, gadget), ("0.300", lock["repositories"]))
+            write(gadget / "VERSION", b"0.301")
+            with patch.object(subprocess, "check_output", side_effect=good), self.assertRaisesRegex(ValueError, "describes"):
+                check(commit, gadget)
+
+    def test_signed_release_rebuilds_all_shipped_hashes_and_preserves_link_inputs(self):
+        original = self.signing_fixture()
+        self.finalize()
+        self.assertEqual(self.trust.call_count, 2)
+        expected = self.options["signed_hashes"]
+        final, files = candidate.check_candidate(self.final, "77", original["home"], signed_hashes=expected)
+        self.assertEqual(len(files), 5)
+        self.assertEqual(final["lite_sha256"], expected[desktop.LITE_APP])
+        self.assertNotEqual(original["lite_sha256"], final["lite_sha256"])
+        self.assertEqual(final["sha256"][desktop.APP], expected[desktop.APP])
+        self.assertEqual(candidate.check_candidate(self.out, "77", original["home"], inventory="build.json")[0], original)
+        package = self.final / candidate.package_name(final)
+        with ZipFile(package) as z:
+            metadata = json.loads(z.read("kiki/runtime-source.json"))
+            self.assertEqual(metadata, {**self.metadata, "files": {"kiki_runtime.dll": expected["kiki_runtime.dll"]}})
+            for name, data in self.payload.items():
+                if name not in (*sources.TARGETS.values(), "runtime-source.json"):
+                    self.assertEqual(z.read("kiki/" + name), data)
+            feed = {f["name"]: f["sha256"] for f in release.package_files(package)}
+            self.assertNotIn("plugin.cfg", feed)
+            for name in sources.TARGETS.values():
+                self.assertEqual(feed[name], expected[name])
+            self.assertEqual(feed["runtime-source.json"], sha(z.read("kiki/runtime-source.json")))
+        with ZipFile(self.out / sources.SOURCE) as before, ZipFile(self.final / sources.SOURCE) as after:
+            for name in before.namelist():
+                if name != "versions.json":
+                    self.assertEqual(before.read(name), after.read(name))
+            self.assertEqual(json.loads(after.read("versions.json")), {k: v for k, v in final.items() if k != "sha256"})
+        with self.assertRaisesRegex(ValueError, "Missing Windows"):
+            candidate.check_candidate(self.out, "77", original["home"], signed_hashes=expected, inventory="build.json")
+        with self.assertRaisesRegex(ValueError, "signing job"):
+            candidate.check_candidate(self.final, "77", original["home"], signed_hashes={})
+
+    def test_refuse_changed_code_even_with_matching_signing_job_hash(self):
+        self.signing_fixture()
+        for path in self.signed.iterdir():
+            original = path.read_bytes()
+            for altered in (original[:400] + b"!" + original[401:], original + bytes(8), original[:-16]):
+                path.write_bytes(altered)
+                self.options["signed_hashes"][path.name] = sha(altered)
+                with self.assertRaisesRegex(ValueError, "tested input|certificate table"):
+                    self.finalize()
+                self.assertFalse(self.final.exists())
+            path.write_bytes(original)
+            self.options["signed_hashes"][path.name] = sha(original)
+        self.trust.assert_not_called()
+
+    def test_signing_handoffs_fail_before_packaging(self):
+        self.signing_fixture()
+        with patch.dict(self.options, unsigned_sha256="0"*64), self.assertRaisesRegex(ValueError, "build job"):
+            self.finalize()
+        with patch.dict(self.options, signed_hashes={}), self.assertRaisesRegex(ValueError, "signing job"):
+            self.finalize()
+        self.trust.side_effect = subprocess.CalledProcessError(1, "pwsh")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.finalize()
+        write(self.signed / "libEGL.dll", b"third party")
+        with self.assertRaisesRegex(ValueError, "Unexpected signed"):
+            self.finalize()
+        self.assertFalse(self.final.exists())
+        for invalid in ("{}", "", "null", '{"kiki-plugin.dll":"bad"}'):
+            with self.assertRaises(ValueError):
+                authenticode.hashes(invalid)
+
+    def test_reject_signed_hash_substituted_for_the_plugin_link_hash(self):
+        record = self.signing_fixture()
+        self.finalize()
+        source = self.final / sources.SOURCE
+        with ZipFile(source) as archive:
+            contents = {name: archive.read(name) for name in archive.namelist()}
+        manifest = "relink/plugin/manifest.json"
+        contents[manifest] = json_bytes({**json.loads(contents[manifest]),
+                                        "original_dll_sha256": self.options["signed_hashes"]["kiki-plugin.dll"]})
+        write_zip(source, contents)
+        inventory = self.final / "candidate.json"
+        data = json.loads(inventory.read_bytes())
+        data["sha256"][sources.SOURCE] = candidate.digest(source)
+        inventory.write_bytes(json_bytes(data))
+        with self.assertRaisesRegex(ValueError, "Mismatched relink material for plugin"):
+            candidate.check_candidate(self.final, "77", record["home"], signed_hashes=self.options["signed_hashes"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows signature policy")
+    def test_windows_trust_policy_requires_embedded_timestamped_signatures(self):
+        # Exercise the actual script without signing anything or contacting a CA.
+        script = HOME / "tools/verify_authenticode.ps1"
+        command = """
+        $ErrorActionPreference = 'Stop'
+        function Get-AuthenticodeSignature($LiteralPath) {
+            [pscustomobject]@{ Status=$status; SignatureType=$kind; SignerCertificate=$true
+                               TimeStamperCertificate=$timestamp }
+        }
+        foreach ($case in @('Valid','Authenticode',$true), @('HashMismatch','Authenticode',$true),
+                          @('Valid','Catalog',$true), @('Valid','Authenticode',$false)) {
+            $status,$kind,$timestamp = $case
+            $accepted = $true
+            try { & $env:VERIFY_SCRIPT -Directory . } catch {
+                if ($_.Exception.Message -notlike 'Expected a trusted embedded*') { throw }
+                $accepted = $false
+            }
+            if ($accepted -ne ($status -eq 'Valid' -and $kind -eq 'Authenticode' -and $timestamp)) { exit 1 }
+        }
+        """
+        subprocess.run([shutil.which("pwsh") or "powershell.exe", "-NoProfile", "-NonInteractive",
+                        "-Command", command], env=dict(os.environ, VERIFY_SCRIPT=str(script)), check=True)
 
     def test_combined_pair_has_the_names_the_updaters_read(self):
         self.desktop_fixture()
@@ -1406,7 +1700,9 @@ class ToolchainTests(unittest.TestCase):
         self.assertIn('if [[ -n "${KIKI_TOOLCHAIN_PACKAGES:-}" ]]; then\n', script)
 
     def test_release_workflow_uses_only_the_pinned_toolchain(self):
-        workflow = (self.HOME / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        workflows = self.HOME / ".github/workflows"
+        workflow = (workflows / "windows-build.yml").read_text(encoding="utf-8")
+        workflow += (workflows / "release.yml").read_text(encoding="utf-8")
         self.assertIn("install: git curl tar bzip2 make perl\n", workflow)
         self.assertIn("run: bash tools/msys2_toolchain.sh\n", workflow)
         self.assertNotIn("mingw-w64-ucrt-x86_64", workflow)
