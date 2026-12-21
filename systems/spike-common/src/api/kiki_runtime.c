@@ -651,8 +651,7 @@ int runtime_nodebus_contract_legacy(void)
 
 uint64_t runtime_uart_monotonic_ns(void *user)
 {
-	(void)user;
-	return host_now_ns();
+	return runtime_device_now_ns((const kiki_runtime_t *)user);
 }
 
 /* Resolve the engine lazily. Devices may bind before an image is loaded. */
@@ -808,8 +807,7 @@ void runtime_pcm_sink_state(
 
 uint64_t runtime_feedback_clock(void *user)
 {
-	(void)user;
-	return host_now_ms();
+	return runtime_device_now_ms((const kiki_runtime_t *)user);
 }
 
 #ifndef KIKI_MACHINE_ONLY
@@ -1175,12 +1173,13 @@ void runtime_initialize_outputs(kiki_runtime_t *runtime)
 	nodebus_output_sink_set_optional_features(
 		&runtime->output_sink, runtime->optional_node_features);
 	nodebus_output_sink_set_clock(
-		&runtime->output_sink, runtime_feedback_clock, NULL);
+		&runtime->output_sink, runtime_feedback_clock, runtime);
 	runtime_install_devbus_observers(runtime);
 }
 
 void runtime_reset_outputs(kiki_runtime_t *runtime)
 {
+	atomic_store_explicit(&runtime->boot_clock_offset_ns, 0u, memory_order_release);
 	kiki_output_ring_init(&runtime->outputs);
 	kiki_output_levels_reader_reset(&runtime->output_levels_reader);
 	kiki_coil_ring_init(&runtime->coil_outputs);
@@ -3369,6 +3368,61 @@ static int runtime_configure_arm32_ball_diagnostics(
 	return 0;
 }
 
+static void runtime_boot_clock_advance_notify(void *user, uint64_t delta_ns)
+{
+	kiki_runtime_t *runtime = (kiki_runtime_t *)user;
+	if (!runtime || !delta_ns)
+		return;
+	atomic_fetch_add_explicit(
+		&runtime->boot_clock_offset_ns, delta_ns, memory_order_release);
+}
+
+static int runtime_external_host_busy(void *user)
+{
+	kiki_runtime_t *runtime = (kiki_runtime_t *)user;
+	if (!runtime || !runtime->node_bridge)
+		return 0;
+	return kiki_node_bridge_has_pending_host_request(runtime->node_bridge);
+}
+
+static int runtime_startup_complete_probe(
+	void *user, arm32_linux_startup_read_fn read, void *read_user)
+{
+	kiki_runtime_t *runtime = (kiki_runtime_t *)user;
+	if (!runtime)
+		return -1;
+	host_mutex_lock(&runtime->startup_mutex);
+	if (!runtime->startup.supported || runtime->startup.reason) {
+		host_mutex_unlock(&runtime->startup_mutex);
+		return -1;
+	}
+	if (runtime->startup.latched) {
+		host_mutex_unlock(&runtime->startup_mutex);
+		return 1;
+	}
+	if (!runtime->startup.completed) {
+		host_mutex_unlock(&runtime->startup_mutex);
+		return 0;
+	}
+	/* Runs only when all guest threads are quiescent. Any non-initializing
+	 * result (COMPLETE or UNKNOWN/UNAVAILABLE) disarms fast-forwarding. */
+	kiki_startup_observer_t probe = runtime->startup;
+	kiki_runtime_startup_status_t status;
+	memset(&status, 0, sizeof(status));
+	kiki_startup_snapshot(
+		&probe, &runtime->startup_profile, &runtime->startup_queue,
+		read, read_user, &status);
+	int result = 0;
+	if (status.status == KIKI_STARTUP_COMPLETE) {
+		runtime->startup.latched = 1;
+		result = 1;
+	} else if (status.status != KIKI_STARTUP_INITIALIZING) {
+		result = -1;
+	}
+	host_mutex_unlock(&runtime->startup_mutex);
+	return result;
+}
+
 static void runtime_startup_event(void *user, unsigned event, uint32_t tid,
     uint32_t sp, uint32_t lr, arm32_linux_startup_read_fn read, void *read_user)
 {
@@ -3378,7 +3432,13 @@ static void runtime_startup_event(void *user, unsigned event, uint32_t tid,
     host_mutex_lock(&runtime->startup_mutex);
     kiki_startup_event(&runtime->startup, &runtime->startup_profile, &runtime->startup_queue,
         event, tid, sp, lr, read, read_user);
+    int completed = runtime->startup.completed != 0;
+    int invalid = !runtime->startup.supported || runtime->startup.reason != 0;
     host_mutex_unlock(&runtime->startup_mutex);
+    if (invalid)
+        arm32_linux_disarm_boot_fast_forward(&runtime->linux, "startup_invalid");
+    else
+        arm32_linux_set_startup_root_completed(&runtime->linux, completed);
 }
 
 static void runtime_configure_startup(kiki_runtime_t *runtime, arm32_linux_cpu_config_t *config)
@@ -3412,6 +3472,12 @@ static void runtime_configure_startup(kiki_runtime_t *runtime, arm32_linux_cpu_c
     for (unsigned i = 0; i < ARM32_LINUX_STARTUP_POINT_COUNT; ++i) config->startup_addresses[i] = (uint32_t)addresses[i];
     config->startup_event = runtime_startup_event;
     config->startup_user = runtime;
+    config->startup_complete_probe = runtime_startup_complete_probe;
+    config->boot_clock_advance_notify = runtime_boot_clock_advance_notify;
+    config->boot_clock_user = runtime;
+    atomic_store_explicit(&runtime->boot_ff_disarm_requested, 0, memory_order_release);
+    config->boot_ff_external_disarm = &runtime->boot_ff_disarm_requested;
+    config->external_host_busy = runtime_external_host_busy;
 done:
     host_mutex_unlock(&runtime->startup_mutex);
 }
@@ -4518,8 +4584,9 @@ static int runtime_checkpoint_extension(void *user, int restoring)
 		return -1;
 	runtime_begin_device_checkpoint(runtime);
 	if (!restoring) {
-		checkpoint->captured_at_ms = host_now_ms();
-		checkpoint->captured_at_ns = host_now_ns();
+		checkpoint->captured_at_ms = runtime_device_now_ms(runtime);
+		checkpoint->captured_at_ns = runtime_device_now_ns(runtime);
+		checkpoint->captured_host_ms = host_now_ms();
 		/* Restore crosses an irreversible kernel boundary before this hook.
 		 * Normalize lighting here, where incomplete work can safely refuse. */
 		if (!nodebus_output_capture_lamps(&checkpoint->output_sink,
@@ -4619,7 +4686,9 @@ static int runtime_checkpoint_extension(void *user, int restoring)
 	memcpy(
 		runtime->coil_expiries, checkpoint->coil_expiries,
 		sizeof(runtime->coil_expiries));
-	uint64_t restored_at_ms = host_now_ms();
+	uint64_t restored_at_ms = runtime_device_now_ms(runtime);
+	uint64_t restored_at_ns = runtime_device_now_ns(runtime);
+	uint64_t restored_host_ms = host_now_ms();
 	nodebus_output_rebase_lamps(&runtime->output_sink, checkpoint->captured_at_ms, restored_at_ms);
 	nodebus_coil_program_rebase(&runtime->output_sink.coil_program,
 		checkpoint->captured_at_ms, restored_at_ms);
@@ -4639,18 +4708,18 @@ static int runtime_checkpoint_extension(void *user, int restoring)
 	kiki_output_ring_forget_motors(&runtime->outputs);
 	spike2_uart_motor_resync(&runtime->uart, previous_motor_slots);
 	spike2_uart_lcd_rebase(&runtime->uart, checkpoint->captured_at_ns,
-		host_now_ns());
+		restored_at_ns);
 	nodebus_bridge_lamp_rebase(&runtime->uart.bridge_lamp,
-		checkpoint->captured_at_ns, host_now_ns());
+		checkpoint->captured_at_ns, restored_at_ns);
 	runtime->active_coil_expiry_count = 0;
 	for (size_t index = 0; index < KIKI_COIL_EXPIRY_CAPACITY; ++index) {
 		kiki_coil_expiry_t *expiry = &runtime->coil_expiries[index];
 		if (!expiry->active || !expiry->due_ms)
 			continue;
-		uint64_t remaining_ms = expiry->due_ms > checkpoint->captured_at_ms
-			? expiry->due_ms - checkpoint->captured_at_ms : 0;
-		expiry->due_ms = restored_at_ms <= UINT64_MAX - remaining_ms
-			? restored_at_ms + remaining_ms : UINT64_MAX;
+		uint64_t remaining_ms = expiry->due_ms > checkpoint->captured_host_ms
+			? expiry->due_ms - checkpoint->captured_host_ms : 0;
+		expiry->due_ms = restored_host_ms <= UINT64_MAX - remaining_ms
+			? restored_host_ms + remaining_ms : UINT64_MAX;
 		++runtime->active_coil_expiry_count;
 	}
 	runtime->next_coil_delivery_sequence =
@@ -6670,6 +6739,12 @@ int32_t KIKI_CALL kiki_runtime_get_startup_status(const kiki_runtime_t *runtime,
         if (result) {
             status->status = KIKI_STARTUP_UNKNOWN; status->reason_flags = KIKI_STARTUP_REASON_UNREADABLE;
         }
+#ifndef KIKI_MACHINE_ONLY
+        else if (!runtime->machine && status->status == KIKI_STARTUP_COMPLETE) {
+            arm32_linux_disarm_boot_fast_forward(
+                &mutable_runtime->linux, "startup_complete_polled");
+        }
+#endif
     } else status->status = status->reason_flags & (KIKI_STARTUP_REASON_HOOKS |
         KIKI_STARTUP_REASON_UNREADABLE | KIKI_STARTUP_REASON_LINEAGE | KIKI_STARTUP_REASON_RESTORED)
         ? KIKI_STARTUP_UNKNOWN : KIKI_STARTUP_UNAVAILABLE;
@@ -7118,11 +7193,11 @@ int32_t KIKI_CALL kiki_runtime_read_output_levels(
 	runtime_begin_device_access(runtime);
 	if (runtime->output_sink.output_ring == &runtime->outputs)
 		kiki_output_levels_reader_sample(&runtime->output_levels_reader,
-			nodebus_output_read_levels, &runtime->output_sink, host_now_ms(), after_sequence,
+			nodebus_output_read_levels, &runtime->output_sink, runtime_device_now_ms(runtime), after_sequence,
 			lamps, lamp_capacity, gi, gi_capacity, levels);
 	else
 		kiki_output_levels_reader_read(&runtime->output_levels_reader,
-			&runtime->outputs, host_now_ms(), after_sequence,
+			&runtime->outputs, runtime_device_now_ms(runtime), after_sequence,
 			lamps, lamp_capacity, gi, gi_capacity, levels);
 	runtime_end_device_access(runtime);
 	return KIKI_STATUS_OK;
@@ -7172,7 +7247,7 @@ int32_t KIKI_CALL kiki_runtime_read_switch_rule(
 		return KIKI_STATUS_NOT_IMPLEMENTED;
 	runtime_begin_device_access(runtime);
 	int result = nodebus_output_switch_rule(&runtime->output_sink, driver->slot,
-		sw->bit_idx, driver->dr_idx, host_now_ms());
+		sw->bit_idx, driver->dr_idx, runtime_device_now_ms(runtime));
 	runtime_end_device_access(runtime);
 	if (result < 0) return KIKI_STATUS_NOT_IMPLEMENTED;
 	*armed = (uint32_t)result;
@@ -7208,10 +7283,12 @@ size_t KIKI_CALL kiki_runtime_poll_coils(
 	capacity = kiki_runtime_spike2_begin_coil_delivery(&runtime->driver_feedback, capacity);
 #endif
 	/* Reservation can wait behind another producer. Host pulse duration starts
-	 * when this batch is delivered, not before that wait. */
-	uint64_t now_ms = host_now_ms();
+	 * when this batch is delivered and tracks real host monotonic time, while
+	 * simulated reflex polling runs on the unified device clock. */
+	uint64_t device_now_ms = runtime_device_now_ms(runtime);
+	uint64_t host_ms = host_now_ms();
 	size_t count = nodebus_output_poll_reflex(
-		&runtime->output_sink, events, capacity, now_ms);
+		&runtime->output_sink, events, capacity, device_now_ms);
 	count += kiki_coil_ring_poll(
 		&runtime->coil_outputs, events + count, capacity - count);
 	for (size_t index = 0; index < count; ++index) {
@@ -7223,7 +7300,7 @@ size_t KIKI_CALL kiki_runtime_poll_coils(
 			expiry->value = event->value;
 			expiry->active = event->value != 0;
 			expiry->due_ms = event->value && event->duration_ms
-				? now_ms + event->duration_ms : 0;
+				? host_ms + event->duration_ms : 0;
 			int is_armed = expiry->active && expiry->due_ms != 0;
 			if (!was_armed && is_armed)
 				++runtime->active_coil_expiry_count;
@@ -7245,7 +7322,7 @@ size_t KIKI_CALL kiki_runtime_poll_coils(
 		     ++index) {
 			kiki_coil_expiry_t *expiry = &runtime->coil_expiries[index];
 			if (!expiry->occupied || !expiry->active || !expiry->due_ms ||
-			    now_ms < expiry->due_ms)
+			    host_ms < expiry->due_ms)
 				continue;
 			kiki_coil_event_t *event = &events[count++];
 			event->struct_size = (uint32_t)sizeof(*event);
@@ -7489,10 +7566,14 @@ static int32_t runtime_apply_switch_id(
 		runtime_end_device_access(runtime);
 		return set_status == SPIKE2_INPUT_RETRY ? KIKI_STATUS_INVALID_STATE : KIKI_STATUS_INVALID_ARGUMENT;
 	}
-	if (result.changed)
+	if (result.changed) {
+		if (kiki_runtime_state(runtime) == KIKI_RUNTIME_RUNNING)
+			atomic_store_explicit(
+				&runtime->boot_ff_disarm_requested, 2, memory_order_seq_cst);
 		runtime_publish_spike2_switch_change(
 			runtime, result.channel, result.bit_index, closed != 0,
-			host_now_ms());
+			runtime_device_now_ms(runtime));
+	}
 	runtime_end_device_access(runtime);
 	return KIKI_STATUS_OK;
 #endif
@@ -7518,10 +7599,14 @@ static int32_t runtime_apply_switch_numeric(
 		runtime_end_device_access(runtime);
 		return set_status == SPIKE2_INPUT_RETRY ? KIKI_STATUS_INVALID_STATE : KIKI_STATUS_INVALID_ARGUMENT;
 	}
-	if (result.changed)
+	if (result.changed) {
+		if (kiki_runtime_state(runtime) == KIKI_RUNTIME_RUNNING)
+			atomic_store_explicit(
+				&runtime->boot_ff_disarm_requested, 2, memory_order_seq_cst);
 		runtime_publish_spike2_switch_change(
 			runtime, result.channel, result.bit_index, closed != 0,
-			host_now_ms());
+			runtime_device_now_ms(runtime));
+	}
 	runtime_end_device_access(runtime);
 	return KIKI_STATUS_OK;
 #endif
@@ -7649,12 +7734,19 @@ static int32_t runtime_apply_switch_batch(
 		runtime_end_device_access(runtime);
 		return set_status == SPIKE2_INPUT_RETRY ? KIKI_STATUS_INVALID_STATE : KIKI_STATUS_INVALID_ARGUMENT;
 	}
-	uint64_t now_ms = host_now_ms();
+	int any_changed = 0;
+	for (size_t index = 0; index < count; ++index)
+		if (results[index].changed) { any_changed = 1; break; }
+	if (any_changed && kiki_runtime_state(runtime) == KIKI_RUNTIME_RUNNING)
+		atomic_store_explicit(
+			&runtime->boot_ff_disarm_requested, 2, memory_order_seq_cst);
+	uint64_t now_ms = runtime_device_now_ms(runtime);
 	for (size_t index = 0; index < count; ++index) {
-		if (results[index].changed)
+		if (results[index].changed) {
 			runtime_publish_spike2_switch_change(
 				runtime, results[index].channel, results[index].bit_index,
 				states[index].closed != 0, now_ms);
+		}
 	}
 	runtime_end_device_access(runtime);
 	return KIKI_STATUS_OK;

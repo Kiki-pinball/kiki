@@ -14,6 +14,7 @@ import re
 import sys
 
 SUPPORTED = {
+    "KIKI_BOOT_FAST_FORWARD",  # disable boot virtual-clock fast-forwarding (0)
     "KIKI_CPU_BACKEND",  # documented CPU override (VPX plugin README)
     "KIKI_LOG_NODEBUS",  # Gadget runtime debug environment, VPX plugin debug
     "KIKI_LOG_PROGRESS",  # Gadget runtime debug environment

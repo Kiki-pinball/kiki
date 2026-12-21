@@ -1821,8 +1821,10 @@ static int spike2_decode_motor_command(
 
 	if (!apply_effects && command != SPIKE2_OP_MOTOR_STATUS) return 1;
 	if (apply_effects) {
-		uint64_t host_ms = (uint64_t)atomic_load_explicit(
-			&uart->host_now_ms, memory_order_acquire);
+		uint64_t host_ms = uart->config.monotonic_ns
+			? uart->config.monotonic_ns(uart->config.callback_user) / UINT64_C(1000000)
+			: (uint64_t)atomic_load_explicit(
+				&uart->host_now_ms, memory_order_acquire);
 		if (host_ms > uart->now_ms)
 			uart->now_ms = host_ms;
 	}

@@ -23,6 +23,7 @@ kiki_node_bridge_t *kiki_node_bridge_create(
 void kiki_node_bridge_destroy(kiki_node_bridge_t *bridge);
 
 int kiki_node_bridge_has_claims(const kiki_node_bridge_t *bridge);
+int kiki_node_bridge_has_pending_host_request(const kiki_node_bridge_t *bridge);
 int32_t kiki_node_bridge_configure_board(
 	kiki_node_bridge_t *bridge,
 	const kiki_node_board_config_t *config,

@@ -178,6 +178,16 @@ void guest_futex_broadcast_all_locked(guest_futex_table_t *table)
 	}
 }
 
+void guest_futex_broadcast_timed_locked(guest_futex_table_t *table)
+{
+	for (size_t index = 0; index < GUEST_FUTEX_BUCKET_COUNT; index++) {
+		for (guest_futex_waiter_t *waiter = table->buckets[index].head;
+		     waiter; waiter = waiter->next)
+			if (waiter->has_deadline)
+				host_cond_broadcast(&waiter->cond);
+	}
+}
+
 void guest_futex_interrupt_all_locked(guest_futex_table_t *table)
 {
 	for (size_t index = 0; index < GUEST_FUTEX_BUCKET_COUNT; index++) {

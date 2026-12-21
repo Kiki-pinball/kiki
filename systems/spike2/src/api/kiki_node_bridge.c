@@ -63,6 +63,7 @@ struct kiki_node_bridge {
 	kiki_node_claim_t claims[KIKI_NODE_ADDRESS_COUNT];
 	uint32_t claim_count;
 	uint32_t sealed;
+	uint8_t has_wait_for_host;
 	kiki_node_response_rule_entry_t
 		response_rules[KIKI_NODE_RESPONSE_RULE_CAPACITY];
 	uint32_t response_rule_count;
@@ -311,6 +312,23 @@ int kiki_node_bridge_has_claims(const kiki_node_bridge_t *bridge)
 	return bridge && bridge->claim_count != 0;
 }
 
+int kiki_node_bridge_has_pending_host_request(const kiki_node_bridge_t *bridge)
+{
+	if (!bridge || !bridge->has_wait_for_host)
+		return 0;
+	uint64_t acknowledged = atomic_load_explicit(
+		&bridge->acknowledged_sequence, memory_order_acquire);
+	for (size_t index = 0; index < KIKI_NODE_ADDRESS_COUNT; index++) {
+		if (!bridge->claims[index].wait_for_host)
+			continue;
+		if (atomic_load_explicit(
+			    &bridge->claims[index].pending_sequence,
+			    memory_order_acquire) > acknowledged)
+			return 1;
+	}
+	return 0;
+}
+
 int32_t kiki_node_bridge_configure_board(
 	kiki_node_bridge_t *bridge,
 	const kiki_node_board_config_t *config,
@@ -370,6 +388,8 @@ int32_t kiki_node_bridge_configure_board(
 	claim->flags = config->flags & ~KIKI_NODE_BOARD_FLAG_WAIT_FOR_HOST;
 	claim->wait_for_host =
 		(config->flags & KIKI_NODE_BOARD_FLAG_WAIT_FOR_HOST) != 0;
+	if (claim->wait_for_host)
+		bridge->has_wait_for_host = 1;
 	memcpy(
 		claim->capture_commands, config->capture_commands,
 		sizeof(claim->capture_commands));

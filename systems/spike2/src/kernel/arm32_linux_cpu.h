@@ -300,6 +300,22 @@ typedef struct {
     uint32_t startup_addresses[ARM32_LINUX_STARTUP_POINT_COUNT];
     arm32_linux_startup_event_fn startup_event;
     void *startup_user;
+	/* Optional callbacks for boot virtual-clock fast-forwarding:
+	 * startup_complete_probe returns 1 when startup is complete, 0 while
+	 * still initializing, and -1 on fatal/invalid startup state.
+	 * boot_clock_advance_notify receives every monotonic virtual-clock delta
+	 * (in nanoseconds) so host-side simulated devices stay aligned with guest
+	 * time; it must be lock-free and never re-enter the kernel. */
+	int (*startup_complete_probe)(
+		void *user, arm32_linux_startup_read_fn read, void *read_user);
+	void (*boot_clock_advance_notify)(void *user, uint64_t delta_ns);
+	void *boot_clock_user;
+	/* Optional lock-free callbacks/flags owned by the caller for the kernel's
+	 * entire lifetime:
+	 * boot_ff_external_disarm: mutable atomic_int (0=armed, 1=committing, 2=disarmed).
+	 * external_host_busy: non-zero while host-acknowledged node work is pending. */
+	void *boot_ff_external_disarm;
+	int (*external_host_busy)(void *user);
 } arm32_linux_cpu_config_t;
 
 /* Opaque, caller-owned handle. Destroy the kernel before its caller-owned CPU. */
@@ -645,6 +661,9 @@ void arm32_linux_request_stop(arm32_linux_t *linux);
  * time. Returns 0, or -1 for an uninitialized kernel. */
 int arm32_linux_set_paused(arm32_linux_t *linux, int paused);
 int arm32_linux_is_paused(const arm32_linux_t *linux);
+void arm32_linux_set_startup_root_completed(arm32_linux_t *linux, int completed);
+void arm32_linux_disarm_boot_fast_forward(arm32_linux_t *linux, const char *reason);
+uint64_t arm32_linux_boot_clock_offset_ns(const arm32_linux_t *linux);
 
 #if defined(KIKI_ARM32_LINUX_TEST_SUPPORT)
 /* One-shot admission gate for deterministic checkpoint/late-executor tests.

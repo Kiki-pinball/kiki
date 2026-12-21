@@ -250,6 +250,8 @@ struct kiki_runtime {
     machine_startup_profile_t startup_profile;
     machine_event_queue_profile_t startup_queue;
 	atomic_int state;
+	atomic_uint_least64_t boot_clock_offset_ns;
+	atomic_int boot_ff_disarm_requested;
 	char game_path[KIKI_PATH_CAPACITY];
 	char game_root_path[KIKI_PATH_CAPACITY];
 	char guest_game_path[KIKI_PATH_CAPACITY];
@@ -445,6 +447,7 @@ struct kiki_runtime_checkpoint {
 	size_t active_coil_expiry_count;
 	uint64_t next_coil_delivery_sequence;
 	uint64_t captured_at_ms;
+	uint64_t captured_host_ms;
 	uint64_t payload_bytes;
 };
 #endif
@@ -480,6 +483,27 @@ size_t runtime_write_pcm(
 void runtime_pcm_sink_state(
 	void *user, size_t *pending_frames, uint64_t *underrun_frames);
 uint64_t runtime_feedback_clock(void *user);
+static inline uint64_t runtime_device_now_ns(const kiki_runtime_t *runtime)
+{
+	uint64_t now_ns = host_now_ns();
+	if (!runtime)
+		return now_ns;
+	uint64_t offset_ns = atomic_load_explicit(
+		(atomic_uint_least64_t *)&runtime->boot_clock_offset_ns,
+		memory_order_acquire);
+	return now_ns > UINT64_MAX - offset_ns ? UINT64_MAX : now_ns + offset_ns;
+}
+
+static inline uint64_t runtime_device_now_ms(const kiki_runtime_t *runtime)
+{
+	uint64_t now_ms = host_now_ms();
+	if (!runtime)
+		return now_ms;
+	uint64_t offset_ms = atomic_load_explicit(
+		(atomic_uint_least64_t *)&runtime->boot_clock_offset_ns,
+		memory_order_acquire) / UINT64_C(1000000);
+	return now_ms > UINT64_MAX - offset_ms ? UINT64_MAX : now_ms + offset_ms;
+}
 void runtime_publish_display_text(
 	void *user, const kiki_linux_display_text_frame_t *observed);
 void runtime_install_devbus_observers(kiki_runtime_t *runtime);

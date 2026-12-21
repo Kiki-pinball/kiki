@@ -290,10 +290,13 @@ enum {
 #define ARM32_IO_MASK_BIT(fd_type) (UINT32_C(1) << (unsigned)(fd_type))
 #define ARM32_IO_MASK_ALL          UINT32_MAX
 
+struct arm32_linux_thread;
+
 typedef struct arm32_io_waiter {
 	uint32_t mask;
 	int woken;
 	host_cond_t *cond;
+	struct arm32_linux_thread *thread;
 	struct arm32_io_waiter *next;
 } arm32_io_waiter_t;
 
@@ -580,6 +583,9 @@ typedef struct arm32_linux_thread {
 	uint64_t max_slice_ns;
 	uint32_t slice_blocks;
 	int boot_waking;
+	uint32_t timed_wait_kind;
+	uint64_t timed_wait_deadline_ns;
+	host_cond_t *timed_wait_cond;
 } arm32_linux_thread_t;
 
 typedef enum {
@@ -691,17 +697,30 @@ typedef struct {
 	uint64_t max_ns;
 } arm32_boot_wait_bucket_t;
 
+typedef enum {
+	ARM32_TIMED_WAIT_NONE = 0,
+	ARM32_TIMED_WAIT_STATE_COND = 1,
+	ARM32_TIMED_WAIT_TIMER = 2,
+	ARM32_TIMED_WAIT_FUTEX = 3,
+	ARM32_TIMED_WAIT_UART = 4,
+} arm32_timed_wait_kind_t;
+
+typedef struct {
+	int wake_futex;
+	int wake_uart;
+} arm32_boot_ff_wakes_t;
+
 typedef struct {
 	int dumped;
 	uint64_t start_ns;
 	uint64_t end_ns;
 	uint64_t last_state_ns;
-	uint32_t bql_waiters;
-	uint32_t waking_waiters;
 	uint32_t finite_waiters;
-	uint32_t external_busy;
 	int audio_pcm_started;
 	uint64_t any_runnable_ns;
+	uint64_t runnable_exec_ns;
+	uint64_t runnable_bql_ns;
+	uint64_t runnable_waking_ns;
 	uint64_t all_blocked_any_ns;
 	uint64_t all_blocked_finite_no_ext_no_audio_ns;
 	uint64_t all_blocked_finite_no_ext_incl_audio_ns;
@@ -731,6 +750,8 @@ typedef struct {
 	uint64_t read_calls;
 	uint64_t read_bytes;
 	uint64_t read_ns;
+	uint64_t fsync_calls;
+	uint64_t fsync_ns;
 	uint64_t brk_calls;
 	uint32_t brk_peak;
 	uint64_t mmap_anon_count;
@@ -778,6 +799,10 @@ struct arm32_linux_impl {
 	atomic_int pause_requested;
 	atomic_uint_fast64_t pause_started_host_ns;
 	atomic_uint_fast64_t paused_total_ns;
+	/* Monotonic virtual-clock offset accumulated during boot fast-forwarding.
+	 * Only ever increased under state_lock (wrapped in pause_seq), and never
+	 * decremented after disarm so guest clocks remain strictly monotonic. */
+	atomic_uint_fast64_t boot_clock_offset_ns;
 	uint32_t creation_mask;
 	uint32_t slice_instructions;
 	int concurrent_execution;
@@ -1109,6 +1134,26 @@ struct arm32_linux_impl {
 		ARM32_LINUX_GUEST_TRACE_POINT_CAPACITY];
 	uint64_t suppressed_enotdir_opens;
 	uint8_t *read_scratch;
+	/* Always-maintained occupancy counters under state_lock so both boot
+	 * profiling and boot virtual-clock fast-forwarding share one truth. */
+	uint32_t sched_bql_waiters;
+	uint32_t sched_waking_waiters;
+	uint32_t sched_external_busy;
+	/* Boot virtual-clock fast-forwarding state. */
+	atomic_int boot_ff_armed;
+	atomic_int boot_ff_disarmed;
+	atomic_int boot_startup_root_completed;
+	int boot_ff_enabled;
+	uint64_t boot_ff_max_offset_ns;
+	uint64_t boot_ff_jumps;
+	uint64_t boot_ff_last_startup_check_guest_ns;
+	const char *boot_ff_disarm_reason;
+	atomic_int *boot_ff_external_disarm;
+	int (*external_host_busy)(void *user);
+	int (*startup_complete_probe)(
+		void *user, arm32_linux_startup_read_fn read, void *read_user);
+	void (*boot_clock_advance_notify)(void *user, uint64_t delta_ns);
+	void *boot_clock_user;
 	arm32_boot_profile_t *boot_profile;
 };
 
@@ -1293,11 +1338,17 @@ static int checkpoint_requested(arm32_linux_impl_t *impl);
 static int32_t linux_host_error(void);
 static uint64_t monotonic_nanoseconds(void);
 static int execution_pause_requested(const arm32_linux_impl_t *impl);
+static uint64_t guest_clock_host_nanoseconds(
+	const arm32_linux_impl_t *impl);
 static uint64_t guest_monotonic_nanoseconds(
 	const arm32_linux_impl_t *impl);
 static uint64_t guest_realtime_nanoseconds(
 	const arm32_linux_impl_t *impl);
 static uint64_t host_realtime_nanoseconds(void);
+static int startup_read(
+	void *user, uint32_t address, void *destination, size_t length);
+static void boot_ff_disarm_locked(arm32_linux_impl_t *impl, const char *reason);
+static void signal_timed_state_waiters_locked(arm32_linux_impl_t *impl);
 
 /* state_lock protects the executor list and CPU lifetimes. The asynchronous
  * stop request is consumed by the execution owner, including requests made
@@ -1323,10 +1374,25 @@ static void signal_execution_state_locked(arm32_linux_impl_t *impl)
 		host_cond_broadcast(&impl->execution_cond);
 }
 
+static void mark_thread_waking_locked(
+	arm32_linux_impl_t *impl, arm32_linux_thread_t *thread);
+
 static void signal_uart_ready_locked(arm32_linux_impl_t *impl)
 {
-	if (impl->uart_waiters)
+	if (impl->uart_waiters) {
+		if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed) ||
+		    impl->boot_profile) {
+			host_mutex_lock(&impl->state_lock);
+			for (arm32_linux_thread_t *t = impl->threads; t; t = t->next) {
+				if (!t->pooled && !t->done &&
+				    t->diagnostic_state == ARM32_LINUX_THREAD_WAITING &&
+				    t->diagnostic_wait_reason == ARM32_LINUX_THREAD_WAIT_UART)
+					mark_thread_waking_locked(impl, t);
+			}
+			host_mutex_unlock(&impl->state_lock);
+		}
 		host_cond_broadcast(&impl->uart_ready);
+	}
 }
 
 static void signal_node_request_space_locked(arm32_linux_impl_t *impl)
@@ -1338,9 +1404,11 @@ static void signal_node_request_space_locked(arm32_linux_impl_t *impl)
 static void request_process_stop_locked(arm32_linux_impl_t *impl)
 {
 	impl->stop_requested = 1;
+	boot_ff_disarm_locked(impl, "stop");
 	request_execution_interrupt_locked(impl);
 	signal_execution_state_locked(impl);
 	signal_io_state_locked(impl);
+	signal_timed_state_waiters_locked(impl);
 	signal_timer_state_locked(impl);
 }
 
@@ -1530,6 +1598,243 @@ static void topology_profile_record(
 	impl->topology_profile_started_ns = finished;
 }
 
+static void mark_thread_waking_locked(
+	arm32_linux_impl_t *impl, arm32_linux_thread_t *thread)
+{
+	if (impl && thread && !thread->boot_waking) {
+		thread->boot_waking = 1;
+		impl->sched_waking_waiters++;
+	}
+}
+
+static uint64_t guest_monotonic_ms(const arm32_linux_impl_t *impl)
+{
+	return guest_monotonic_nanoseconds(impl) / UINT64_C(1000000);
+}
+
+static uint64_t guest_monotonic_ns_to_clock_ns(
+	const arm32_linux_impl_t *impl, uint64_t target_mono_ns)
+{
+	if (!impl || !impl->guest_monotonic_origin_host_ns)
+		return target_mono_ns;
+	if (target_mono_ns <= impl->guest_monotonic_origin_value_ns)
+		return impl->guest_monotonic_origin_host_ns;
+	uint64_t delta = target_mono_ns - impl->guest_monotonic_origin_value_ns;
+	return impl->guest_monotonic_origin_host_ns > UINT64_MAX - delta
+		? UINT64_MAX : impl->guest_monotonic_origin_host_ns + delta;
+}
+
+static uint64_t guest_realtime_ns_to_clock_ns(
+	const arm32_linux_impl_t *impl, uint64_t target_rt_ns)
+{
+	if (!impl || !impl->guest_realtime_origin_host_ns)
+		return guest_clock_host_nanoseconds(impl);
+	if (target_rt_ns <= impl->guest_realtime_origin_value_ns)
+		return impl->guest_realtime_origin_host_ns;
+	uint64_t delta = target_rt_ns - impl->guest_realtime_origin_value_ns;
+	return impl->guest_realtime_origin_host_ns > UINT64_MAX - delta
+		? UINT64_MAX : impl->guest_realtime_origin_host_ns + delta;
+}
+
+static void signal_timed_state_waiters_locked(arm32_linux_impl_t *impl)
+{
+	if (!impl)
+		return;
+	for (arm32_linux_thread_t *t = impl->threads; t; t = t->next) {
+		if (!t->pooled &&
+		    t->timed_wait_kind == ARM32_TIMED_WAIT_STATE_COND &&
+		    t->timed_wait_cond) {
+			if (t->timed_wait_cond == &impl->io_ready_cond)
+				host_cond_broadcast(t->timed_wait_cond);
+			else
+				host_cond_signal(t->timed_wait_cond);
+		}
+	}
+}
+
+static void boot_ff_disarm_locked(arm32_linux_impl_t *impl, const char *reason)
+{
+	if (!impl)
+		return;
+	atomic_store_explicit(&impl->boot_ff_disarmed, 1, memory_order_release);
+	if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed)) {
+		atomic_store_explicit(&impl->boot_ff_armed, 0, memory_order_release);
+		if (!impl->boot_ff_disarm_reason)
+			impl->boot_ff_disarm_reason = reason ? reason : "disarmed";
+	}
+}
+
+static void boot_clock_maybe_advance_locked(
+	arm32_linux_impl_t *impl, arm32_linux_thread_t *self_thread,
+	arm32_boot_ff_wakes_t *wakes)
+{
+	if (!impl ||
+	    !atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed))
+		return;
+	if (impl->boot_ff_external_disarm &&
+	    atomic_load_explicit(
+		    impl->boot_ff_external_disarm, memory_order_seq_cst) >= 2) {
+		boot_ff_disarm_locked(impl, "user_switch");
+		return;
+	}
+	if (impl->stop_requested || impl->execution_paused ||
+	    checkpoint_requested(impl) || impl->topology_exclusive)
+		return;
+	if (impl->active_executors > 0 || impl->runnable_threads > 0 ||
+	    impl->sched_bql_waiters > 0 || impl->sched_waking_waiters > 0 ||
+	    impl->sched_external_busy > 0)
+		return;
+	if (impl->external_host_busy &&
+	    impl->external_host_busy(impl->boot_clock_user))
+		return;
+
+	int found = 0;
+	uint64_t earliest = UINT64_MAX;
+	for (arm32_linux_thread_t *t = impl->threads; t; t = t->next) {
+		if (t->pooled || t->done ||
+		    t->timed_wait_kind == ARM32_TIMED_WAIT_NONE)
+			continue;
+		if (!found || t->timed_wait_deadline_ns < earliest) {
+			earliest = t->timed_wait_deadline_ns;
+			found = 1;
+		}
+	}
+	if (!found)
+		return;
+
+	uint64_t now_clock = guest_clock_host_nanoseconds(impl);
+	uint64_t delta_ns = earliest > now_clock ? earliest - now_clock : 0u;
+	if (impl->startup_complete_probe &&
+	    atomic_load_explicit(
+		    &impl->boot_startup_root_completed, memory_order_acquire)) {
+		uint64_t now_mono = guest_monotonic_nanoseconds(impl);
+		uint64_t after_mono = delta_ns > UINT64_MAX - now_mono
+			? UINT64_MAX : now_mono + delta_ns;
+		if (!impl->boot_ff_last_startup_check_guest_ns ||
+		    now_mono < impl->boot_ff_last_startup_check_guest_ns ||
+		    after_mono - impl->boot_ff_last_startup_check_guest_ns >= UINT64_C(20000000)) {
+			kiki_cpu_t *probe_cpu = (self_thread && self_thread->cpu)
+				? self_thread->cpu
+				: (impl->main_thread ? impl->main_thread->cpu : NULL);
+			if (probe_cpu) {
+				impl->boot_ff_last_startup_check_guest_ns = now_mono;
+				int probe = impl->startup_complete_probe(
+					impl->startup_user, startup_read, probe_cpu);
+				if (probe != 0) {
+					boot_ff_disarm_locked(
+						impl,
+						probe > 0 ? "startup_complete" : "startup_probe_invalid");
+					return;
+				}
+				/* Host time elapsed during the probe; resample before
+				 * committing the delta and running the wake sweep. */
+				now_clock = guest_clock_host_nanoseconds(impl);
+				delta_ns = earliest > now_clock ? earliest - now_clock : 0u;
+			}
+		}
+	}
+	if (delta_ns > 0) {
+		int claimed_commit = 0;
+		if (impl->boot_ff_external_disarm) {
+			int expected = 0;
+			if (!atomic_compare_exchange_strong_explicit(
+				    impl->boot_ff_external_disarm, &expected, 1,
+				    memory_order_seq_cst, memory_order_seq_cst)) {
+				boot_ff_disarm_locked(impl, "user_switch");
+				return;
+			}
+			claimed_commit = 1;
+		}
+		uint64_t cur_offset = atomic_load_explicit(
+			&impl->boot_clock_offset_ns, memory_order_relaxed);
+		if (cur_offset >= impl->boot_ff_max_offset_ns ||
+		    delta_ns > impl->boot_ff_max_offset_ns - cur_offset) {
+			if (claimed_commit) {
+				int expected = 1;
+				(void)atomic_compare_exchange_strong_explicit(
+					impl->boot_ff_external_disarm, &expected, 0,
+					memory_order_seq_cst, memory_order_seq_cst);
+			}
+			boot_ff_disarm_locked(impl, "max_offset");
+			return;
+		}
+		uint64_t new_offset = cur_offset + delta_ns;
+		atomic_fetch_add(&impl->pause_seq, 1u);
+		atomic_store_explicit(&impl->boot_clock_offset_ns,
+			new_offset, memory_order_release);
+		atomic_fetch_add(&impl->pause_seq, 1u);
+		impl->boot_ff_jumps++;
+		if (impl->boot_clock_advance_notify)
+			impl->boot_clock_advance_notify(impl->boot_clock_user, delta_ns);
+		if (claimed_commit) {
+			int expected = 1;
+			if (!atomic_compare_exchange_strong_explicit(
+				    impl->boot_ff_external_disarm, &expected, 0,
+				    memory_order_seq_cst, memory_order_seq_cst))
+				boot_ff_disarm_locked(impl, "user_switch");
+		}
+		if (new_offset >= impl->boot_ff_max_offset_ns)
+			boot_ff_disarm_locked(impl, "max_offset");
+	}
+	uint64_t target_clock = now_clock > UINT64_MAX - delta_ns
+		? UINT64_MAX : now_clock + delta_ns;
+	int wake_timer = 0;
+	for (arm32_linux_thread_t *t = impl->threads; t; t = t->next) {
+		if (t->pooled || t->done ||
+		    t->timed_wait_kind == ARM32_TIMED_WAIT_NONE)
+			continue;
+		if (t->timed_wait_deadline_ns > target_clock)
+			continue;
+		if (t == self_thread) {
+			if (t->timed_wait_kind == ARM32_TIMED_WAIT_FUTEX ||
+			    t->timed_wait_kind == ARM32_TIMED_WAIT_UART)
+				mark_thread_waking_locked(impl, t);
+			continue;
+		}
+		mark_thread_waking_locked(impl, t);
+		switch (t->timed_wait_kind) {
+		case ARM32_TIMED_WAIT_STATE_COND:
+			if (t->timed_wait_cond) {
+				if (t->timed_wait_cond == &impl->io_ready_cond)
+					host_cond_broadcast(t->timed_wait_cond);
+				else
+					host_cond_signal(t->timed_wait_cond);
+			}
+			break;
+		case ARM32_TIMED_WAIT_TIMER:
+			wake_timer = 1;
+			break;
+		case ARM32_TIMED_WAIT_FUTEX:
+			if (wakes) wakes->wake_futex = 1;
+			break;
+		case ARM32_TIMED_WAIT_UART:
+			if (wakes) wakes->wake_uart = 1;
+			break;
+		default:
+			break;
+		}
+	}
+	if (wake_timer)
+		signal_timer_state_locked(impl);
+}
+
+static void boot_clock_flush_external_wakes(
+	arm32_linux_impl_t *impl, const arm32_boot_ff_wakes_t *wakes)
+{
+	if (!impl || !wakes)
+		return;
+	if (wakes->wake_futex && impl->futex_sync_initialized) {
+		host_mutex_lock(&impl->futex_lock);
+		guest_futex_broadcast_timed_locked(&impl->futex_table);
+		host_mutex_unlock(&impl->futex_lock);
+	}
+	if (wakes->wake_uart && impl->uart_sync_initialized) {
+		host_mutex_lock(&impl->uart_lock);
+		signal_uart_ready_locked(impl);
+		host_mutex_unlock(&impl->uart_lock);
+	}
+}
+
 static void boot_profile_account_locked(arm32_linux_impl_t *impl, uint64_t now_ns)
 {
 	arm32_boot_profile_t *bp = impl->boot_profile;
@@ -1543,12 +1848,19 @@ static void boot_profile_account_locked(arm32_linux_impl_t *impl, uint64_t now_n
 		return;
 	uint64_t dt = now_ns - bp->last_state_ns;
 	bp->last_state_ns = now_ns;
-	if (impl->runnable_threads > 0 || bp->bql_waiters > 0 || bp->waking_waiters > 0) {
+	if (impl->runnable_threads > 0 || impl->sched_bql_waiters > 0 ||
+	    impl->sched_waking_waiters > 0) {
 		bp->any_runnable_ns += dt;
+		if (impl->runnable_threads > 0)
+			bp->runnable_exec_ns += dt;
+		else if (impl->sched_bql_waiters > 0)
+			bp->runnable_bql_ns += dt;
+		else
+			bp->runnable_waking_ns += dt;
 		return;
 	}
 	bp->all_blocked_any_ns += dt;
-	if (bp->external_busy > 0) {
+	if (impl->sched_external_busy > 0) {
 		bp->all_blocked_ext_busy_ns += dt;
 	} else if (bp->finite_waiters > 0) {
 		bp->all_blocked_finite_no_ext_incl_audio_ns += dt;
@@ -1562,14 +1874,21 @@ static void boot_profile_account_locked(arm32_linux_impl_t *impl, uint64_t now_n
 static uint64_t boot_profile_wait_enter(
 	arm32_linux_impl_t *impl, int is_finite, int is_external)
 {
-	arm32_boot_profile_t *bp = impl ? impl->boot_profile : NULL;
-	if (!bp)
+	if (!impl)
+		return 0u;
+	arm32_boot_profile_t *bp = impl->boot_profile;
+	if (!bp &&
+	    (!is_external ||
+	     !atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed)))
 		return 0u;
 	host_mutex_lock(&impl->state_lock);
-	uint64_t now = monotonic_nanoseconds();
-	boot_profile_account_locked(impl, now);
-	if (is_finite) bp->finite_waiters++;
-	if (is_external) bp->external_busy++;
+	uint64_t now = bp ? monotonic_nanoseconds() : 1u;
+	if (!now) now = 1u;
+	if (bp) {
+		boot_profile_account_locked(impl, now);
+		if (is_finite) bp->finite_waiters++;
+	}
+	if (is_external) impl->sched_external_busy++;
 	host_mutex_unlock(&impl->state_lock);
 	return now;
 }
@@ -1579,43 +1898,45 @@ static void boot_profile_wait_exit(
 	uint32_t kind, uint32_t pc, uint64_t started_ns,
 	int is_finite, int is_external, int mark_waking)
 {
-	arm32_boot_profile_t *bp = impl ? impl->boot_profile : NULL;
-	if (!bp || !started_ns)
+	if (!impl || !started_ns)
 		return;
+	arm32_boot_profile_t *bp = impl->boot_profile;
 	host_mutex_lock(&impl->state_lock);
-	uint64_t now = monotonic_nanoseconds();
-	boot_profile_account_locked(impl, now);
-	if (is_finite && bp->finite_waiters) bp->finite_waiters--;
-	if (is_external && bp->external_busy) bp->external_busy--;
-	if (mark_waking && thread && !thread->boot_waking) {
-		thread->boot_waking = 1;
-		bp->waking_waiters++;
+	uint64_t now = bp ? monotonic_nanoseconds() : 0u;
+	if (bp) {
+		boot_profile_account_locked(impl, now);
+		if (is_finite && bp->finite_waiters) bp->finite_waiters--;
 	}
-	uint64_t elapsed_ns = now >= started_ns ? now - started_ns : 0u;
-	if (kind < ARM32_BOOT_WAIT_KIND_COUNT) {
-		bp->wait_count[kind]++;
-		bp->wait_ns[kind] += elapsed_ns;
-		if (pc) {
-			int found = 0;
-			for (uint32_t i = 0; i < bp->wait_bucket_count; i++) {
-				if (bp->wait_buckets[i].pc == pc &&
-				    bp->wait_buckets[i].kind == kind) {
-					bp->wait_buckets[i].count++;
-					bp->wait_buckets[i].total_ns += elapsed_ns;
-					if (elapsed_ns > bp->wait_buckets[i].max_ns)
-						bp->wait_buckets[i].max_ns = elapsed_ns;
-					found = 1;
-					break;
+	if (is_external && impl->sched_external_busy) impl->sched_external_busy--;
+	if (mark_waking)
+		mark_thread_waking_locked(impl, thread);
+	if (bp) {
+		uint64_t elapsed_ns = now >= started_ns ? now - started_ns : 0u;
+		if (kind < ARM32_BOOT_WAIT_KIND_COUNT) {
+			bp->wait_count[kind]++;
+			bp->wait_ns[kind] += elapsed_ns;
+			if (pc) {
+				int found = 0;
+				for (uint32_t i = 0; i < bp->wait_bucket_count; i++) {
+					if (bp->wait_buckets[i].pc == pc &&
+					    bp->wait_buckets[i].kind == kind) {
+						bp->wait_buckets[i].count++;
+						bp->wait_buckets[i].total_ns += elapsed_ns;
+						if (elapsed_ns > bp->wait_buckets[i].max_ns)
+							bp->wait_buckets[i].max_ns = elapsed_ns;
+						found = 1;
+						break;
+					}
 				}
-			}
-			if (!found && bp->wait_bucket_count < ARM32_BOOT_WAIT_BUCKETS) {
-				arm32_boot_wait_bucket_t *b =
-					&bp->wait_buckets[bp->wait_bucket_count++];
-				b->pc = pc;
-				b->kind = kind;
-				b->count = 1;
-				b->total_ns = elapsed_ns;
-				b->max_ns = elapsed_ns;
+				if (!found && bp->wait_bucket_count < ARM32_BOOT_WAIT_BUCKETS) {
+					arm32_boot_wait_bucket_t *b =
+						&bp->wait_buckets[bp->wait_bucket_count++];
+					b->pc = pc;
+					b->kind = kind;
+					b->count = 1;
+					b->total_ns = elapsed_ns;
+					b->max_ns = elapsed_ns;
+				}
 			}
 		}
 	}
@@ -1745,6 +2066,19 @@ static void boot_profile_dump(arm32_linux_impl_t *impl)
 	        (unsigned long long)bp->agent_defer_park,
 	        (unsigned long long)bp->agent_defer_timeout,
 	        (unsigned long long)hook_hits);
+	(void)kiki_run_log_printf("boot_profile.log",
+	        "[boot-profile-ff] enabled=%d jumps=%llu offset_ms=%.2f disarm_reason=%s "
+	        "exec_ms=%.2f bql_ms=%.2f waking_ms=%.2f fsync=%llu(%.2fms)\n",
+	        impl->boot_ff_enabled,
+	        (unsigned long long)impl->boot_ff_jumps,
+	        (double)atomic_load_explicit(
+		        &impl->boot_clock_offset_ns, memory_order_relaxed) / 1e6,
+	        impl->boot_ff_disarm_reason ? impl->boot_ff_disarm_reason : "none",
+	        (double)bp->runnable_exec_ns / 1e6,
+	        (double)bp->runnable_bql_ns / 1e6,
+	        (double)bp->runnable_waking_ns / 1e6,
+	        (unsigned long long)bp->fsync_calls,
+	        (double)bp->fsync_ns / 1e6);
 	for (uint32_t k = 0; k < ARM32_BOOT_WAIT_KIND_COUNT; k++) {
 		if (!bp->wait_count[k])
 			continue;
@@ -1818,6 +2152,19 @@ static void boot_profile_dump(arm32_linux_impl_t *impl)
 	        (unsigned long long)bp->agent_defer_park,
 	        (unsigned long long)bp->agent_defer_timeout,
 	        (unsigned long long)hook_hits);
+	fprintf(stderr,
+	        "[boot-profile-ff] enabled=%d jumps=%llu offset_ms=%.2f disarm_reason=%s "
+	        "exec_ms=%.2f bql_ms=%.2f waking_ms=%.2f fsync=%llu(%.2fms)\n",
+	        impl->boot_ff_enabled,
+	        (unsigned long long)impl->boot_ff_jumps,
+	        (double)atomic_load_explicit(
+		        &impl->boot_clock_offset_ns, memory_order_relaxed) / 1e6,
+	        impl->boot_ff_disarm_reason ? impl->boot_ff_disarm_reason : "none",
+	        (double)bp->runnable_exec_ns / 1e6,
+	        (double)bp->runnable_bql_ns / 1e6,
+	        (double)bp->runnable_waking_ns / 1e6,
+	        (unsigned long long)bp->fsync_calls,
+	        (double)bp->fsync_ns / 1e6);
 	for (uint32_t k = 0; k < ARM32_BOOT_WAIT_KIND_COUNT; k++) {
 		if (!bp->wait_count[k])
 			continue;
@@ -1845,23 +2192,22 @@ static void set_thread_state_locked(
 	arm32_linux_thread_t *thread, uint32_t state, uint32_t wait_reason)
 {
 	arm32_linux_impl_t *impl = thread->process;
-	if (impl->boot_profile) {
-		arm32_boot_profile_t *bp = impl->boot_profile;
+	if (impl->boot_profile)
 		boot_profile_account_locked(impl, monotonic_nanoseconds());
-		if (thread->boot_waking &&
-		    (state != ARM32_LINUX_THREAD_WAITING ||
-		     wait_reason == ARM32_LINUX_THREAD_WAIT_BQL)) {
-			thread->boot_waking = 0;
-			if (bp->waking_waiters) bp->waking_waiters--;
-		}
-		if (thread->diagnostic_state == ARM32_LINUX_THREAD_WAITING &&
-		    thread->diagnostic_wait_reason == ARM32_LINUX_THREAD_WAIT_BQL &&
-		    bp->bql_waiters)
-			bp->bql_waiters--;
-		if (state == ARM32_LINUX_THREAD_WAITING &&
-		    wait_reason == ARM32_LINUX_THREAD_WAIT_BQL)
-			bp->bql_waiters++;
+	if (thread->boot_waking &&
+	    (state != ARM32_LINUX_THREAD_WAITING ||
+	     wait_reason == ARM32_LINUX_THREAD_WAIT_BQL)) {
+		thread->boot_waking = 0;
+		if (impl->sched_waking_waiters)
+			impl->sched_waking_waiters--;
 	}
+	if (thread->diagnostic_state == ARM32_LINUX_THREAD_WAITING &&
+	    thread->diagnostic_wait_reason == ARM32_LINUX_THREAD_WAIT_BQL &&
+	    impl->sched_bql_waiters)
+		impl->sched_bql_waiters--;
+	if (state == ARM32_LINUX_THREAD_WAITING &&
+	    wait_reason == ARM32_LINUX_THREAD_WAIT_BQL)
+		impl->sched_bql_waiters++;
 	if (thread->diagnostic_state != state) {
 		switch (thread->diagnostic_state) {
 		case ARM32_LINUX_THREAD_RUNNABLE:
@@ -2043,6 +2389,9 @@ static int io_snapshot_changed_locked(
 
 static void signal_io_state_mask_locked(arm32_linux_impl_t *impl, uint32_t mask)
 {
+	int track_waking =
+		atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed) ||
+		impl->boot_profile != NULL;
 	if (mask == ARM32_IO_MASK_ALL) {
 		uint64_t next = atomic_load_explicit(
 			&impl->io_global_generation, memory_order_relaxed) + 1u;
@@ -2050,6 +2399,8 @@ static void signal_io_state_mask_locked(arm32_linux_impl_t *impl, uint32_t mask)
 			&impl->io_global_generation, next, memory_order_release);
 		for (arm32_io_waiter_t *w = impl->io_waiter_head; w; w = w->next) {
 			w->woken = 1;
+			if (track_waking && w->thread)
+				mark_thread_waking_locked(impl, w->thread);
 			if (w->cond == &impl->io_ready_cond)
 				host_cond_broadcast(w->cond);
 			else
@@ -2076,6 +2427,8 @@ static void signal_io_state_mask_locked(arm32_linux_impl_t *impl, uint32_t mask)
 	for (arm32_io_waiter_t *w = impl->io_waiter_head; w; w = w->next) {
 		if ((w->mask & mask) != 0u && !w->woken) {
 			w->woken = 1;
+			if (track_waking && w->thread)
+				mark_thread_waking_locked(impl, w->thread);
 			if (w->cond == &impl->io_ready_cond)
 				host_cond_broadcast(w->cond);
 			else
@@ -2104,8 +2457,18 @@ static void signal_io_state(arm32_linux_impl_t *impl)
 static void signal_timer_state_locked(arm32_linux_impl_t *impl)
 {
 	impl->timer_ready_generation++;
-	if (impl->timer_waiters)
+	if (impl->timer_waiters) {
+		if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed) ||
+		    impl->boot_profile) {
+			for (arm32_linux_thread_t *t = impl->threads; t; t = t->next) {
+				if (!t->pooled && !t->done &&
+				    t->diagnostic_state == ARM32_LINUX_THREAD_WAITING &&
+				    t->diagnostic_wait_reason == ARM32_LINUX_THREAD_WAIT_TIMER_SIGNAL)
+					mark_thread_waking_locked(impl, t);
+			}
+		}
 		host_cond_broadcast(&impl->timer_ready_cond);
+	}
 }
 
 static void signal_timer_state(arm32_linux_impl_t *impl)
@@ -2128,9 +2491,15 @@ static int wait_for_io_event(
 		has_deadline = 1;
 		deadline_ms = agent_deadline;
 	}
+	uint64_t deadline_clock_ns = has_deadline
+		? guest_monotonic_ns_to_clock_ns(
+			impl, deadline_ms > UINT64_MAX / UINT64_C(1000000)
+				? UINT64_MAX : deadline_ms * UINT64_C(1000000))
+		: 0u;
 	host_cond_t *wait_cond = (sleeping_thread && sleeping_thread->io_cond_initialized)
 		? &sleeping_thread->io_cond : &impl->io_ready_cond;
-	arm32_io_waiter_t waiter = {wait_mask, 0, wait_cond, NULL};
+	arm32_io_waiter_t waiter = {wait_mask, 0, wait_cond, sleeping_thread, NULL};
+	arm32_boot_ff_wakes_t wakes = {0, 0};
 	host_mutex_lock(&impl->state_lock);
 	uint64_t bp_wait_start = 0;
 	if (impl->boot_profile) {
@@ -2139,14 +2508,32 @@ static int wait_for_io_event(
 		if (has_deadline)
 			impl->boot_profile->finite_waiters++;
 	}
-	if (sleeping_thread)
+	int already_ready =
+		io_snapshot_changed_locked(impl, observed_io, wait_mask) ||
+		impl->stop_requested || checkpoint_requested(impl) ||
+		(has_deadline && guest_monotonic_ms(impl) >= deadline_ms);
+	if (sleeping_thread) {
 		set_thread_state_locked(
 			sleeping_thread, ARM32_LINUX_THREAD_WAITING, wait_reason);
+		if (has_deadline && !already_ready) {
+			sleeping_thread->timed_wait_kind = ARM32_TIMED_WAIT_STATE_COND;
+			sleeping_thread->timed_wait_deadline_ns = deadline_clock_ns;
+			sleeping_thread->timed_wait_cond = wait_cond;
+		}
+	}
 	waiter.next = impl->io_waiter_head;
 	impl->io_waiter_head = &waiter;
 	impl->io_waiter_mask |= wait_mask;
 	impl->io_waiters++;
 	host_mutex_unlock(&impl->bql);
+	if (!already_ready && !waiter.woken) {
+		boot_clock_maybe_advance_locked(impl, sleeping_thread, &wakes);
+		if (wakes.wake_futex || wakes.wake_uart) {
+			host_mutex_unlock(&impl->state_lock);
+			boot_clock_flush_external_wakes(impl, &wakes);
+			host_mutex_lock(&impl->state_lock);
+		}
+	}
 	while (!waiter.woken &&
 	       !io_snapshot_changed_locked(impl, observed_io, wait_mask) &&
 	       !impl->stop_requested && !checkpoint_requested(impl)) {
@@ -2154,7 +2541,7 @@ static int wait_for_io_event(
 			host_cond_wait(wait_cond, &impl->state_lock);
 			continue;
 		}
-		uint64_t now = host_now_ms();
+		uint64_t now = guest_monotonic_ms(impl);
 		if (now >= deadline_ms)
 			break;
 		uint64_t remaining = deadline_ms - now;
@@ -2162,8 +2549,13 @@ static int wait_for_io_event(
 		if (!wait_ms)
 			wait_ms = 1u;
 		if (host_cond_timedwait(wait_cond, &impl->state_lock, wait_ms) &&
-		    host_now_ms() >= deadline_ms)
+		    guest_monotonic_ms(impl) >= deadline_ms)
 			break;
+	}
+	if (sleeping_thread) {
+		sleeping_thread->timed_wait_kind = ARM32_TIMED_WAIT_NONE;
+		sleeping_thread->timed_wait_deadline_ns = 0u;
+		sleeping_thread->timed_wait_cond = NULL;
 	}
 	arm32_io_waiter_t **cursor = &impl->io_waiter_head;
 	uint32_t new_mask = 0u;
@@ -2177,16 +2569,15 @@ static int wait_for_io_event(
 	}
 	impl->io_waiter_mask = new_mask;
 	impl->io_waiters--;
+	if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed) ||
+	    impl->boot_profile)
+		mark_thread_waking_locked(impl, sleeping_thread);
 	if (bp_wait_start) {
 		arm32_boot_profile_t *bp = impl->boot_profile;
 		uint64_t bp_wait_end = monotonic_nanoseconds();
 		boot_profile_account_locked(impl, bp_wait_end);
 		if (has_deadline && bp->finite_waiters)
 			bp->finite_waiters--;
-		if (sleeping_thread && !sleeping_thread->boot_waking) {
-			sleeping_thread->boot_waking = 1;
-			bp->waking_waiters++;
-		}
 		uint32_t kind = has_deadline ? ARM32_BOOT_WAIT_IO_TIMED : ARM32_BOOT_WAIT_IO_INDEF;
 		uint32_t pc = sleeping_thread ? sleeping_thread->current_pc : 0u;
 		uint64_t elapsed_ns = bp_wait_end >= bp_wait_start ? bp_wait_end - bp_wait_start : 0u;
@@ -2481,19 +2872,42 @@ static void dependency_trace_futex_selection(
 	dependency_trace_record(context->impl, context->caller, &event);
 }
 
+static void futex_wake_mark_waking_locked(
+	arm32_linux_impl_t *impl, uint32_t woken)
+{
+	if (!woken)
+		return;
+	if (!atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed) &&
+	    !impl->boot_profile)
+		return;
+	host_mutex_lock(&impl->state_lock);
+	for (arm32_linux_thread_t *t = impl->threads; t; t = t->next) {
+		if (!t->pooled && !t->done &&
+		    t->diagnostic_state == ARM32_LINUX_THREAD_WAITING &&
+		    t->diagnostic_wait_reason == ARM32_LINUX_THREAD_WAIT_FUTEX &&
+		    t->futex_waiter.woken)
+			mark_thread_waking_locked(impl, t);
+	}
+	host_mutex_unlock(&impl->state_lock);
+}
+
 static uint32_t futex_wake_with_dependency_trace_locked(
 	arm32_linux_impl_t *impl, const arm32_linux_thread_t *caller,
 	uint32_t operation, uint32_t address, uint32_t maximum, uint32_t mask)
 {
 	guest_futex_table_t *table = &impl->futex_table;
-	if (!impl->dependency_trace.events)
-		return guest_futex_wake_locked(table, address, maximum, mask);
+	if (!impl->dependency_trace.events) {
+		uint32_t woken = guest_futex_wake_locked(table, address, maximum, mask);
+		futex_wake_mark_waking_locked(impl, woken);
+		return woken;
+	}
 	arm32_dependency_futex_selection_t context = {impl, caller, operation};
 	table->observe_selection = dependency_trace_futex_selection;
 	table->selection_user = &context;
 	uint32_t woken = guest_futex_wake_locked(table, address, maximum, mask);
 	table->observe_selection = NULL;
 	table->selection_user = NULL;
+	futex_wake_mark_waking_locked(impl, woken);
 	return woken;
 }
 
@@ -4444,7 +4858,12 @@ static int32_t sys_syncfs(arm32_linux_impl_t *impl, int fd)
 		    mutable_state_path(impl, entry->guest_path,
 		                       mutable_host, sizeof(mutable_host)) != 0)
 			continue;
+		uint64_t bp_fs_start = impl->boot_profile ? monotonic_nanoseconds() : 0u;
 		int32_t result = durable_flush(entry->file);
+		if (bp_fs_start) {
+			impl->boot_profile->fsync_calls++;
+			impl->boot_profile->fsync_ns += monotonic_nanoseconds() - bp_fs_start;
+		}
 		if (result != 0)
 			return result;
 	}
@@ -4472,7 +4891,13 @@ static int32_t sys_fsync(arm32_linux_impl_t *impl, int fd)
 	        impl, entry->guest_path,
 	        mutable_host, sizeof(mutable_host)) != 0)
 		return -L_EROFS;
-	return durable_flush(entry->file);
+	uint64_t bp_fs_start = impl->boot_profile ? monotonic_nanoseconds() : 0u;
+	int32_t result = durable_flush(entry->file);
+	if (bp_fs_start) {
+		impl->boot_profile->fsync_calls++;
+		impl->boot_profile->fsync_ns += monotonic_nanoseconds() - bp_fs_start;
+	}
+	return result;
 }
 
 static int32_t sys_ftruncate(
@@ -4627,7 +5052,7 @@ static int32_t wait_for_uart_input(
 			host_mutex_unlock(&impl->uart_lock);
 			return pending != 0 ? 1 : 0;
 		}
-		uint64_t now = host_now_ms();
+		uint64_t now = guest_monotonic_ms(impl);
 		if (deciseconds != 0 && deadline == 0)
 			deadline = now + (uint64_t)deciseconds * 100u;
 		if (deadline != 0 && now >= deadline) {
@@ -4640,24 +5065,87 @@ static int32_t wait_for_uart_input(
 		}
 		kiki_cpu_t *sleeping_cpu = impl->dispatch_cpu;
 		arm32_linux_thread_t *sleeping_thread = impl->dispatch_thread;
-		/* Preserve BQL -> uart_lock ordering. cond wait atomically releases the
-		 * device lock, allowing another guest thread to enqueue a response. */
-		uint64_t bp_uart_start = boot_profile_wait_enter(impl, deadline != 0, 0);
-		thread_begin_explicit_wait(
-			sleeping_thread, ARM32_LINUX_THREAD_WAIT_UART);
-		host_mutex_unlock(&impl->bql);
-		impl->uart_waiters++;
+		uint64_t deadline_clock_ns = deadline != 0
+			? guest_monotonic_ns_to_clock_ns(
+				impl, deadline > UINT64_MAX / UINT64_C(1000000)
+					? UINT64_MAX : deadline * UINT64_C(1000000))
+			: 0u;
+		/* Preserve BQL -> uart_lock -> state_lock ordering. cond wait
+		 * atomically releases the device lock, allowing another guest thread
+		 * to enqueue a response. */
+		arm32_boot_ff_wakes_t wakes = {0, 0};
+		uint64_t bp_uart_start = 0u;
+	int registered_timed = 0;
+	host_mutex_lock(&impl->state_lock);
+	if (impl->boot_profile) {
+		bp_uart_start = monotonic_nanoseconds();
+		boot_profile_account_locked(impl, bp_uart_start);
+		if (deadline != 0)
+			impl->boot_profile->finite_waiters++;
+	}
+	if (sleeping_thread) {
+		set_thread_state_locked(
+			sleeping_thread, ARM32_LINUX_THREAD_WAITING,
+			ARM32_LINUX_THREAD_WAIT_UART);
+		if (deadline != 0 &&
+		    atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed)) {
+			sleeping_thread->timed_wait_kind = ARM32_TIMED_WAIT_UART;
+			sleeping_thread->timed_wait_deadline_ns = deadline_clock_ns;
+			sleeping_thread->timed_wait_cond = NULL;
+			registered_timed = 1;
+		}
+	}
+	boot_clock_maybe_advance_locked(impl, sleeping_thread, &wakes);
+	if (wakes.wake_futex && impl->futex_sync_initialized) {
+		/* Dropping uart_lock below skips sleeping and retries under BQL;
+		 * keep this thread marked waking so no clock jump runs before retry. */
+		mark_thread_waking_locked(impl, sleeping_thread);
+	}
+	host_mutex_unlock(&impl->state_lock);
+	host_mutex_unlock(&impl->bql);
+	if (wakes.wake_uart)
+		signal_uart_ready_locked(impl);
+	int skip_wait = 0;
+	if (wakes.wake_futex && impl->futex_sync_initialized) {
+		/* Dropping uart_lock lets a sibling change termios or O_NONBLOCK.
+		 * Skip sleeping and re-evaluate full readiness under BQL. */
+		host_mutex_unlock(&impl->uart_lock);
+		host_mutex_lock(&impl->futex_lock);
+		guest_futex_broadcast_timed_locked(&impl->futex_table);
+		host_mutex_unlock(&impl->futex_lock);
+		host_mutex_lock(&impl->uart_lock);
+		skip_wait = 1;
+	}
+	impl->uart_waiters++;
+	if (!skip_wait && !process_stopping(impl) && !checkpoint_requested(impl)) {
 		if (deadline == 0) {
 			host_cond_wait(&impl->uart_ready, &impl->uart_lock);
 		} else {
-			uint64_t remaining = deadline > now ? deadline - now : 0u;
-			unsigned wait_ms = remaining > 60000u ? 60000u : (unsigned)remaining;
-			if (wait_ms == 0)
-				wait_ms = 1u;
-			(void)host_cond_timedwait(&impl->uart_ready, &impl->uart_lock, wait_ms);
+			uint64_t wait_now = guest_monotonic_ms(impl);
+			if (wait_now < deadline) {
+				uint64_t remaining = deadline - wait_now;
+				unsigned wait_ms = remaining > 60000u ? 60000u : (unsigned)remaining;
+				if (wait_ms == 0)
+					wait_ms = 1u;
+				(void)host_cond_timedwait(&impl->uart_ready, &impl->uart_lock, wait_ms);
+			}
 		}
-		impl->uart_waiters--;
-		host_mutex_unlock(&impl->uart_lock);
+	}
+	impl->uart_waiters--;
+	host_mutex_unlock(&impl->uart_lock);
+	if (registered_timed ||
+	    atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed)) {
+		host_mutex_lock(&impl->state_lock);
+		if (sleeping_thread && registered_timed) {
+			sleeping_thread->timed_wait_kind = ARM32_TIMED_WAIT_NONE;
+			sleeping_thread->timed_wait_deadline_ns = 0u;
+			sleeping_thread->timed_wait_cond = NULL;
+		}
+		if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed) ||
+		    impl->boot_profile)
+			mark_thread_waking_locked(impl, sleeping_thread);
+		host_mutex_unlock(&impl->state_lock);
+	}
 		if (bp_uart_start)
 			boot_profile_wait_exit(impl, sleeping_thread, ARM32_BOOT_WAIT_UART,
 				sleeping_thread ? sleeping_thread->current_pc : 0u,
@@ -5234,7 +5722,7 @@ static int32_t sys_kiki_video_write(
 	arm32_linux_thread_t *video_thread = impl->dispatch_thread;
 	int released = video_thread != NULL;
 	uint64_t bp_vid_start = boot_profile_wait_enter(impl, 0, 1);
-	if (bp_vid_start && !impl->boot_profile->first_video_write_us &&
+	if (impl->boot_profile && bp_vid_start && !impl->boot_profile->first_video_write_us &&
 	    impl->boot_profile->start_ns)
 		impl->boot_profile->first_video_write_us =
 			(bp_vid_start - impl->boot_profile->start_ns) / UINT64_C(1000);
@@ -5330,7 +5818,7 @@ static int32_t sys_kiki_gl_write(
 		exchange = ++impl->next_gl_exchange;
 	entry->gl_exchange = exchange;
 	uint64_t bp_gl_start = boot_profile_wait_enter(impl, 0, 1);
-	if (bp_gl_start && !impl->boot_profile->first_gl_submit_us &&
+	if (impl->boot_profile && bp_gl_start && !impl->boot_profile->first_gl_submit_us &&
 	    impl->boot_profile->start_ns)
 		impl->boot_profile->first_gl_submit_us =
 			(bp_gl_start - impl->boot_profile->start_ns) / UINT64_C(1000);
@@ -5997,9 +6485,30 @@ static int32_t sys_write(arm32_linux_impl_t *impl, int fd, uint32_t address,
 			if (guest_read(impl, address + total, samples, chunk) != 0)
 				return total ? (int32_t)total : -L_EFAULT;
 			size_t frames = chunk / 4u;
-			size_t accepted = sink(impl->pcm_user, samples, frames);
-			if (accepted > frames)
+			int ff_armed = atomic_load_explicit(
+				&impl->boot_ff_armed, memory_order_relaxed) != 0;
+			int nz = 0;
+			if (ff_armed || impl->boot_profile) {
+				for (size_t si = 0; si < frames * 2u; si++) {
+					if (samples[si] != 0) { nz = 1; break; }
+				}
+			}
+			size_t accepted;
+			if (ff_armed && !nz) {
+				/* During boot fast-forwarding, silent PCM writes are absorbed
+				 * without filling the host audio ring. The first non-zero
+				 * sample disarms fast-forwarding immediately below. */
 				accepted = frames;
+			} else {
+				if (ff_armed && nz) {
+					host_mutex_lock(&impl->state_lock);
+					boot_ff_disarm_locked(impl, "audio_nonzero");
+					host_mutex_unlock(&impl->state_lock);
+				}
+				accepted = sink(impl->pcm_user, samples, frames);
+				if (accepted > frames)
+					accepted = frames;
+			}
 			if (impl->boot_profile && accepted > 0) {
 				arm32_boot_profile_t *bp = impl->boot_profile;
 				if (!bp->audio_pcm_started) {
@@ -6013,10 +6522,6 @@ static int32_t sys_write(arm32_linux_impl_t *impl, int fd, uint32_t address,
 					host_mutex_unlock(&impl->state_lock);
 				}
 				bp->audio_pcm_writes++;
-				int nz = 0;
-				for (size_t si = 0; si < accepted * 2u; si++) {
-					if (samples[si] != 0) { nz = 1; break; }
-				}
 				if (nz) {
 					bp->audio_pcm_nonzero_writes++;
 					if (!bp->first_nonzero_audio_pcm_us && bp->start_ns)
@@ -6584,16 +7089,85 @@ static void handoff_after_spi_poll(arm32_linux_impl_t *impl)
 	arm32_linux_thread_t *polling_thread = impl->dispatch_thread;
 	/* The CPU-board SPI worker polls without blocking. Give sibling guest
 	 * threads a bounded opportunity to acquire the cooperative execution lock
-	 * instead of letting this worker immediately win it again. */
-	uint64_t bp_spi_start = boot_profile_wait_enter(impl, 1, 0);
-	thread_begin_explicit_wait(
-		polling_thread, ARM32_LINUX_THREAD_WAIT_POLL);
-	host_mutex_unlock(&impl->bql);
-	host_sleep_us(ARM32_SPI_POLL_HANDOFF_US);
-	if (bp_spi_start)
-		boot_profile_wait_exit(impl, polling_thread, ARM32_BOOT_WAIT_SPI,
-			polling_thread ? polling_thread->current_pc : 0u,
-			bp_spi_start, 1, 0, 1);
+	 * instead of letting this worker immediately win it again. During boot
+	 * fast-forwarding, park on a wakeable guest-time deadline so idle virtual
+	 * time advances without burning 1 ms of wall time per poll. */
+	if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed)) {
+		/* Synthetic host throttle for the SPI poller: use a 5 ms virtual
+		 * cadence while boot fast-forwarding is armed so it does not
+		 * force 10,000+ 1 ms virtual jumps before startup completes. */
+		uint64_t delay_ns = UINT64_C(5000000);
+		uint64_t deadline_ns = guest_monotonic_nanoseconds(impl);
+		deadline_ns = delay_ns > UINT64_MAX - deadline_ns
+			? UINT64_MAX : deadline_ns + delay_ns;
+		uint64_t deadline_clock_ns =
+			guest_monotonic_ns_to_clock_ns(impl, deadline_ns);
+		host_cond_t *wait_cond =
+			(polling_thread && polling_thread->io_cond_initialized)
+				? &polling_thread->io_cond : &impl->io_ready_cond;
+		arm32_boot_ff_wakes_t wakes = {0, 0};
+		uint64_t bp_spi_start = 0u;
+		host_mutex_lock(&impl->state_lock);
+		if (impl->boot_profile) {
+			bp_spi_start = monotonic_nanoseconds();
+			boot_profile_account_locked(impl, bp_spi_start);
+			impl->boot_profile->finite_waiters++;
+		}
+		if (polling_thread) {
+			set_thread_state_locked(
+				polling_thread, ARM32_LINUX_THREAD_WAITING,
+				ARM32_LINUX_THREAD_WAIT_POLL);
+			polling_thread->timed_wait_kind = ARM32_TIMED_WAIT_STATE_COND;
+			polling_thread->timed_wait_deadline_ns = deadline_clock_ns;
+			polling_thread->timed_wait_cond = wait_cond;
+		}
+		host_mutex_unlock(&impl->bql);
+		boot_clock_maybe_advance_locked(impl, polling_thread, &wakes);
+		if (wakes.wake_futex || wakes.wake_uart) {
+			host_mutex_unlock(&impl->state_lock);
+			boot_clock_flush_external_wakes(impl, &wakes);
+			host_mutex_lock(&impl->state_lock);
+		}
+		while (!impl->stop_requested && !checkpoint_requested(impl)) {
+			uint64_t now_ns = guest_monotonic_nanoseconds(impl);
+			if (now_ns >= deadline_ns)
+				break;
+			if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed)) {
+				uint64_t rem_ms = (deadline_ns - now_ns + UINT64_C(999999)) / UINT64_C(1000000);
+				unsigned wait_ms = rem_ms > 50u ? 50u : (unsigned)(rem_ms ? rem_ms : 1u);
+				(void)host_cond_timedwait(wait_cond, &impl->state_lock, wait_ms);
+			} else {
+				uint64_t wait_us = (deadline_ns - now_ns + UINT64_C(999)) / UINT64_C(1000);
+				if (!wait_us) wait_us = 1u;
+				if (wait_us > ARM32_SPI_POLL_HANDOFF_US)
+					wait_us = ARM32_SPI_POLL_HANDOFF_US;
+				(void)host_cond_timedwait_us(wait_cond, &impl->state_lock, wait_us);
+			}
+		}
+		if (polling_thread) {
+			polling_thread->timed_wait_kind = ARM32_TIMED_WAIT_NONE;
+			polling_thread->timed_wait_deadline_ns = 0u;
+			polling_thread->timed_wait_cond = NULL;
+		}
+		if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed) ||
+		    impl->boot_profile)
+			mark_thread_waking_locked(impl, polling_thread);
+		host_mutex_unlock(&impl->state_lock);
+		if (bp_spi_start)
+			boot_profile_wait_exit(impl, polling_thread, ARM32_BOOT_WAIT_SPI,
+				polling_thread ? polling_thread->current_pc : 0u,
+				bp_spi_start, 1, 0, 1);
+	} else {
+		uint64_t bp_spi_start = boot_profile_wait_enter(impl, 1, 0);
+		thread_begin_explicit_wait(
+			polling_thread, ARM32_LINUX_THREAD_WAIT_POLL);
+		host_mutex_unlock(&impl->bql);
+		host_sleep_us(ARM32_SPI_POLL_HANDOFF_US);
+		if (bp_spi_start)
+			boot_profile_wait_exit(impl, polling_thread, ARM32_BOOT_WAIT_SPI,
+				polling_thread ? polling_thread->current_pc : 0u,
+				bp_spi_start, 1, 0, 1);
+	}
 	/* Keep the poller classified as WAIT_POLL so it does not participate in
 	 * the BQL fairness handoff, but retain the lock-contention duration in the
 	 * scheduler diagnostics. */
@@ -9010,6 +9584,7 @@ static int32_t futex_wait(
 
 	thread->futex_waiter.woken = 0;
 	thread->futex_waiter.interrupted = 0;
+	thread->futex_waiter.has_deadline = has_deadline;
 	guest_futex_enqueue_locked(
 		&impl->futex_table, &thread->futex_waiter, address, bitset);
 	if (impl->dependency_trace.events) {
@@ -9033,14 +9608,47 @@ static int32_t futex_wait(
 	int agent_released = agent_owner_before != 0 && impl->agent_startup.owner_tid == 0;
 	if (agent_released && impl->boot_profile)
 		impl->boot_profile->agent_defer_park++;
-	uint64_t bp_futex_start = boot_profile_wait_enter(impl, has_deadline, 0);
-	thread_begin_explicit_wait(thread, ARM32_LINUX_THREAD_WAIT_FUTEX);
+	uint64_t deadline_clock_ns = has_deadline
+		? (realtime_timeout
+			? guest_realtime_ns_to_clock_ns(impl, deadline)
+			: guest_monotonic_ns_to_clock_ns(impl, deadline))
+		: 0u;
+	arm32_boot_ff_wakes_t wakes = {0, 0};
+	uint64_t bp_futex_start = 0u;
+	int registered_timed = 0;
+	host_mutex_lock(&impl->state_lock);
+	if (impl->boot_profile) {
+		bp_futex_start = monotonic_nanoseconds();
+		boot_profile_account_locked(impl, bp_futex_start);
+		if (has_deadline)
+			impl->boot_profile->finite_waiters++;
+	}
+	set_thread_state_locked(thread, ARM32_LINUX_THREAD_WAITING,
+		ARM32_LINUX_THREAD_WAIT_FUTEX);
+	if (has_deadline &&
+	    atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed)) {
+		thread->timed_wait_kind = ARM32_TIMED_WAIT_FUTEX;
+		thread->timed_wait_deadline_ns = deadline_clock_ns;
+		thread->timed_wait_cond = NULL;
+		registered_timed = 1;
+	}
 	if (agent_released)
-		signal_io_state_mask(impl, ARM32_IO_MASK_BIT(FD_LOCAL_SOCKET));
+		signal_io_state_mask_locked(impl, ARM32_IO_MASK_BIT(FD_LOCAL_SOCKET));
+	boot_clock_maybe_advance_locked(impl, thread, &wakes);
+	host_mutex_unlock(&impl->state_lock);
 	/* Keep futex_lock held until the BQL is released. A waker can acquire the
 	 * BQL next, but cannot inspect the queue until the condition wait atomically
 	 * releases futex_lock, so compare/enqueue/park cannot lose a wake. */
 	host_mutex_unlock(&impl->bql);
+	if (wakes.wake_futex)
+		guest_futex_broadcast_timed_locked(&impl->futex_table);
+	if (wakes.wake_uart && impl->uart_sync_initialized) {
+		host_mutex_unlock(&impl->futex_lock);
+		host_mutex_lock(&impl->uart_lock);
+		signal_uart_ready_locked(impl);
+		host_mutex_unlock(&impl->uart_lock);
+		host_mutex_lock(&impl->futex_lock);
+	}
 	int timed_out = 0;
 	for (;;) {
 		if (thread->futex_waiter.woken || thread->futex_waiter.interrupted ||
@@ -9077,9 +9685,23 @@ static int32_t futex_wait(
 		result = -L_EINTR;
 	thread->futex_waiter.woken = 0;
 	thread->futex_waiter.interrupted = 0;
+	thread->futex_waiter.has_deadline = 0;
 	memset(&thread->futex_waiter.key, 0, sizeof(thread->futex_waiter.key));
 	thread->futex_waiter.bitset = 0;
 	host_mutex_unlock(&impl->futex_lock);
+	if (registered_timed ||
+	    atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed)) {
+		host_mutex_lock(&impl->state_lock);
+		if (registered_timed) {
+			sleeping_thread->timed_wait_kind = ARM32_TIMED_WAIT_NONE;
+			sleeping_thread->timed_wait_deadline_ns = 0u;
+			sleeping_thread->timed_wait_cond = NULL;
+		}
+		if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed) ||
+		    impl->boot_profile)
+			mark_thread_waking_locked(impl, sleeping_thread);
+		host_mutex_unlock(&impl->state_lock);
+	}
 	if (bp_futex_start)
 		boot_profile_wait_exit(
 			impl, sleeping_thread,
@@ -9288,8 +9910,8 @@ static int32_t sys_nanosleep(
 		return -L_EFAULT;
 	if (request[1] >= 1000000000u || request[0] > 86400u)
 		return -L_EINVAL;
-	uint64_t remaining_us = (uint64_t)request[0] * UINT64_C(1000000) +
-	                        ((uint64_t)request[1] + 999u) / 1000u;
+	uint64_t request_ns = (uint64_t)request[0] * UINT64_C(1000000000) +
+	                      (uint64_t)request[1];
 	kiki_cpu_t *sleeping_cpu = impl->dispatch_cpu;
 	arm32_linux_thread_t *sleeping_thread = impl->dispatch_thread;
 	if (sleeping_thread && nanosleep_trace_matches(impl, sleeping_thread->tid)) {
@@ -9302,22 +9924,74 @@ static int32_t sys_nanosleep(
 			fprintf(stderr,
 			        "[arm32-nanosleep] trace limit reached; further calls suppressed\n");
 	}
+	if (!request_ns)
+		return 0;
+	uint64_t start_guest_ns = guest_monotonic_nanoseconds(impl);
+	uint64_t deadline_guest_ns = request_ns > UINT64_MAX - start_guest_ns
+		? UINT64_MAX : start_guest_ns + request_ns;
+	uint64_t deadline_clock_ns =
+		guest_monotonic_ns_to_clock_ns(impl, deadline_guest_ns);
+	host_cond_t *wait_cond =
+		(sleeping_thread && sleeping_thread->io_cond_initialized)
+			? &sleeping_thread->io_cond : &impl->io_ready_cond;
 	/* The SVC callback runs while the cooperative execution lock is held.
-	 * Drop it for the host wait so a cloned peer can run, then reacquire it
-	 * before returning to the surrounding execution call. */
-	uint64_t bp_ns_start = boot_profile_wait_enter(impl, 1, 0);
-	thread_begin_explicit_wait(
-		sleeping_thread, ARM32_LINUX_THREAD_WAIT_NANOSLEEP);
-	host_mutex_unlock(&impl->bql);
-	while (remaining_us && !process_stopping(impl) &&
-	       !checkpoint_requested(impl)) {
-		unsigned chunk = remaining_us > 50000u ? 50000u : (unsigned)remaining_us;
-		host_sleep_us(chunk);
-		/* A host pause freezes guest time, so the requested sleep resumes
-		 * with the guest instead of expiring while the game is paused. */
-		if (!execution_pause_requested(impl))
-			remaining_us -= chunk;
+	 * Drop it for the wakeable guest-clock wait so a cloned peer can run or
+	 * boot fast-forwarding can advance idle time, then reacquire BQL before
+	 * returning to the surrounding execution call. */
+	arm32_boot_ff_wakes_t wakes = {0, 0};
+	uint64_t bp_ns_start = 0u;
+	host_mutex_lock(&impl->state_lock);
+	if (impl->boot_profile) {
+		bp_ns_start = monotonic_nanoseconds();
+		boot_profile_account_locked(impl, bp_ns_start);
+		impl->boot_profile->finite_waiters++;
 	}
+	if (sleeping_thread) {
+		set_thread_state_locked(
+			sleeping_thread, ARM32_LINUX_THREAD_WAITING,
+			ARM32_LINUX_THREAD_WAIT_NANOSLEEP);
+		sleeping_thread->timed_wait_kind = ARM32_TIMED_WAIT_STATE_COND;
+		sleeping_thread->timed_wait_deadline_ns = deadline_clock_ns;
+		sleeping_thread->timed_wait_cond = wait_cond;
+	}
+	host_mutex_unlock(&impl->bql);
+	boot_clock_maybe_advance_locked(impl, sleeping_thread, &wakes);
+	if (wakes.wake_futex || wakes.wake_uart) {
+		host_mutex_unlock(&impl->state_lock);
+		boot_clock_flush_external_wakes(impl, &wakes);
+		host_mutex_lock(&impl->state_lock);
+	}
+	while (!impl->stop_requested && !checkpoint_requested(impl)) {
+		uint64_t now_ns = guest_monotonic_nanoseconds(impl);
+		if (now_ns >= deadline_guest_ns)
+			break;
+		if (impl->execution_paused) {
+			(void)host_cond_timedwait(wait_cond, &impl->state_lock, 50u);
+			continue;
+		}
+		uint64_t remaining_ns = deadline_guest_ns - now_ns;
+		if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed)) {
+			uint64_t rem_ms = (remaining_ns + UINT64_C(999999)) / UINT64_C(1000000);
+			unsigned wait_ms = rem_ms > 50u ? 50u : (unsigned)(rem_ms ? rem_ms : 1u);
+			(void)host_cond_timedwait(wait_cond, &impl->state_lock, wait_ms);
+		} else {
+			uint64_t wait_us = (remaining_ns + UINT64_C(999)) / UINT64_C(1000);
+			if (!wait_us)
+				wait_us = 1u;
+			if (wait_us > UINT64_C(50000))
+				wait_us = UINT64_C(50000);
+			(void)host_cond_timedwait_us(wait_cond, &impl->state_lock, wait_us);
+		}
+	}
+	if (sleeping_thread) {
+		sleeping_thread->timed_wait_kind = ARM32_TIMED_WAIT_NONE;
+		sleeping_thread->timed_wait_deadline_ns = 0u;
+		sleeping_thread->timed_wait_cond = NULL;
+	}
+	if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed) ||
+	    impl->boot_profile)
+		mark_thread_waking_locked(impl, sleeping_thread);
+	host_mutex_unlock(&impl->state_lock);
 	if (bp_ns_start)
 		boot_profile_wait_exit(impl, sleeping_thread, ARM32_BOOT_WAIT_NANOSLEEP,
 			pc, bp_ns_start, 1, 0, 1);
@@ -9325,11 +9999,13 @@ static int32_t sys_nanosleep(
 	impl->dispatch_cpu = sleeping_cpu;
 	impl->dispatch_thread = sleeping_thread;
 	thread_end_explicit_wait(sleeping_thread);
-	if (remaining_us) {
+	uint64_t end_guest_ns = guest_monotonic_nanoseconds(impl);
+	if (end_guest_ns < deadline_guest_ns) {
+		uint64_t rem_ns = deadline_guest_ns - end_guest_ns;
 		if (remainder_address) {
 			uint32_t remainder[2] = {
-				(uint32_t)(remaining_us / UINT64_C(1000000)),
-				(uint32_t)(remaining_us % UINT64_C(1000000)) * 1000u,
+				(uint32_t)(rem_ns / UINT64_C(1000000000)),
+				(uint32_t)(rem_ns % UINT64_C(1000000000)),
 			};
 			(void)guest_write(impl, remainder_address, remainder, sizeof(remainder));
 		}
@@ -9407,10 +10083,12 @@ static uint64_t guest_clock_host_nanoseconds(const arm32_linux_impl_t *impl)
 		}
 		uint64_t started = atomic_load(&impl->pause_started_host_ns);
 		uint64_t total = atomic_load(&impl->paused_total_ns);
+		uint64_t boot_offset = atomic_load(&impl->boot_clock_offset_ns);
 		uint64_t host_now = started ? started : monotonic_nanoseconds();
 		if (atomic_load(sequence) != before)
 			continue;
-		return host_now >= total ? host_now - total : 0;
+		uint64_t base = host_now >= total ? host_now - total : 0;
+		return base > UINT64_MAX - boot_offset ? UINT64_MAX : base + boot_offset;
 	}
 }
 
@@ -10528,7 +11206,8 @@ static int listener_ready(arm32_linux_impl_t *impl, arm32_fd_t *listener)
 		return 1;
 	uint32_t owner_before = impl->agent_startup.owner_tid;
 	int ready = arm32_agent_ready(
-		&impl->agent_startup, impl->dispatch_thread->tid, host_now_ms());
+		&impl->agent_startup, impl->dispatch_thread->tid,
+		guest_monotonic_ms(impl));
 	if (impl->boot_profile && owner_before) {
 		if (!ready)
 			impl->boot_profile->agent_defer_count++;
@@ -11016,7 +11695,7 @@ static int32_t sys_poll(
 		return -L_EINVAL;
 	int has_deadline = timeout_ms > 0;
 	uint64_t deadline = has_deadline
-		? host_now_ms() + (uint32_t)timeout_ms : 0;
+		? guest_monotonic_ms(impl) + (uint32_t)timeout_ms : 0;
 	int first_pass = 1;
 	for (;;) {
 		arm32_io_snapshot_t observed_io = snapshot_io_generations(impl);
@@ -11028,7 +11707,7 @@ static int32_t sys_poll(
 		first_pass = 0;
 		if (ready != 0 || timeout_ms == 0)
 			return ready;
-		if (has_deadline && host_now_ms() >= deadline)
+		if (has_deadline && guest_monotonic_ms(impl) >= deadline)
 			return 0;
 		if (wait_for_io_event(
 		        impl, ARM32_LINUX_THREAD_WAIT_POLL, wait_mask, &observed_io,
@@ -11117,7 +11796,7 @@ static int32_t sys_select(arm32_linux_impl_t *impl, uint32_t nfds,
 		timeout_ms = milliseconds > INT32_MAX ? INT32_MAX : (int32_t)milliseconds;
 	}
 	int has_deadline = timeout_ms > 0;
-	uint64_t deadline = has_deadline ? host_now_ms() + (uint32_t)timeout_ms : 0;
+	uint64_t deadline = has_deadline ? guest_monotonic_ms(impl) + (uint32_t)timeout_ms : 0;
 	uint8_t out_read[128], out_write[128], out_except[128];
 	for (;;) {
 		arm32_io_snapshot_t observed_io = snapshot_io_generations(impl);
@@ -11129,14 +11808,14 @@ static int32_t sys_select(arm32_linux_impl_t *impl, uint32_t nfds,
 		if (ready < 0)
 			return ready;
 		int expired = timeout_ms == 0 ||
-			(has_deadline && host_now_ms() >= deadline);
+			(has_deadline && guest_monotonic_ms(impl) >= deadline);
 		if (ready || expired) {
 			if ((readfds && guest_write(impl, readfds, out_read, setbytes) != 0) ||
 			    (writefds && guest_write(impl, writefds, out_write, setbytes) != 0) ||
 			    (exceptfds && guest_write(impl, exceptfds, out_except, setbytes) != 0))
 				return -L_EFAULT;
 			if (timeout_address) {
-				uint64_t timeout_now = host_now_ms();
+				uint64_t timeout_now = guest_monotonic_ms(impl);
 				uint64_t remaining_ms = has_deadline &&
 					timeout_now < deadline ? deadline - timeout_now : 0u;
 				int32_t timeval[2] = {
@@ -13676,15 +14355,23 @@ static void futex_clear_tid_and_wake(arm32_linux_thread_t *thread)
 
 static void finish_thread(arm32_linux_thread_t *thread)
 {
+	arm32_linux_impl_t *impl = thread->process;
+	arm32_boot_ff_wakes_t wakes = {0, 0};
 	futex_clear_tid_and_wake(thread);
-	host_mutex_lock(&thread->process->state_lock);
+	host_mutex_lock(&impl->state_lock);
 	thread->done = 1;
 	thread->reapable = 1;
 	thread->bql_wait_started_ns = 0;
+	thread->timed_wait_kind = ARM32_TIMED_WAIT_NONE;
+	thread->timed_wait_deadline_ns = 0u;
+	thread->timed_wait_cond = NULL;
 	set_thread_state_locked(
 		thread, ARM32_LINUX_THREAD_DONE,
 		ARM32_LINUX_THREAD_WAIT_NONE);
-	host_mutex_unlock(&thread->process->state_lock);
+	boot_clock_maybe_advance_locked(impl, thread, &wakes);
+	host_mutex_unlock(&impl->state_lock);
+	if (wakes.wake_futex || wakes.wake_uart)
+		boot_clock_flush_external_wakes(impl, &wakes);
 }
 
 static void retire_checkpoint_thread(arm32_linux_thread_t *thread)
@@ -14090,9 +14777,11 @@ static int checkpoint_begin(
 		thread->checkpoint_resume_thumb_pending = 0;
 	atomic_store_explicit(
 		&impl->checkpoint_requested, 1, memory_order_release);
+	boot_ff_disarm_locked(impl, "checkpoint");
 	request_execution_interrupt_locked(impl);
 	host_cond_broadcast(&impl->execution_cond);
 	signal_io_state_locked(impl);
+	signal_timed_state_waiters_locked(impl);
 	signal_timer_state_locked(impl);
 	host_mutex_unlock(&impl->state_lock);
 	if (impl->futex_sync_initialized) {
@@ -14612,7 +15301,7 @@ static int checkpoint_capture_fds(
 	checkpoint->agent_startup = impl->agent_startup;
 	/* Time spent holding a checkpoint is not receiver progress. */
 	if (checkpoint->agent_startup.deadline_ms) {
-		uint64_t now = host_now_ms();
+		uint64_t now = guest_monotonic_ms(impl);
 		uint64_t deadline = checkpoint->agent_startup.deadline_ms;
 		if (deadline <= now)
 			checkpoint->agent_startup = (arm32_agent_startup_t){0};
@@ -15851,7 +16540,8 @@ static int checkpoint_restore_fds(
 	}
 	impl->agent_startup = checkpoint->agent_startup;
 	if (impl->agent_startup.deadline_ms)
-		impl->agent_startup.deadline_ms += host_now_ms();
+		impl->agent_startup.deadline_ms +=
+			checkpoint->guest_monotonic_nanoseconds / UINT64_C(1000000);
 	arm32_local_stream_pair_t *agent_pair =
 		checkpoint->agent_service_stream_index >= 0
 			? local_streams[checkpoint->agent_service_stream_index]
@@ -16929,12 +17619,13 @@ static int32_t sys_rt_sigtimedwait(
 			return result;
 		}
 
+		arm32_boot_ff_wakes_t wakes = {0, 0};
 		host_mutex_lock(&impl->state_lock);
 		int paused = impl->execution_paused;
 		int armed = impl->timer.created && impl->timer.armed && !paused;
-		uint64_t remaining_ns = armed &&
-			impl->timer.next_deadline_nanoseconds > now
-			? impl->timer.next_deadline_nanoseconds - now : 0u;
+		uint64_t deadline_ns = armed ? impl->timer.next_deadline_nanoseconds : 0u;
+		uint64_t remaining_ns = armed && deadline_ns > now
+			? deadline_ns - now : 0u;
 		if (armed && !remaining_ns) {
 			host_mutex_unlock(&impl->state_lock);
 			continue;
@@ -16947,40 +17638,68 @@ static int32_t sys_rt_sigtimedwait(
 			if (armed)
 				impl->boot_profile->finite_waiters++;
 		}
-		if (waiting_thread)
+		if (waiting_thread) {
 			set_thread_state_locked(
 				waiting_thread, ARM32_LINUX_THREAD_WAITING,
 				ARM32_LINUX_THREAD_WAIT_TIMER_SIGNAL);
+			if (armed) {
+				waiting_thread->timed_wait_kind = ARM32_TIMED_WAIT_TIMER;
+				waiting_thread->timed_wait_deadline_ns =
+					guest_monotonic_ns_to_clock_ns(impl, deadline_ns);
+				waiting_thread->timed_wait_cond = NULL;
+			}
+		}
 		host_mutex_unlock(&impl->bql);
 		impl->timer_waiters++;
+		boot_clock_maybe_advance_locked(impl, waiting_thread, &wakes);
+		if (wakes.wake_futex || wakes.wake_uart) {
+			host_mutex_unlock(&impl->state_lock);
+			boot_clock_flush_external_wakes(impl, &wakes);
+			host_mutex_lock(&impl->state_lock);
+		}
 		while (impl->timer_ready_generation == observed_gen &&
 		       !impl->stop_requested && !checkpoint_requested(impl)) {
 			if (!armed) {
 				host_cond_wait(&impl->timer_ready_cond, &impl->state_lock);
 				continue;
 			}
-			/* High-resolution interruptible wait: immune to Windows 11
-			 * EcoQoS 15.625 ms SleepConditionVariableCS() quantization on
-			 * 50/60/120 Hz frame timers, while waking immediately on
-			 * timer_settime(), process stop, or checkpoint. */
-			uint64_t wait_us = (remaining_ns + UINT64_C(999)) / UINT64_C(1000);
-			if (!wait_us)
-				wait_us = 1u;
-			(void)host_cond_timedwait_us(
-				&impl->timer_ready_cond, &impl->state_lock, wait_us);
+			uint64_t now_wait = guest_monotonic_nanoseconds(impl);
+			if (now_wait >= deadline_ns)
+				break;
+			uint64_t rem = deadline_ns - now_wait;
+			if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed)) {
+				uint64_t rem_ms = (rem + UINT64_C(999999)) / UINT64_C(1000000);
+				unsigned wait_ms = rem_ms > 50u ? 50u : (unsigned)(rem_ms ? rem_ms : 1u);
+				(void)host_cond_timedwait(
+					&impl->timer_ready_cond, &impl->state_lock, wait_ms);
+			} else {
+				/* High-resolution interruptible wait: immune to Windows 11
+				 * EcoQoS 15.625 ms SleepConditionVariableCS() quantization on
+				 * 50/60/120 Hz frame timers, while waking immediately on
+				 * timer_settime(), process stop, or checkpoint. */
+				uint64_t wait_us = (rem + UINT64_C(999)) / UINT64_C(1000);
+				if (!wait_us)
+					wait_us = 1u;
+				(void)host_cond_timedwait_us(
+					&impl->timer_ready_cond, &impl->state_lock, wait_us);
+			}
 			break;
 		}
 		impl->timer_waiters--;
+		if (waiting_thread) {
+			waiting_thread->timed_wait_kind = ARM32_TIMED_WAIT_NONE;
+			waiting_thread->timed_wait_deadline_ns = 0u;
+			waiting_thread->timed_wait_cond = NULL;
+		}
+		if (atomic_load_explicit(&impl->boot_ff_armed, memory_order_relaxed) ||
+		    impl->boot_profile)
+			mark_thread_waking_locked(impl, waiting_thread);
 		if (bp_tmr_start) {
 			arm32_boot_profile_t *bp = impl->boot_profile;
 			uint64_t bp_tmr_end = monotonic_nanoseconds();
 			boot_profile_account_locked(impl, bp_tmr_end);
 			if (armed && bp->finite_waiters)
 				bp->finite_waiters--;
-			if (waiting_thread && !waiting_thread->boot_waking) {
-				waiting_thread->boot_waking = 1;
-				bp->waking_waiters++;
-			}
 			uint64_t elapsed_ns = bp_tmr_end >= bp_tmr_start ? bp_tmr_end - bp_tmr_start : 0u;
 			uint32_t pc = waiting_thread ? waiting_thread->current_pc : 0u;
 			bp->wait_count[ARM32_BOOT_WAIT_TIMER]++;
@@ -17526,6 +18245,7 @@ static int try_fast_arm32_syscall(
 				} else {
 					uint32_t woken = guest_futex_wake_locked(
 						&impl->futex_table, address, arguments[2], mask);
+					futex_wake_mark_waking_locked(impl, woken);
 					rv = (int32_t)woken;
 				}
 				host_mutex_unlock(&impl->futex_lock);
@@ -17844,8 +18564,24 @@ int arm32_linux_init_internal(
 	atomic_init(&impl->pause_seq, 0u);
 	atomic_init(&impl->pause_started_host_ns, 0u);
 	atomic_init(&impl->paused_total_ns, 0u);
+	atomic_init(&impl->boot_clock_offset_ns, 0u);
+	atomic_init(&impl->boot_ff_armed, 0);
+	atomic_init(&impl->boot_ff_disarmed, 0);
+	atomic_init(&impl->boot_startup_root_completed, 0);
 	atomic_init(&impl->pause_requested, 0);
 	atomic_init(&impl->checkpoint_requested, 0);
+	impl->boot_ff_max_offset_ns = UINT64_C(25000000000);
+	{
+		const char *ff_env = getenv("KIKI_BOOT_FAST_FORWARD");
+		int ff_disabled = ff_env && strcmp(ff_env, "0") == 0;
+		impl->boot_ff_enabled = (config->startup_event != NULL) && !ff_disabled;
+	}
+	impl->startup_complete_probe = config->startup_complete_probe;
+	impl->boot_clock_advance_notify = config->boot_clock_advance_notify;
+	impl->boot_clock_user = config->boot_clock_user;
+	impl->boot_ff_external_disarm =
+		(atomic_int *)config->boot_ff_external_disarm;
+	impl->external_host_busy = config->external_host_busy;
 	futex_trace_configure(impl);
 	memory_write_trace_configure(impl);
 	nanosleep_trace_configure(impl);
@@ -18472,6 +19208,7 @@ int arm32_linux_set_paused(arm32_linux_t *linux, int paused)
 	}
 	pause_clock_write_locked(impl, paused);
 	if (paused) {
+		boot_ff_disarm_locked(impl, "paused");
 		impl->execution_paused = 1;
 		atomic_store_explicit(&impl->pause_requested, 1, memory_order_release);
 		request_execution_interrupt_locked(impl);
@@ -18504,6 +19241,38 @@ int arm32_linux_set_paused(arm32_linux_t *linux, int paused)
 int arm32_linux_is_paused(const arm32_linux_t *linux)
 {
 	return execution_pause_requested(implementation(linux));
+}
+
+void arm32_linux_set_startup_root_completed(arm32_linux_t *linux, int completed)
+{
+	arm32_linux_impl_t *impl = implementation(linux);
+	if (!impl)
+		return;
+	atomic_store_explicit(
+		&impl->boot_startup_root_completed, completed != 0 ? 1 : 0,
+		memory_order_release);
+}
+
+void arm32_linux_disarm_boot_fast_forward(arm32_linux_t *linux, const char *reason)
+{
+	arm32_linux_impl_t *impl = implementation(linux);
+	if (!impl)
+		return;
+	if (!atomic_load_explicit(&impl->boot_ff_armed, memory_order_acquire) &&
+	    atomic_load_explicit(&impl->boot_ff_disarmed, memory_order_acquire))
+		return;
+	host_mutex_lock(&impl->state_lock);
+	boot_ff_disarm_locked(impl, reason);
+	host_mutex_unlock(&impl->state_lock);
+}
+
+uint64_t arm32_linux_boot_clock_offset_ns(const arm32_linux_t *linux)
+{
+	arm32_linux_impl_t *impl = implementation(linux);
+	if (!impl)
+		return 0u;
+	return atomic_load_explicit(
+		&impl->boot_clock_offset_ns, memory_order_acquire);
 }
 
 #if defined(KIKI_ARM32_LINUX_TEST_SUPPORT)
@@ -18712,6 +19481,9 @@ int arm32_linux_run_cpu(
 		return -1;
 	}
 	host_mutex_lock(&impl->state_lock);
+	if (impl->boot_ff_enabled &&
+	    !atomic_load_explicit(&impl->boot_ff_disarmed, memory_order_acquire))
+		atomic_store_explicit(&impl->boot_ff_armed, 1, memory_order_release);
 	if (impl->boot_profile && !impl->boot_profile->start_ns) {
 		uint64_t now = monotonic_nanoseconds();
 		impl->boot_profile->start_ns = now;
@@ -19001,19 +19773,35 @@ int arm32_linux_tick_spike2_devices(arm32_linux_t *linux)
 	arm32_linux_impl_t *impl = implementation(linux);
 	if (!impl || !impl->spike2_uart)
 		return 0;
-	uint64_t now_ms = host_now_ms();
-	spike2_uart_note_host_time_ms(impl->spike2_uart, now_ms);
-	if (!spike2_uart_has_periodic_tick(impl->spike2_uart))
+	if (!spike2_uart_has_periodic_tick(impl->spike2_uart)) {
+		uint64_t boot_offset_ms = atomic_load_explicit(
+			&impl->boot_clock_offset_ns, memory_order_acquire) /
+			UINT64_C(1000000);
+		uint64_t raw_ms = host_now_ms();
+		uint64_t now_ms = raw_ms > UINT64_MAX - boot_offset_ms
+			? UINT64_MAX : raw_ms + boot_offset_ms;
+		spike2_uart_note_host_time_ms(impl->spike2_uart, now_ms);
 		return 0;
-	/* Guest UART writes also own this lock while publishing outputs. Keep
-	 * the motor state transition and its ring push in that same critical
-	 * section; the device checkpoint gate alone does not exclude guests. */
+	}
+	/* Guest UART writes also own this lock while publishing outputs. Sample
+	 * the unified device clock inside uart_lock so host ticks and guest
+	 * UART commands always observe a single strictly monotonic timeline. */
 	host_mutex_lock(&impl->uart_lock);
+	uint64_t boot_offset_ns = atomic_load_explicit(
+		&impl->boot_clock_offset_ns, memory_order_acquire);
+	uint64_t boot_offset_ms = boot_offset_ns / UINT64_C(1000000);
+	uint64_t raw_ms = host_now_ms();
+	uint64_t now_ms = raw_ms > UINT64_MAX - boot_offset_ms
+		? UINT64_MAX : raw_ms + boot_offset_ms;
+	uint64_t raw_ns = host_now_ns();
+	uint64_t now_ns = raw_ns > UINT64_MAX - boot_offset_ns
+		? UINT64_MAX : raw_ns + boot_offset_ns;
+	spike2_uart_note_host_time_ms(impl->spike2_uart, now_ms);
 	int had_pending = spike2_uart_pending(impl->spike2_uart) != 0;
 	spike2_uart_motor_tick(impl->spike2_uart, now_ms);
 	spike2_uart_sensor_tick(impl->spike2_uart);
-	spike2_uart_lcd_tick(impl->spike2_uart, host_now_ns());
-	spike2_uart_lighting_tick(impl->spike2_uart, host_now_ns());
+	spike2_uart_lcd_tick(impl->spike2_uart, now_ns);
+	spike2_uart_lighting_tick(impl->spike2_uart, now_ns);
 	int has_pending = !had_pending && spike2_uart_pending(impl->spike2_uart) != 0;
 	if (has_pending)
 		signal_uart_ready_locked(impl);
@@ -19030,7 +19818,11 @@ int arm32_linux_bridge_lighting_snapshot(const arm32_linux_t *linux,
 	if (!impl || !impl->spike2_uart || !lamp || !sample_ns)
 		return -1;
 	host_mutex_lock(&impl->uart_lock);
-	*sample_ns = host_now_ns();
+	uint64_t raw_ns = host_now_ns();
+	uint64_t boot_offset_ns = atomic_load_explicit(
+		&impl->boot_clock_offset_ns, memory_order_acquire);
+	*sample_ns = raw_ns > UINT64_MAX - boot_offset_ns
+		? UINT64_MAX : raw_ns + boot_offset_ns;
 	*lamp = impl->spike2_uart->bridge_lamp;
 	host_mutex_unlock(&impl->uart_lock);
 	return 0;

@@ -42,7 +42,7 @@ static uint64_t runtime_fill_uart_inputs(
 	/* A ramped stepper (JP's T-Rex) streams its running position on the same
 	 * clock, so a host follows the node's trapezoid step by step. */
 	kiki_runtime_spike2_stepper_publish(&runtime->inputs,
-		&runtime->output_sink, host_now_ms());
+		&runtime->output_sink, runtime_device_now_ms(runtime));
 	return spike2_input_fill_node_with_sequence(
 		&runtime->inputs, node, bytes);
 }
@@ -55,7 +55,7 @@ static uint64_t runtime_peek_uart_inputs(void *user, uint8_t node, uint8_t bytes
 	 * service, but polling cannot drain its retained press/release transitions. */
 	(void)kiki_runtime_spike2_service_driver_feedback(&runtime->driver_feedback);
 	kiki_runtime_spike2_stepper_publish(&runtime->inputs,
-		&runtime->output_sink, host_now_ms());
+		&runtime->output_sink, runtime_device_now_ms(runtime));
 	return spike2_input_peek_node(&runtime->inputs, node, bytes);
 }
 
@@ -101,7 +101,7 @@ static int runtime_uart_set_switch(
 		return -1;
 	if (result.changed)
 		runtime_publish_spike2_switch_change(runtime, result.channel,
-			result.bit_index, closed != 0, host_now_ms());
+			result.bit_index, closed != 0, runtime_device_now_ms(runtime));
 	return 0;
 }
 
@@ -120,7 +120,7 @@ static void runtime_stepper_home(
 	if (!runtime)
 		return;
 	kiki_runtime_spike2_stepper_home(&runtime->inputs,
-		&runtime->output_sink, host_now_ms(), node, stepper_index);
+		&runtime->output_sink, runtime_device_now_ms(runtime), node, stepper_index);
 }
 
 static void runtime_stepper_move(
@@ -130,7 +130,7 @@ static void runtime_stepper_move(
 	if (!runtime)
 		return;
 	kiki_runtime_spike2_stepper_move(&runtime->inputs,
-		&runtime->output_sink, host_now_ms(), node, stepper_index,
+		&runtime->output_sink, runtime_device_now_ms(runtime), node, stepper_index,
 		step_delta);
 }
 
@@ -142,7 +142,7 @@ static void runtime_stepper_move_ramp(void *user, uint8_t node,
 	if (!runtime)
 		return;
 	kiki_runtime_spike2_stepper_move_ramp(&runtime->inputs,
-		&runtime->output_sink, host_now_ms(), node, stepper_index,
+		&runtime->output_sink, runtime_device_now_ms(runtime), node, stepper_index,
 		step_delta, speed, accel, decel);
 }
 
@@ -163,7 +163,7 @@ static void runtime_stepper_stop(void *user, uint8_t node, uint8_t index)
 	if (!runtime)
 		return;
 	kiki_runtime_spike2_stepper_stop(&runtime->inputs,
-		&runtime->output_sink, host_now_ms(), node, index);
+		&runtime->output_sink, runtime_device_now_ms(runtime), node, index);
 }
 
 static int runtime_stepper_status(void *user, uint8_t node,
@@ -173,7 +173,7 @@ static int runtime_stepper_status(void *user, uint8_t node,
 	if (!runtime)
 		return 0;
 	return kiki_runtime_spike2_stepper_status(&runtime->inputs,
-		host_now_ms(), node, index, body);
+		runtime_device_now_ms(runtime), node, index, body);
 }
 
 static int runtime_observe_stepper_status(void *user, uint8_t node,
@@ -181,7 +181,7 @@ static int runtime_observe_stepper_status(void *user, uint8_t node,
 {
 	kiki_runtime_t *runtime = (kiki_runtime_t *)user;
 	return runtime ? spike2_input_stepper_observe_status(&runtime->inputs,
-		host_now_ms(), node, index, body) : 0;
+		runtime_device_now_ms(runtime), node, index, body) : 0;
 }
 
 static int runtime_stepper_home_active(
@@ -241,7 +241,7 @@ static void runtime_spike2_motor_event(
 		return;
 	uint32_t manual_id = (uint32_t)strtoul(mech->manual_id, NULL, 10);
 	(void)kiki_output_ring_push(&runtime->outputs, KIKI_OUTPUT_MOTOR,
-		manual_id, (uint32_t)(int32_t)position, 0, 0, host_now_ms());
+		manual_id, (uint32_t)(int32_t)position, 0, 0, runtime_device_now_ms(runtime));
 	if (runtime->devbus)
 		kiki_devbus_note_servo(runtime->devbus, node, motor, 1u,
 			(uint16_t)position, 0u, "spike2_motor");
@@ -325,7 +325,7 @@ int runtime_initialize_spike2_devices(
 	runtime_initialize_outputs(runtime);
 	size_t invalid_feedback = kiki_runtime_spike2_feedback_init(
 		&runtime->driver_feedback, &runtime->inputs,
-		&runtime->output_sink, runtime_feedback_clock, NULL);
+		&runtime->output_sink, runtime_feedback_clock, runtime);
 	if (!kiki_runtime_spike2_feedback_preallocate(
 		&runtime->driver_feedback, 2048u)) {
 		kiki_runtime_spike2_feedback_destroy(&runtime->driver_feedback);

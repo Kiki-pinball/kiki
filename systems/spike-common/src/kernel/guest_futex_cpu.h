@@ -33,6 +33,7 @@ typedef struct guest_futex_waiter {
 	int queued;
 	int woken;
 	int interrupted;
+	int has_deadline;
 	struct guest_futex_waiter *next;
 } guest_futex_waiter_t;
 
@@ -84,6 +85,7 @@ uint32_t guest_futex_requeue_key_locked(
 	guest_futex_table_t *table, guest_futex_key_t source,
 	guest_futex_key_t destination, uint32_t maximum);
 void guest_futex_broadcast_all_locked(guest_futex_table_t *table);
+void guest_futex_broadcast_timed_locked(guest_futex_table_t *table);
 void guest_futex_interrupt_all_locked(guest_futex_table_t *table);
 
 #endif
