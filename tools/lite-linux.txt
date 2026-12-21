@@ -1,4 +1,4 @@
-Kiki Public Lite for Linux x64
+Kiki Public Lite for Linux x64 (experimental)
 
 Use a desktop session on an x86-64 system. Built on Ubuntu 24.04.
 

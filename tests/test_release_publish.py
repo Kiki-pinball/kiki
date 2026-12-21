@@ -477,7 +477,9 @@ class Publish(unittest.TestCase):
         notes = release.lite_assets.notes
         self.assertEqual(notes("owner/project", TAG, {}), "")
         linux = {"Linux x64": Path("linux.tar.gz")}
-        self.assertNotIn("macOS", notes("owner/project", TAG, linux))
+        linux_notes = notes("owner/project", TAG, linux)
+        self.assertIn("Experimental Gadget Lite downloads", linux_notes)
+        self.assertNotIn("macOS", linux_notes)
         for mac in ("macOS Intel", "macOS Apple Silicon"):
             self.assertIn("not notarized", notes("owner/project", TAG, {mac: Path("mac.zip")}))
 

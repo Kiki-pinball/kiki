@@ -51,7 +51,7 @@ def downloads():
 def notes(repo, tag, files):
     if not files:
         return ""
-    lines = ["", "", "### More Gadget Lite downloads", "",
+    lines = ["", "", "### Experimental Gadget Lite downloads", "",
              "Each kit includes Lite, its matching VPX plugin and runtime, and setup instructions.", ""]
     for label, path in files.items():
         lines.append(f"- [{label}](https://github.com/{repo}/releases/download/{tag}/{path.name})")
