@@ -160,19 +160,26 @@ int elf32_load_cpu_verified_extent_at(
 		if (error) *error = "cannot read ELF32 file";
 		return -1;
 	}
-	if (expected_sha256 &&
-	    !kiki_sha256_matches_hex(file, length, expected_sha256)) {
-		free(file);
-		if (error)
-			*error = "game executable SHA-256 does not match its inspection";
-		return -1;
+	char computed_sha256[65];
+	if (expected_sha256) {
+		kiki_sha256_hex(file, length, computed_sha256);
+		if (strlen(expected_sha256) != 64u ||
+		    strcmp(computed_sha256, expected_sha256) != 0) {
+			free(file);
+			if (error)
+				*error = "game executable SHA-256 does not match its inspection";
+			return -1;
+		}
 	}
 	if (inspect_bytes(file, length, image, error) != 0) {
 		free(file);
 		return -1;
 	}
 	/* Keep provenance from these loaded bytes, not a later reopen of the path. */
-	kiki_sha256_hex(file, length, image->sha256);
+	if (expected_sha256)
+		memcpy(image->sha256, computed_sha256, sizeof(computed_sha256));
+	else
+		kiki_sha256_hex(file, length, image->sha256);
 
 	uint32_t natural_map_base = ALIGN_DOWN(image->min_vaddr);
 	uint32_t natural_map_end = ALIGN_UP(image->load_end);

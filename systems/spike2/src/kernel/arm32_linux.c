@@ -1107,6 +1107,8 @@ struct arm32_linux_impl {
 	uint64_t guest_trace_total;
 	uint64_t guest_trace_point_hits[
 		ARM32_LINUX_GUEST_TRACE_POINT_CAPACITY];
+	uint64_t suppressed_enotdir_opens;
+	uint8_t *read_scratch;
 	arm32_boot_profile_t *boot_profile;
 };
 
@@ -4203,8 +4205,12 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 	}
 	if (flags & ARM32_O_DIRECTORY) {
 		uint64_t bp_log_start = bp_open_start ? monotonic_nanoseconds() : 0u;
-		int32_t rc = log_open_failure(
-			guest, raw, flags, "ENOTDIR(O_DIRECTORY)", -L_ENOTDIR);
+		int32_t rc = -L_ENOTDIR;
+		if (impl->suppressed_enotdir_opens < 8u) {
+			rc = log_open_failure(
+				guest, raw, flags, "ENOTDIR(O_DIRECTORY)", -L_ENOTDIR);
+		}
+		impl->suppressed_enotdir_opens++;
 		if (bp_open_start) {
 			uint64_t now = monotonic_nanoseconds();
 			impl->boot_profile->enotdir_count++;
@@ -5890,13 +5896,29 @@ static int32_t sys_read(arm32_linux_impl_t *impl, int fd, uint32_t address,
 		return sys_local_stream_read(impl, fd, address, length, 0);
 	if (impl->fds[fd].type == FD_HOST_DIRECTORY)
 		return -L_EISDIR;
-	uint8_t buffer[16384];
+	uint8_t stack_buffer[16384];
+	uint8_t *buffer = stack_buffer;
+	size_t buffer_cap = sizeof(stack_buffer);
+	if (length > sizeof(stack_buffer) && impl->fds[fd].type == FD_HOST_FILE) {
+		if (!impl->read_scratch)
+			impl->read_scratch = (uint8_t *)malloc(131072u);
+		if (impl->read_scratch) {
+			buffer = impl->read_scratch;
+			buffer_cap = 131072u;
+		}
+	}
 	uint32_t total = 0;
 	uint64_t bp_read_start = impl->boot_profile &&
 		impl->fds[fd].type == FD_HOST_FILE ? monotonic_nanoseconds() : 0u;
 	while (total < length) {
 		size_t chunk = length - total;
-		if (chunk > sizeof(buffer)) chunk = sizeof(buffer);
+		if (chunk > buffer_cap) chunk = buffer_cap;
+		if (chunk > sizeof(stack_buffer) &&
+		    (!impl->dispatch_cpu ||
+		     kiki_cpu_check_memory(
+			     impl->dispatch_cpu, (uint64_t)address + total,
+			     chunk, KIKI_CPU_WRITE) != KIKI_CPU_OK))
+			chunk = sizeof(stack_buffer);
 		size_t count = 0;
 		switch (impl->fds[fd].type) {
 		case FD_HOST_FILE: {
@@ -7854,10 +7876,10 @@ static void fill_backing_mutation(void *destination, size_t length, void *user)
 	int fd = operation->fd;
 	uint64_t offset = operation->offset;
 	uint64_t bp_zero_start = impl->boot_profile ? monotonic_nanoseconds() : 0u;
-	memset(destination, 0, length);
-	uint64_t bp_zero_end = bp_zero_start ? monotonic_nanoseconds() : 0u;
 	if (fd < 0) {
+		memset(destination, 0, length);
 		if (bp_zero_start) {
+			uint64_t bp_zero_end = monotonic_nanoseconds();
 			impl->boot_profile->fill_mapping_count++;
 			impl->boot_profile->fill_mapping_bytes += length;
 			impl->boot_profile->fill_mapping_zero_ns += bp_zero_end - bp_zero_start;
@@ -7875,23 +7897,31 @@ static void fill_backing_mutation(void *destination, size_t length, void *user)
 		operation->result = -L_EINVAL;
 		return;
 	}
-	/* Bytes past the stream's end stay zero, as Linux fills them. */
+	/* Read the file extent directly into fresh zero-filled backing and zero
+	 * any unread tail through the full mapping length (short reads or EOF). */
 	int failed = 0;
 	size_t count = fd_stream_read(entry, destination, length, &failed);
-	if (bp_zero_start) {
-		uint64_t bp_read_end = monotonic_nanoseconds();
-		impl->boot_profile->fill_mapping_count++;
-		impl->boot_profile->fill_mapping_bytes += length;
-		impl->boot_profile->fill_mapping_zero_ns += bp_zero_end - bp_zero_start;
-		impl->boot_profile->fill_mapping_read_ns += bp_read_end - bp_zero_end;
-	}
+	uint64_t bp_read_end = bp_zero_start ? monotonic_nanoseconds() : 0u;
 	if (failed) {
+		if (bp_zero_start) {
+			impl->boot_profile->fill_mapping_count++;
+			impl->boot_profile->fill_mapping_bytes += length;
+			impl->boot_profile->fill_mapping_read_ns += bp_read_end - bp_zero_start;
+		}
 		clearerr(entry->file);
 		if (original >= 0) (void)fd_stream_seek(entry, original, SEEK_SET);
 		operation->result = -L_EIO;
 		return;
 	}
-	(void)count;
+	if (count < length)
+		memset((uint8_t *)destination + count, 0, length - count);
+	if (bp_zero_start) {
+		uint64_t bp_tail_end = monotonic_nanoseconds();
+		impl->boot_profile->fill_mapping_count++;
+		impl->boot_profile->fill_mapping_bytes += length;
+		impl->boot_profile->fill_mapping_read_ns += bp_read_end - bp_zero_start;
+		impl->boot_profile->fill_mapping_zero_ns += bp_tail_end - bp_read_end;
+	}
 	if (original >= 0) (void)fd_stream_seek(entry, original, SEEK_SET);
 }
 
@@ -18711,6 +18741,14 @@ void arm32_linux_destroy(arm32_linux_t *linux)
 	arm32_linux_request_stop(linux);
 	arm32_linux_join_threads(linux);
 	boot_profile_dump(impl);
+	if (impl->suppressed_enotdir_opens > 8u) {
+		(void)kiki_run_log_printf(
+			"open_failures.log",
+			"[open-failures] suppressed %llu additional ENOTDIR(O_DIRECTORY) probes\n",
+			(unsigned long long)(impl->suppressed_enotdir_opens - 8u));
+	}
+	free(impl->read_scratch);
+	impl->read_scratch = NULL;
 	free(impl->boot_profile);
 	impl->boot_profile = NULL;
 	dependency_trace_dump_and_destroy(impl);
