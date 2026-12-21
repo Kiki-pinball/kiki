@@ -72,6 +72,7 @@ uint64_t kiki_display_d3d11_commit_write(
 uint32_t kiki_display_d3d11_width(const kiki_display_d3d11_t *shared);
 uint32_t kiki_display_d3d11_height(const kiki_display_d3d11_t *shared);
 uint32_t kiki_display_d3d11_share_kind(const kiki_display_d3d11_t *shared);
+int kiki_display_d3d11_has_producer_fence(const kiki_display_d3d11_t *shared);
 uint32_t kiki_display_d3d11_flags(const kiki_display_d3d11_t *shared);
 uint64_t kiki_display_d3d11_generation(const kiki_display_d3d11_t *shared);
 uintptr_t kiki_display_d3d11_initial_resource(const kiki_display_d3d11_t *shared);

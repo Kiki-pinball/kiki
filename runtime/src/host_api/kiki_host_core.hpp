@@ -10,7 +10,8 @@ int32_t KIKI_HOST_CALL kiki_host_open(const kiki_host_options *options, kiki_hos
     if (rc != KIKI_HOST_OK) return rc;
     if (options->reserved || !options->game_path || !*options->game_path) return KIKI_HOST_INVALID;
     if (options->flags & ~(KIKI_HOST_OPTION_VIDEO_DECODE | KIKI_HOST_OPTION_RGBA_BOTTOM_LEFT |
-                           KIKI_HOST_OPTION_RECORD_SCORES | KIKI_HOST_OPTION_ONLINE))
+                           KIKI_HOST_OPTION_RECORD_SCORES | KIKI_HOST_OPTION_ONLINE |
+                           KIKI_HOST_OPTION_SKIP_SECONDARY_DISPLAY))
         return KIKI_HOST_UNSUPPORTED;
     kiki_host_profile profile{};
     profile.size = sizeof(profile);
@@ -156,48 +157,54 @@ int32_t KIKI_HOST_CALL kiki_host_read_frame(kiki_host_session *s, uint32_t displ
     using namespace kiki::host::detail;
     if (!buffer || !capacity) return KIKI_HOST_INVALID;
     return read_result(s, Display, KIKI_HOST_CAP_CPU_FRAME, out, [&](auto &value) {
-        if (s->slots && display == 0) return KIKI_HOST_WRONG_STATE;
+        if (display < gpu_display_limit && s->gpu[display].slots) return KIKI_HOST_WRONG_STATE;
         return s->machine->frame(display, after, buffer, capacity, value);
     });
 }
 
-int32_t KIKI_HOST_CALL kiki_host_enable_gpu(kiki_host_session *s, const kiki_host_gpu_request *request,
+int32_t KIKI_HOST_CALL kiki_host_enable_gpu(kiki_host_session *s, uint32_t display,
+                                           const kiki_host_gpu_request *request,
                                            kiki_host_gpu_frame *out)
 {
     using namespace kiki::host::detail;
+    if (display >= gpu_display_limit) return KIKI_HOST_INVALID;
     int32_t rc = check(request);
     if (rc != KIKI_HOST_OK) return rc;
     if (request->flags & ~(KIKI_HOST_GPU_SRGB | KIKI_HOST_GPU_DEVICE_CHILD | KIKI_HOST_GPU_BOTTOM_LEFT))
         return KIKI_HOST_UNSUPPORTED;
     return read_result(s, Display, KIKI_HOST_CAP_GPU_NEGOTIATION, out, [&](auto &value) {
-        if (s->slots) return KIKI_HOST_WRONG_STATE;
+        auto &ch = s->gpu[display];
+        if (ch.slots) return KIKI_HOST_WRONG_STATE;
         uint32_t count = 0;
-        int32_t result = s->machine->enable_gpu(*request, count, value);
+        int32_t result = s->machine->enable_gpu(display, *request, count, value);
         if (result != KIKI_HOST_OK) return result;
         if (!count || count > slot_limit || !value.resource) {
-            s->machine->disable_gpu();
+            s->machine->disable_gpu(display);
             return KIKI_HOST_INTERNAL;
         }
-        s->slots = count;
-        return s->lend(0, value);
+        ch.slots = count;
+        return s->lend(display, 0, value);
     });
 }
 
-int32_t KIKI_HOST_CALL kiki_host_acquire_gpu(kiki_host_session *s, uint64_t after, kiki_host_gpu_frame *out)
+int32_t KIKI_HOST_CALL kiki_host_acquire_gpu(kiki_host_session *s, uint32_t display,
+                                            uint64_t after, kiki_host_gpu_frame *out)
 {
     using namespace kiki::host::detail;
+    if (display >= gpu_display_limit) return KIKI_HOST_INVALID;
     return read_result(s, Display, KIKI_HOST_CAP_GPU_NEGOTIATION, out, [&](auto &value) {
-        if (!s->slots) return KIKI_HOST_WRONG_STATE;
+        auto &ch = s->gpu[display];
+        if (!ch.slots) return KIKI_HOST_WRONG_STATE;
         uint32_t slot = 0;
         // A stale caller cursor must never mint a second lease on a pinned
         // slot. The linked ring holds one pin bit per slot, not a refcount.
-        if (after < s->last_sequence) after = s->last_sequence;
-        int32_t rc = s->machine->acquire_gpu(after, s->returned, slot, value);
-        if (rc == KIKI_HOST_OK || rc == KIKI_HOST_END) s->returned = 0;
+        if (after < ch.last_sequence) after = ch.last_sequence;
+        int32_t rc = s->machine->acquire_gpu(display, after, ch.returned, slot, value);
+        if (rc == KIKI_HOST_OK || rc == KIKI_HOST_END) ch.returned = 0;
         if (rc != KIKI_HOST_OK) return rc;
         if (value.sequence <= after) return KIKI_HOST_INTERNAL;
-        rc = s->lend(slot, value);
-        if (rc == KIKI_HOST_OK) s->last_sequence = value.sequence;
+        rc = s->lend(display, slot, value);
+        if (rc == KIKI_HOST_OK) ch.last_sequence = value.sequence;
         return rc;
     });
 }
@@ -208,21 +215,24 @@ int32_t KIKI_HOST_CALL kiki_host_release_gpu(kiki_host_session *s, uint64_t leas
     if (!lease) return KIKI_HOST_INVALID;
     Claim claim(s, Display, true);
     if (claim.result != KIKI_HOST_OK) return claim.result;
-    for (uint32_t i = 0; i < s->slots; ++i) {
-        if (s->leases[i] != lease) continue;
-        s->leases[i] = 0;
-        s->returned |= uint32_t{1} << i;
-        return KIKI_HOST_OK;
+    for (auto &ch : s->gpu) {
+        for (uint32_t i = 0; i < ch.slots; ++i) {
+            if (ch.leases[i] != lease) continue;
+            ch.leases[i] = 0;
+            ch.returned |= uint32_t{1} << i;
+            return KIKI_HOST_OK;
+        }
     }
     return KIKI_HOST_INVALID;
 }
 
-int32_t KIKI_HOST_CALL kiki_host_disable_gpu(kiki_host_session *s)
+int32_t KIKI_HOST_CALL kiki_host_disable_gpu(kiki_host_session *s, uint32_t display)
 {
     using namespace kiki::host::detail;
+    if (display >= gpu_display_limit) return KIKI_HOST_INVALID;
     Claim claim(s, Display);
     int32_t rc = claim.running(KIKI_HOST_CAP_GPU_NEGOTIATION);
-    return rc == KIKI_HOST_OK ? s->disable() : rc;
+    return rc == KIKI_HOST_OK ? s->disable(display) : rc;
 }
 
 int32_t KIKI_HOST_CALL kiki_host_stop(kiki_host_session *s)
@@ -233,7 +243,7 @@ int32_t KIKI_HOST_CALL kiki_host_stop(kiki_host_session *s)
     Claim claim(s, Lifecycle, true);
     if (claim.result != KIKI_HOST_OK) return claim.result;
     if (s->phase.load() == KIKI_HOST_STOPPED) return KIKI_HOST_OK;
-    int32_t rc = s->disable();
+    int32_t rc = s->disable_all();
     if (rc != KIKI_HOST_OK) return rc;
     if (s->phase.load() == KIKI_HOST_RUNNING && s->machine->state() == KIKI_HOST_FAULTED)
         s->fault();

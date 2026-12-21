@@ -380,7 +380,8 @@ struct kiki_runtime {
 		uint32_t last_suppressed;
 	} node_lcd_log[4]; /* KIKI_LOG_NODE_LCD per-panel rate limiter */
 	kiki_devbus_t *devbus;
-	atomic_uint_least64_t display_generation;
+#define KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY 2u
+	atomic_uint_least64_t display_generation[KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY];
 	kiki_display_text_frame_t display_text_frame;
 	uint64_t display_text_generation;
 	uint64_t display_text_sequence;
@@ -388,7 +389,7 @@ struct kiki_runtime {
 	uint32_t flags;
 	kiki_video_manager_t *video_manager;
 	kiki_gl_renderer_t *gl_renderer;
-	kiki_display_d3d11_t *display_shared;
+	kiki_display_d3d11_t *display_shared[KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY];
 	int gl_renderer_started;
 	kiki_coil_expiry_t coil_expiries[KIKI_COIL_EXPIRY_CAPACITY];
 	size_t active_coil_expiry_count;

@@ -79,18 +79,39 @@ size_t runtime_qr_chunk(
 	void *user, uint16_t offset, uint8_t requested,
 	uint8_t *destination, size_t capacity);
 
+static void runtime_release_display_sharing_index_locked(
+	kiki_runtime_t *runtime, uint32_t index)
+{
+	if (!runtime || index >= KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY)
+		return;
+	if (runtime->gl_renderer)
+		(void)kiki_gl_renderer_set_display_shared_for_index(
+			runtime->gl_renderer, index, NULL);
+	runtime_lock(runtime);
+	kiki_display_d3d11_t *shared = runtime->display_shared[index];
+	runtime->display_shared[index] = NULL;
+	runtime_unlock(runtime);
+	if (shared)
+		kiki_display_d3d11_release(shared);
+}
+
 static void runtime_release_display_sharing_locked(kiki_runtime_t *runtime)
 {
 	if (!runtime)
 		return;
-	if (runtime->gl_renderer)
-		(void)kiki_gl_renderer_set_display_shared(runtime->gl_renderer, NULL);
-	runtime_lock(runtime);
-	kiki_display_d3d11_t *shared = runtime->display_shared;
-	runtime->display_shared = NULL;
-	runtime_unlock(runtime);
-	if (shared)
-		kiki_display_d3d11_release(shared);
+	for (uint32_t i = 0u; i < KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY; ++i)
+		runtime_release_display_sharing_index_locked(runtime, i);
+}
+
+static void runtime_release_display_sharing_index(
+	kiki_runtime_t *runtime, uint32_t index)
+{
+	if (!runtime || !runtime->mutex_initialized ||
+	    index >= KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY)
+		return;
+	host_mutex_lock(&runtime->display_share_mutex);
+	runtime_release_display_sharing_index_locked(runtime, index);
+	host_mutex_unlock(&runtime->display_share_mutex);
 }
 
 static void runtime_release_display_sharing(kiki_runtime_t *runtime)
@@ -106,24 +127,33 @@ void runtime_reset_display(kiki_runtime_t *runtime)
 {
 	if (!runtime)
 		return;
+	if (runtime->gl_renderer && runtime->gl_renderer_started)
+		kiki_gl_renderer_discard_captures(runtime->gl_renderer);
 	kiki_display_frame_reset(&runtime->display_frames);
 	if (runtime->secondary_display_available)
 		kiki_display_frame_reset(&runtime->secondary_frames);
 	if (runtime->node_lcd_display_available)
 		kiki_node_lcd_display_reset(&runtime->node_lcd_display);
+	if (runtime->mutex_initialized)
+		host_mutex_lock(&runtime->display_share_mutex);
+	kiki_display_d3d11_t *shared[KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY] = {0};
 	runtime_lock(runtime);
-	kiki_display_d3d11_t *shared = runtime->display_shared;
-	if (shared)
-		kiki_display_d3d11_retain(shared);
-	runtime_unlock(runtime);
-	if (shared && runtime->gl_renderer && runtime->gl_renderer_started)
-		kiki_gl_renderer_drain(runtime->gl_renderer);
-	uint64_t new_gen = atomic_fetch_add_explicit(
-		&runtime->display_generation, 1u, memory_order_acq_rel) + 1u;
-	if (shared) {
-		kiki_display_d3d11_reset(shared, new_gen);
-		kiki_display_d3d11_release(shared);
+	for (uint32_t i = 0u; i < KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY; ++i) {
+		shared[i] = runtime->display_shared[i];
+		if (shared[i])
+			kiki_display_d3d11_retain(shared[i]);
 	}
+	runtime_unlock(runtime);
+	for (uint32_t i = 0u; i < KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY; ++i) {
+		uint64_t new_gen = atomic_fetch_add_explicit(
+			&runtime->display_generation[i], 1u, memory_order_acq_rel) + 1u;
+		if (shared[i]) {
+			kiki_display_d3d11_reset(shared[i], new_gen);
+			kiki_display_d3d11_release(shared[i]);
+		}
+	}
+	if (runtime->mutex_initialized)
+		host_mutex_unlock(&runtime->display_share_mutex);
 }
 
 uintptr_t runtime_display_text_frame_boundary_va(
@@ -2533,7 +2563,8 @@ int32_t KIKI_CALL kiki_spike_create(
 			        "[display] cannot allocate the %s secondary display store\n",
 			        secondary->label ? secondary->label : "declared");
 	}
-	atomic_init(&runtime->display_generation, 1);
+	for (uint32_t i = 0u; i < KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY; ++i)
+		atomic_init(&runtime->display_generation[i], 1);
 	atomic_init(
 		&runtime->qr_guest_notification_state,
 		KIKI_QR_GUEST_NOTIFICATION_NONE);
@@ -2577,6 +2608,13 @@ int32_t KIKI_CALL kiki_spike_create(
 		.finish_rgb24 = runtime_finish_rgb24,
 		.acquire_secondary_rgb24 = runtime_acquire_secondary_rgb24,
 		.finish_secondary_rgb24 = runtime_finish_secondary_rgb24,
+		.secondary_width = runtime->secondary_display_available
+			? runtime->secondary_frames.info.width : 0u,
+		.secondary_height = runtime->secondary_display_available
+			? runtime->secondary_frames.info.height : 0u,
+		.skip_secondary_capture =
+			(runtime->flags & KIKI_RUNTIME_FLAG_SKIP_SECONDARY_DISPLAY) != 0u
+				? 1u : 0u,
 		.video_manager = runtime->video_manager,
 		.present_source_top_down = runtime->machine && runtime->machine->top_down,
 		.present_rotate_180 =
@@ -8414,8 +8452,9 @@ int32_t KIKI_CALL kiki_runtime_get_display_info(
 	info->row_bytes = frame_info.stride_bytes;
 	info->frame_bytes = (uint32_t)frame_info.frame_bytes;
 	info->reserved = 0;
+	uint32_t gen_slot = index < KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY ? index : 0u;
 	info->generation = (uint64_t)atomic_load_explicit(
-		&runtime->display_generation, memory_order_acquire);
+		&runtime->display_generation[gen_slot], memory_order_acquire);
 	return KIKI_STATUS_OK;
 }
 
@@ -8440,8 +8479,9 @@ int32_t KIKI_CALL kiki_runtime_read_display_frame(
 	frame->height = info.height;
 	frame->row_bytes = info.stride_bytes;
 	frame->bytes_written = 0;
+	uint32_t gen_slot = index < KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY ? index : 0u;
 	frame->generation = (uint64_t)atomic_load_explicit(
-		&runtime->display_generation, memory_order_acquire);
+		&runtime->display_generation[gen_slot], memory_order_acquire);
 	frame->sequence = after_sequence;
 	frame->presented_us = 0;
 	uint64_t sequence = 0;
@@ -8504,10 +8544,10 @@ int32_t KIKI_CALL kiki_runtime_get_display_stats(
 	stats->dropped_frames = frame_stats.dropped_frames;
 	stats->superseded_frames = frame_stats.superseded_frames;
 	stats->latest_sequence = frame_stats.latest_sequence;
-	if (index == 0u) {
+	if (index < KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY) {
 		kiki_display_d3d11_t *shared = NULL;
 		runtime_lock((kiki_runtime_t *)runtime);
-		shared = runtime->display_shared;
+		shared = runtime->display_shared[index];
 		if (shared)
 			kiki_display_d3d11_retain(shared);
 		runtime_unlock((kiki_runtime_t *)runtime);
@@ -8581,7 +8621,7 @@ int32_t KIKI_CALL kiki_runtime_enable_display_sharing(
 	uint32_t flags, uintptr_t host_graphics_handle,
 	kiki_display_shared_info_t *info_out)
 {
-	if (!runtime || index != 0u || !info_out ||
+	if (!runtime || index >= KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY || !info_out ||
 	    info_out->struct_size < sizeof(*info_out))
 		return KIKI_STATUS_INVALID_ARGUMENT;
 	if (share_kind != KIKI_DISPLAY_SHARE_D3D11_SHARED_HANDLE &&
@@ -8597,6 +8637,11 @@ int32_t KIKI_CALL kiki_runtime_enable_display_sharing(
 	    host_graphics_handle == 0u)
 		return KIKI_STATUS_INVALID_ARGUMENT;
 
+	if (index == 1u && !runtime->secondary_display_available)
+		return runtime->node_lcd_display_available
+			? KIKI_STATUS_NOT_IMPLEMENTED
+			: KIKI_STATUS_INVALID_ARGUMENT;
+
 	host_mutex_lock(&runtime->display_share_mutex);
 	if (!runtime->gl_renderer || !runtime->gl_renderer_started ||
 	    read_state(runtime) != KIKI_RUNTIME_RUNNING) {
@@ -8610,16 +8655,18 @@ int32_t KIKI_CALL kiki_runtime_enable_display_sharing(
 		return KIKI_STATUS_NOT_IMPLEMENTED;
 	}
 
+	kiki_display_frame_store_t *store =
+		index == 0u ? &runtime->display_frames : &runtime->secondary_frames;
 	kiki_display_frame_info_t frame_info;
-	kiki_display_frame_get_info(&runtime->display_frames, &frame_info);
+	kiki_display_frame_get_info(store, &frame_info);
 	if (frame_info.width == 0u || frame_info.height == 0u) {
 		kiki_display_d3d11_release_device(angle_d3d11_device);
 		host_mutex_unlock(&runtime->display_share_mutex);
 		return KIKI_STATUS_INVALID_STATE;
 	}
 
-	uint64_t generation = atomic_fetch_add_explicit(
-		&runtime->display_generation, 1u, memory_order_acq_rel) + 1u;
+	uint64_t generation = atomic_load_explicit(
+		&runtime->display_generation[index], memory_order_acquire) + 1u;
 	kiki_display_d3d11_t *shared = kiki_display_d3d11_create(
 		angle_d3d11_device, frame_info.width, frame_info.height,
 		share_kind, flags, host_graphics_handle, generation);
@@ -8629,7 +8676,8 @@ int32_t KIKI_CALL kiki_runtime_enable_display_sharing(
 		return KIKI_STATUS_NOT_IMPLEMENTED;
 	}
 
-	if (kiki_gl_renderer_set_display_shared(runtime->gl_renderer, shared) != 0) {
+	if (kiki_gl_renderer_set_display_shared_for_index(
+	        runtime->gl_renderer, index, shared) != 0) {
 		kiki_display_d3d11_release(shared);
 		host_mutex_unlock(&runtime->display_share_mutex);
 		return KIKI_STATUS_NOT_IMPLEMENTED;
@@ -8637,8 +8685,10 @@ int32_t KIKI_CALL kiki_runtime_enable_display_sharing(
 
 	uintptr_t initial_resource = kiki_display_d3d11_initial_resource(shared);
 	runtime_lock(runtime);
-	kiki_display_d3d11_t *previous = runtime->display_shared;
-	runtime->display_shared = shared;
+	kiki_display_d3d11_t *previous = runtime->display_shared[index];
+	runtime->display_shared[index] = shared;
+	atomic_store_explicit(
+		&runtime->display_generation[index], generation, memory_order_release);
 	runtime_unlock(runtime);
 	host_mutex_unlock(&runtime->display_share_mutex);
 	if (previous)
@@ -8665,12 +8715,12 @@ int32_t KIKI_CALL kiki_runtime_acquire_shared_display_frame(
 	kiki_runtime_t *runtime, uint32_t index, uint64_t after_sequence,
 	uint32_t release_slot_mask, kiki_display_shared_frame_t *frame_out)
 {
-	if (!runtime || index != 0u || !frame_out ||
+	if (!runtime || index >= KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY || !frame_out ||
 	    frame_out->struct_size < sizeof(*frame_out))
 		return KIKI_STATUS_INVALID_ARGUMENT;
 
 	runtime_lock(runtime);
-	kiki_display_d3d11_t *shared = runtime->display_shared;
+	kiki_display_d3d11_t *shared = runtime->display_shared[index];
 	if (shared)
 		kiki_display_d3d11_retain(shared);
 	runtime_unlock(runtime);
@@ -8705,9 +8755,9 @@ int32_t KIKI_CALL kiki_runtime_acquire_shared_display_frame(
 int32_t KIKI_CALL kiki_runtime_disable_display_sharing(
 	kiki_runtime_t *runtime, uint32_t index)
 {
-	if (!runtime || index != 0u)
+	if (!runtime || index >= KIKI_RUNTIME_SHARED_DISPLAY_CAPACITY)
 		return KIKI_STATUS_INVALID_ARGUMENT;
-	runtime_release_display_sharing(runtime);
+	runtime_release_display_sharing_index(runtime, index);
 	return KIKI_STATUS_OK;
 }
 

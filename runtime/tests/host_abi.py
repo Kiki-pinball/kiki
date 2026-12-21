@@ -40,21 +40,21 @@ def probe(library, sdk):
     find = library.kiki_host_find_profile
     find.argtypes = [s, s, c.POINTER(Profile)]
     for typ, call in ((Identity, identity), (Profile, lambda p: at(0, p))):
-        for size, abi in ((c.sizeof(typ) - 1, 3), (c.sizeof(typ), 9)):
+        for size, abi in ((c.sizeof(typ) - 1, 4), (c.sizeof(typ), 9)):
             data = typ(size, abi)
             before = bytes(data)
             require(call(c.byref(data)) == -2 and bytes(data) == before, "Incompatible ABI accepted")
-    result = Identity(c.sizeof(Identity), 3)
+    result = Identity(c.sizeof(Identity), 4)
     require(identity(c.byref(result)) == 0 and result.library == expected.encode()
             and result.build == revision.encode() and result.profiles == int(count), "Identity mismatch")
     ids = set()
     for i in range(result.profiles):
-        row = Profile(c.sizeof(Profile), 3)
+        row = Profile(c.sizeof(Profile), 4)
         require(at(i, c.byref(row)) == 0 and row.system == b"spike2" and row.index == i
                 and row.id and row.id not in ids, "Catalog drift")
         require(not row.capabilities & 16384, "Direct profile marked prepared")
         ids.add(row.id)
-        other = Profile(c.sizeof(Profile), 3)
+        other = Profile(c.sizeof(Profile), 4)
         require(find(row.system, row.id, c.byref(other)) == 0 and other.index == i, "Round trip")
     require(at(result.profiles, c.byref(row)) == 1, "Unlisted profiles")
     require(find(b"unknown", row.id, c.byref(other)) == -3, "Unlisted system")

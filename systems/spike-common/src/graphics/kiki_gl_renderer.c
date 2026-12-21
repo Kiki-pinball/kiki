@@ -492,6 +492,7 @@ typedef struct kiki_gl_job {
 	uint64_t required_submitted_present;
 	uint64_t enqueued_us;
 	uint64_t admission_us;
+	uint64_t capture_epoch;
 	size_t queue_depth;
 	int page_flip_fallback;
 	int synchronous;
@@ -619,6 +620,22 @@ typedef struct {
 	uint8_t terminal_failure;
 } kiki_gl_present_status_t;
 
+#define KIKI_GL_DISPLAY_COUNT 2u
+
+typedef struct {
+	kiki_display_d3d11_t *desired;
+	uint64_t sync_gen;
+	uint64_t applied_gen;
+	int last_ok;
+	/* GL-worker-thread-private state for zero-copy D3D11 shared display. */
+	kiki_display_d3d11_t *active;
+	EGLImageKHR images[KIKI_DISPLAY_D3D11_SLOT_COUNT];
+	GLuint textures[KIKI_DISPLAY_D3D11_SLOT_COUNT];
+	GLuint fbos[KIKI_DISPLAY_D3D11_SLOT_COUNT];
+	GLsync fences[KIKI_DISPLAY_D3D11_SLOT_COUNT];
+	int gl_ready;
+} kiki_gl_shared_display_t;
+
 struct kiki_gl_renderer {
 	kiki_gl_renderer_config_t config;
 	void *libegl;
@@ -633,18 +650,10 @@ struct kiki_gl_renderer {
 	void *d3d11_device;
 	int d3d11_display_share_supported;
 	host_mutex_t display_share_api_lock;
-	kiki_display_d3d11_t *desired_display_shared;
 	atomic_uint_least64_t display_share_sync_gen;
 	uint64_t applied_display_share_gen;
-	int last_display_share_ok;
 	int worker_busy;
-	/* GL-worker-thread-private state for zero-copy D3D11 shared display. */
-	kiki_display_d3d11_t *active_display_shared;
-	EGLImageKHR shared_display_images[KIKI_DISPLAY_D3D11_SLOT_COUNT];
-	GLuint shared_display_textures[KIKI_DISPLAY_D3D11_SLOT_COUNT];
-	GLuint shared_display_fbos[KIKI_DISPLAY_D3D11_SLOT_COUNT];
-	GLsync shared_display_fences[KIKI_DISPLAY_D3D11_SLOT_COUNT];
-	int shared_display_gl_ready;
+	kiki_gl_shared_display_t shared_displays[KIKI_GL_DISPLAY_COUNT];
 #if defined(__linux__)
 	char *drm_render_node;
 	GLuint video_external_texture;
@@ -696,15 +705,29 @@ struct kiki_gl_renderer {
 	uint8_t *secondary_rgb;
 	size_t secondary_pixels;
 	uint8_t secondary_first_published;
+	GLuint secondary_capture_pbos[KIKI_GL_CAPTURE_PBO_COUNT];
+	GLsync secondary_capture_pbo_fences[KIKI_GL_CAPTURE_PBO_COUNT];
+	uint64_t secondary_capture_pbo_presented_us[KIKI_GL_CAPTURE_PBO_COUNT];
+	uint64_t secondary_capture_pbo_epoch[KIKI_GL_CAPTURE_PBO_COUNT];
+	uint32_t secondary_capture_pbo_width[KIKI_GL_CAPTURE_PBO_COUNT];
+	uint32_t secondary_capture_pbo_height[KIKI_GL_CAPTURE_PBO_COUNT];
+	uint8_t secondary_capture_pbo_ready[KIKI_GL_CAPTURE_PBO_COUNT];
+	uint32_t secondary_capture_pbo_next;
+	uint32_t secondary_capture_pbo_count;
+	size_t secondary_capture_pbo_bytes;
 	GLuint capture_pbos[KIKI_GL_CAPTURE_PBO_COUNT];
 	GLsync capture_pbo_fences[KIKI_GL_CAPTURE_PBO_COUNT];
 	uint64_t capture_pbo_presented_us[KIKI_GL_CAPTURE_PBO_COUNT];
 	uint64_t capture_pbo_sequence[KIKI_GL_CAPTURE_PBO_COUNT];
+	uint64_t capture_pbo_epoch[KIKI_GL_CAPTURE_PBO_COUNT];
 	uint8_t capture_pbo_ready[KIKI_GL_CAPTURE_PBO_COUNT];
 	uint32_t capture_pbo_next;
 	uint32_t capture_pbo_count;
 	uint8_t capture_first_published;
 	size_t capture_pbo_bytes;
+	atomic_uint_least64_t capture_epoch;
+	uint64_t drain_captures_request_gen;
+	uint64_t drain_captures_applied_gen;
 	atomic_int test_fail_next_capture_pbo_map;
 	atomic_int test_fail_next_capture_pbo_unmap;
 	atomic_uint test_capture_poll_timeouts;
@@ -2131,6 +2154,13 @@ static void record_submitted_present_terminal_failure(
 	kiki_gl_renderer_t *renderer, uint64_t sequence);
 static int drain_capture_pbo(kiki_gl_renderer_t *renderer);
 static void release_capture_pbos(kiki_gl_renderer_t *renderer);
+static void poll_secondary_capture_pbos(kiki_gl_renderer_t *renderer);
+static int drain_secondary_capture_pbo(kiki_gl_renderer_t *renderer);
+static void release_secondary_capture_pbos(kiki_gl_renderer_t *renderer);
+static int capture_present_shared_gpu_display(
+	kiki_gl_renderer_t *renderer, uint32_t display_index,
+	const struct gl_payload_present *present,
+	uint64_t submitted_sequence, uint64_t presented_us);
 static void save_pending_guest_errors(kiki_gl_renderer_t *renderer);
 static GLenum drain_internal_gl_errors(kiki_gl_renderer_t *renderer);
 
@@ -2973,6 +3003,8 @@ static void close_context(kiki_gl_renderer_t *renderer)
 #endif
 	(void)drain_capture_pbo(renderer);
 	release_capture_pbos(renderer);
+	(void)drain_secondary_capture_pbo(renderer);
+	release_secondary_capture_pbos(renderer);
 	release_display_shared_gl(renderer);
 	host_mutex_lock(&renderer->lock);
 	void *old_d3d11 = renderer->d3d11_device;
@@ -3770,27 +3802,211 @@ static void convert_capture_rgb(
 		nonblack_pixels, pixel_hash);
 }
 
-/* The secondary display is small (a 480x272 playfield LCD, an 848x480
- * projector) and its window swaps right before the primary frame's clear, so
- * read it back synchronously from the corner of the shared render target and
- * publish it at its native size. No PBO ring: the frame is a few hundred KiB. */
-static int capture_secondary_present(
-	kiki_gl_renderer_t *renderer, const struct gl_payload_present *present,
-	uint64_t presented_us_override)
+static void release_secondary_capture_pbos(kiki_gl_renderer_t *renderer)
 {
-	atomic_fetch_add_explicit(
-		&renderer->presents, 1, memory_order_release);
-	if (!renderer_has_secondary_capture(renderer) ||
-	    present->width <= 0 || present->height <= 0 ||
-	    (uint32_t)present->width > renderer->config.width ||
-	    (uint32_t)present->height > renderer->config.height)
+	int allocated = 0;
+	for (uint32_t index = 0; index < KIKI_GL_CAPTURE_PBO_COUNT; ++index) {
+		allocated = allocated ||
+			renderer->secondary_capture_pbos[index] != 0;
+		if (renderer->secondary_capture_pbo_fences[index] &&
+		    renderer->gl.glDeleteSync)
+			renderer->gl.glDeleteSync(
+				renderer->secondary_capture_pbo_fences[index]);
+	}
+	if (allocated && renderer->gl.glDeleteBuffers)
+		renderer->gl.glDeleteBuffers(
+			KIKI_GL_CAPTURE_PBO_COUNT,
+			renderer->secondary_capture_pbos);
+	memset(renderer->secondary_capture_pbos, 0,
+	       sizeof(renderer->secondary_capture_pbos));
+	memset(renderer->secondary_capture_pbo_fences, 0,
+	       sizeof(renderer->secondary_capture_pbo_fences));
+	memset(renderer->secondary_capture_pbo_presented_us, 0,
+	       sizeof(renderer->secondary_capture_pbo_presented_us));
+	memset(renderer->secondary_capture_pbo_epoch, 0,
+	       sizeof(renderer->secondary_capture_pbo_epoch));
+	memset(renderer->secondary_capture_pbo_width, 0,
+	       sizeof(renderer->secondary_capture_pbo_width));
+	memset(renderer->secondary_capture_pbo_height, 0,
+	       sizeof(renderer->secondary_capture_pbo_height));
+	memset(renderer->secondary_capture_pbo_ready, 0,
+	       sizeof(renderer->secondary_capture_pbo_ready));
+	renderer->secondary_capture_pbo_next = 0;
+	renderer->secondary_capture_pbo_count = 0;
+	renderer->secondary_capture_pbo_bytes = 0;
+}
+
+static void remove_secondary_capture_pbo(
+	kiki_gl_renderer_t *renderer, uint32_t index)
+{
+	if (renderer->secondary_capture_pbo_fences[index]) {
+		renderer->gl.glDeleteSync(
+			renderer->secondary_capture_pbo_fences[index]);
+		renderer->secondary_capture_pbo_fences[index] = NULL;
+	}
+	renderer->secondary_capture_pbo_ready[index] = 0;
+	renderer->secondary_capture_pbo_presented_us[index] = 0;
+	renderer->secondary_capture_pbo_epoch[index] = 0;
+	renderer->secondary_capture_pbo_width[index] = 0;
+	renderer->secondary_capture_pbo_height[index] = 0;
+	if (renderer->secondary_capture_pbo_count)
+		--renderer->secondary_capture_pbo_count;
+}
+
+static int finish_secondary_capture_pbo(
+	kiki_gl_renderer_t *renderer, uint32_t index, GLuint64 wait_ns,
+	int fail_on_timeout)
+{
+	if (!renderer->secondary_capture_pbo_ready[index] ||
+	    !renderer->secondary_capture_pbos[index] ||
+	    !renderer->secondary_capture_pbo_fences[index])
+		return -1;
+	uint64_t current_epoch = atomic_load_explicit(
+		&renderer->capture_epoch, memory_order_acquire);
+	if (renderer->secondary_capture_pbo_epoch[index] != current_epoch) {
+		remove_secondary_capture_pbo(renderer, index);
+		return 1;
+	}
+	unsigned forced_timeouts = atomic_load_explicit(
+		&renderer->test_capture_poll_timeouts, memory_order_relaxed);
+	if (!wait_ns && forced_timeouts && atomic_compare_exchange_strong_explicit(
+	        &renderer->test_capture_poll_timeouts, &forced_timeouts,
+	        forced_timeouts - 1u, memory_order_relaxed, memory_order_relaxed)) {
+		++renderer->work.fence_timeouts;
 		return 0;
-	uint32_t width = (uint32_t)present->width;
-	uint32_t height = (uint32_t)present->height;
+	}
+	uint64_t read_started = renderer->work_profile ? monotonic_microseconds() : 0;
+	GLenum wait = renderer->gl.glClientWaitSync(
+		renderer->secondary_capture_pbo_fences[index],
+		wait_ns ? GL_SYNC_FLUSH_COMMANDS_BIT : 0, wait_ns);
+	if (wait == GL_TIMEOUT_EXPIRED) {
+		++renderer->work.fence_timeouts;
+		if (!fail_on_timeout) {
+			if (renderer->work_profile)
+				record_timing(&renderer->work.readback,
+					monotonic_microseconds() - read_started);
+			return 0;
+		}
+	}
+	renderer->gl.glDeleteSync(renderer->secondary_capture_pbo_fences[index]);
+	renderer->secondary_capture_pbo_fences[index] = NULL;
+	int published = -1;
+	uint32_t width = renderer->secondary_capture_pbo_width[index];
+	uint32_t height = renderer->secondary_capture_pbo_height[index];
+	uint64_t presented_us = renderer->secondary_capture_pbo_presented_us[index];
+	uint64_t slot_epoch = renderer->secondary_capture_pbo_epoch[index];
 	size_t pixels = (size_t)width * height;
+	size_t bpp = capture_bytes_per_pixel(renderer);
+	if ((wait == GL_ALREADY_SIGNALED || wait == GL_CONDITION_SATISFIED) &&
+	    slot_epoch == atomic_load_explicit(
+	        &renderer->capture_epoch, memory_order_acquire)) {
+		save_pending_guest_errors(renderer);
+		renderer->gl.glBindBuffer(
+			GL_PIXEL_PACK_BUFFER,
+			renderer->secondary_capture_pbos[index]);
+		void *mapped = renderer->gl.glMapBufferRange(
+			GL_PIXEL_PACK_BUFFER, 0,
+			(GLsizeiptr)(pixels * 4u), GL_MAP_READ_BIT);
+		if (mapped) {
+			if (renderer_uses_direct_secondary_rgb24(renderer)) {
+				void *token = NULL;
+				uint8_t *dst = renderer->config.acquire_secondary_rgb24(
+					renderer->config.capture_user, width, height,
+					pixels * bpp, &token);
+				if (dst)
+					convert_capture_rgb_to(
+						renderer, (const uint8_t *)mapped, dst,
+						width, height, 0, 0, NULL, NULL);
+				GLboolean unmapped =
+					renderer->gl.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+				int still_current = slot_epoch == atomic_load_explicit(
+					&renderer->capture_epoch, memory_order_acquire);
+				if (dst)
+					renderer->config.finish_secondary_rgb24(
+						renderer->config.capture_user, token,
+						presented_us,
+						(unmapped && still_current) ? 1 : 0);
+				published = unmapped ? 1 : -1;
+			} else {
+				convert_capture_rgb_to(
+					renderer, (const uint8_t *)mapped,
+					renderer->secondary_rgb, width, height,
+					0, 0, NULL, NULL);
+				GLboolean unmapped =
+					renderer->gl.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+				if (unmapped) {
+					if (slot_epoch == atomic_load_explicit(
+					        &renderer->capture_epoch,
+					        memory_order_acquire))
+						renderer->config.publish_secondary_rgb24(
+							renderer->config.capture_user,
+							renderer->secondary_rgb, width, height,
+							pixels * bpp, presented_us);
+					published = 1;
+				}
+			}
+		}
+		(void)drain_internal_gl_errors(renderer);
+	} else if (slot_epoch != atomic_load_explicit(
+	               &renderer->capture_epoch, memory_order_acquire)) {
+		published = 1;
+	}
+	if (renderer->work_profile)
+		record_timing(&renderer->work.readback,
+			monotonic_microseconds() - read_started);
+	remove_secondary_capture_pbo(renderer, index);
+	renderer->gl.glBindBuffer(
+		GL_PIXEL_PACK_BUFFER, renderer->pixel_pack_buffer);
+	return published;
+}
+
+static void poll_secondary_capture_pbos(kiki_gl_renderer_t *renderer)
+{
+	while (renderer->secondary_capture_pbo_count > 0u) {
+		uint32_t oldest =
+			(renderer->secondary_capture_pbo_next +
+			 KIKI_GL_CAPTURE_PBO_COUNT -
+			 renderer->secondary_capture_pbo_count) %
+			KIKI_GL_CAPTURE_PBO_COUNT;
+		int harvested = finish_secondary_capture_pbo(renderer, oldest, 0, 0);
+		if (harvested == 0)
+			break;
+	}
+}
+
+static int drain_secondary_capture_pbo(kiki_gl_renderer_t *renderer)
+{
+	if (!renderer->secondary_capture_pbo_count ||
+	    !renderer->secondary_capture_pbo_bytes ||
+	    !renderer->secondary_pixels ||
+	    !renderer_has_secondary_capture(renderer))
+		return 0;
+	int result = 0;
+	renderer->gl.glFlush();
+	while (renderer->secondary_capture_pbo_count) {
+		uint32_t pending =
+			(renderer->secondary_capture_pbo_next +
+			 KIKI_GL_CAPTURE_PBO_COUNT -
+			 renderer->secondary_capture_pbo_count) %
+			KIKI_GL_CAPTURE_PBO_COUNT;
+		if (finish_secondary_capture_pbo(
+		        renderer, pending, KIKI_GL_CAPTURE_DRAIN_TIMEOUT_NS, 1) <= 0)
+			result = -1;
+	}
+	renderer->gl.glBindBuffer(
+		GL_PIXEL_PACK_BUFFER, renderer->pixel_pack_buffer);
+	return result;
+}
+
+static int prepare_secondary_capture_storage(
+	kiki_gl_renderer_t *renderer, size_t pixels)
+{
+	if (pixels > SIZE_MAX / 4u)
+		return -1;
 	int direct = renderer_uses_direct_secondary_rgb24(renderer);
 	size_t bpp = capture_bytes_per_pixel(renderer);
 	if (renderer->secondary_pixels != pixels) {
+		(void)drain_secondary_capture_pbo(renderer);
 		uint8_t *rgba = (uint8_t *)malloc(pixels * 4u);
 		uint8_t *rgb = !direct ? (uint8_t *)malloc(pixels * bpp) : NULL;
 		if (!rgba || (!direct && !rgb)) {
@@ -3803,22 +4019,163 @@ static int capture_secondary_present(
 		renderer->secondary_rgba = rgba;
 		renderer->secondary_rgb = rgb;
 		renderer->secondary_pixels = pixels;
+		release_secondary_capture_pbos(renderer);
 	}
+	if (!renderer->gl.glMapBufferRange || !renderer->gl.glUnmapBuffer ||
+	    !renderer->gl.glFenceSync || !renderer->gl.glClientWaitSync ||
+	    !renderer->gl.glDeleteSync ||
+	    renderer->secondary_capture_pbo_bytes == pixels * 4u)
+		return 0;
+	save_pending_guest_errors(renderer);
+	renderer->gl.glGenBuffers(
+		KIKI_GL_CAPTURE_PBO_COUNT, renderer->secondary_capture_pbos);
+	int pbo_ok = 1;
+	for (uint32_t index = 0; index < KIKI_GL_CAPTURE_PBO_COUNT; ++index) {
+		if (!renderer->secondary_capture_pbos[index]) {
+			pbo_ok = 0;
+			break;
+		}
+		renderer->gl.glBindBuffer(
+			GL_PIXEL_PACK_BUFFER,
+			renderer->secondary_capture_pbos[index]);
+		renderer->gl.glBufferData(
+			GL_PIXEL_PACK_BUFFER, (GLsizeiptr)(pixels * 4u), NULL,
+			GL_STREAM_READ);
+	}
+	renderer->gl.glBindBuffer(
+		GL_PIXEL_PACK_BUFFER, renderer->pixel_pack_buffer);
+	if (!pbo_ok || drain_internal_gl_errors(renderer) != 0) {
+		release_secondary_capture_pbos(renderer);
+		return 0;
+	}
+	renderer->secondary_capture_pbo_bytes = pixels * 4u;
+	return 0;
+}
+
+/* Secondary display present (e.g. a 480x272 playfield LCD or 848x480
+ * projector): prefers zero-copy shared GPU blit when Display 1 sharing is
+ * active, skips readback when the host explicitly opted out, and otherwise
+ * uses a 3-slot async PBO ring after the initial synchronous frame. */
+static int capture_secondary_present(
+	kiki_gl_renderer_t *renderer, const struct gl_payload_present *present,
+	uint64_t presented_us_override, uint64_t capture_epoch)
+{
+	if (present->width <= 0 || present->height <= 0 ||
+	    (uint32_t)present->width > renderer->config.width ||
+	    (uint32_t)present->height > renderer->config.height ||
+	    capture_epoch != atomic_load_explicit(
+	        &renderer->capture_epoch, memory_order_acquire)) {
+		atomic_fetch_add_explicit(
+			&renderer->presents, 1, memory_order_release);
+		return 0;
+	}
+	uint64_t presented_us = presented_us_override
+		? presented_us_override : monotonic_microseconds();
+	if (renderer->shared_displays[1].active &&
+	    renderer->shared_displays[1].gl_ready) {
+		return capture_present_shared_gpu_display(
+			renderer, 1u, present, 0, presented_us);
+	}
+	atomic_fetch_add_explicit(
+		&renderer->presents, 1, memory_order_release);
+	if (renderer->config.skip_secondary_capture ||
+	    !renderer_has_secondary_capture(renderer))
+		return 0;
+	uint32_t width = (uint32_t)present->width;
+	uint32_t height = (uint32_t)present->height;
+	size_t pixels = (size_t)width * height;
+	int direct = renderer_uses_direct_secondary_rgb24(renderer);
+	size_t bpp = capture_bytes_per_pixel(renderer);
+	if (prepare_secondary_capture_storage(renderer, pixels) != 0)
+		return -1;
+	int pbo_available = renderer->secondary_first_published &&
+		renderer->gl.glMapBufferRange && renderer->gl.glUnmapBuffer &&
+		renderer->gl.glFenceSync && renderer->gl.glClientWaitSync &&
+		renderer->gl.glDeleteSync &&
+		renderer->secondary_capture_pbo_bytes == pixels * 4u;
+	for (uint32_t index = 0;
+	     pbo_available && index < KIKI_GL_CAPTURE_PBO_COUNT; ++index)
+		pbo_available = renderer->secondary_capture_pbos[index] != 0;
 	GLint previous_read = 0;
 	renderer->gl.glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous_read);
 	renderer->gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, present->read_fbo);
 	kiki_gl_pack_state_t pack_state;
 	begin_tightly_packed_readback(renderer, &pack_state);
+	if (pbo_available) {
+		poll_secondary_capture_pbos(renderer);
+		if (renderer->secondary_capture_pbo_count == KIKI_GL_CAPTURE_PBO_COUNT) {
+			uint32_t oldest =
+				(renderer->secondary_capture_pbo_next +
+				 KIKI_GL_CAPTURE_PBO_COUNT -
+				 renderer->secondary_capture_pbo_count) %
+				KIKI_GL_CAPTURE_PBO_COUNT;
+			(void)finish_secondary_capture_pbo(
+				renderer, oldest, KIKI_GL_CAPTURE_STALL_WAIT_NS, 0);
+		}
+		int async_ok = 0;
+		if (renderer->secondary_capture_pbo_count < KIKI_GL_CAPTURE_PBO_COUNT) {
+			uint32_t next = renderer->secondary_capture_pbo_next;
+			save_pending_guest_errors(renderer);
+			renderer->gl.glBindBuffer(
+				GL_PIXEL_PACK_BUFFER,
+				renderer->secondary_capture_pbos[next]);
+			timed_read_pixels(renderer,
+				0, 0, (GLsizei)width, (GLsizei)height,
+				GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			GLenum read_err = drain_internal_gl_errors(renderer);
+			GLsync fence = read_err == 0
+				? renderer->gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+				: NULL;
+			GLenum fence_err = drain_internal_gl_errors(renderer);
+			if (fence && fence_err == 0) {
+				renderer->secondary_capture_pbo_fences[next] = fence;
+				renderer->secondary_capture_pbo_presented_us[next] =
+					presented_us;
+				renderer->secondary_capture_pbo_epoch[next] = capture_epoch;
+				renderer->secondary_capture_pbo_width[next] = width;
+				renderer->secondary_capture_pbo_height[next] = height;
+				renderer->secondary_capture_pbo_ready[next] = 1;
+				++renderer->secondary_capture_pbo_count;
+				renderer->secondary_capture_pbo_next =
+					(next + 1u) % KIKI_GL_CAPTURE_PBO_COUNT;
+				renderer->gl.glFlush();
+				async_ok = 1;
+			} else {
+				if (fence)
+					renderer->gl.glDeleteSync(fence);
+				renderer->gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+				(void)drain_secondary_capture_pbo(renderer);
+				release_secondary_capture_pbos(renderer);
+			}
+		} else {
+			++renderer->work.capture_skips;
+			async_ok = 1;
+		}
+		if (async_ok) {
+			renderer->gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+			end_tightly_packed_readback(renderer, &pack_state);
+			renderer->gl.glBindFramebuffer(
+				GL_READ_FRAMEBUFFER, (GLuint)previous_read);
+			return 0;
+		}
+		/* Async PBO path failed: recover cleanly via synchronous capture. */
+		renderer->gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+	}
+	save_pending_guest_errors(renderer);
+	renderer->gl.glFlush();
 	timed_read_pixels(renderer,
 		0, 0, (GLsizei)width, (GLsizei)height,
 		GL_RGBA, GL_UNSIGNED_BYTE, renderer->secondary_rgba);
+	GLenum sync_err = drain_internal_gl_errors(renderer);
 	end_tightly_packed_readback(renderer, &pack_state);
 	renderer->gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)previous_read);
+	if (sync_err != 0 ||
+	    capture_epoch != atomic_load_explicit(
+	        &renderer->capture_epoch, memory_order_acquire))
+		return sync_err != 0 ? -1 : 0;
 	int inspect = !renderer->secondary_first_published;
 	uint64_t nonblack_pixels = 0;
 	uint64_t pixel_hash = 0;
-	uint64_t presented_us = presented_us_override
-		? presented_us_override : monotonic_microseconds();
 	if (direct) {
 		void *token = NULL;
 		uint8_t *dst = renderer->config.acquire_secondary_rgb24(
@@ -3960,8 +4317,23 @@ static int finish_capture_pbo(
 {
 	uint64_t sequence = renderer->capture_pbo_sequence[index];
 	uint64_t presented_us = renderer->capture_pbo_presented_us[index];
+	uint64_t slot_epoch = renderer->capture_pbo_epoch[index];
+	if (slot_epoch != atomic_load_explicit(
+	        &renderer->capture_epoch, memory_order_acquire)) {
+		remove_capture_pbo(renderer, index);
+		record_submitted_present_result(renderer, sequence, 1);
+		return 1;
+	}
 	int direct_acquired = 0;
 	void *direct_token = NULL;
+	unsigned forced_timeouts = atomic_load_explicit(
+		&renderer->test_capture_poll_timeouts, memory_order_relaxed);
+	if (!wait_ns && forced_timeouts && atomic_compare_exchange_strong_explicit(
+	        &renderer->test_capture_poll_timeouts, &forced_timeouts,
+	        forced_timeouts - 1u, memory_order_relaxed, memory_order_relaxed)) {
+		++renderer->work.fence_timeouts;
+		return 0;
+	}
 	uint64_t read_started = renderer->work_profile ? monotonic_microseconds() : 0;
 	int published = read_capture_pbo(
 		renderer, index, wait_ns, &direct_acquired, &direct_token);
@@ -3971,19 +4343,22 @@ static int finish_capture_pbo(
 	if (published == 0 && !fail_on_timeout)
 		return 0;
 	if (published == 1) {
+		int still_current = slot_epoch == atomic_load_explicit(
+			&renderer->capture_epoch, memory_order_acquire);
 		if (renderer_uses_direct_rgb24(renderer)) {
 			if (direct_acquired)
 				renderer->config.finish_rgb24(
 					renderer->config.capture_user, direct_token,
-					presented_us, 1);
-		} else {
+					presented_us, still_current ? 1 : 0);
+		} else if (still_current) {
 			renderer->config.publish_rgb24(
 				renderer->config.capture_user, renderer->capture_rgb,
 				renderer->capture_pixels * capture_bytes_per_pixel(renderer),
 				presented_us);
 		}
-		atomic_fetch_add_explicit(
-			&renderer->captured_frames, 1, memory_order_relaxed);
+		if (still_current)
+			atomic_fetch_add_explicit(
+				&renderer->captured_frames, 1, memory_order_relaxed);
 	} else if (published < 0 && direct_acquired) {
 		renderer->config.finish_rgb24(
 			renderer->config.capture_user, direct_token,
@@ -4026,59 +4401,90 @@ static int drain_capture_pbo(kiki_gl_renderer_t *renderer)
 static void save_pending_guest_errors(kiki_gl_renderer_t *renderer);
 static GLenum drain_internal_gl_errors(kiki_gl_renderer_t *renderer);
 
+static void release_display_shared_gl_for_index(
+	kiki_gl_renderer_t *renderer, uint32_t display_index)
+{
+	if (!renderer || display_index >= KIKI_GL_DISPLAY_COUNT)
+		return;
+	kiki_gl_shared_display_t *sd = &renderer->shared_displays[display_index];
+	for (uint32_t i = 0u; i < KIKI_DISPLAY_D3D11_SLOT_COUNT; ++i) {
+		if (sd->fences[i] && renderer->gl.glDeleteSync) {
+			renderer->gl.glDeleteSync(sd->fences[i]);
+			sd->fences[i] = NULL;
+		}
+		if (sd->fbos[i] && renderer->gl.glDeleteFramebuffers) {
+			renderer->gl.glDeleteFramebuffers(1, &sd->fbos[i]);
+			sd->fbos[i] = 0;
+		}
+		if (sd->textures[i] && renderer->gl.glDeleteTextures) {
+			renderer->gl.glDeleteTextures(1, &sd->textures[i]);
+			sd->textures[i] = 0;
+		}
+		if (sd->images[i] != EGL_NO_IMAGE_KHR &&
+		    renderer->egl.eglDestroyImageKHR &&
+		    renderer->display != EGL_NO_DISPLAY) {
+			(void)renderer->egl.eglDestroyImageKHR(
+				renderer->display, sd->images[i]);
+			sd->images[i] = EGL_NO_IMAGE_KHR;
+		}
+	}
+	sd->gl_ready = 0;
+	if (sd->active) {
+		kiki_display_d3d11_release(sd->active);
+		sd->active = NULL;
+	}
+}
+
 static void release_display_shared_gl(kiki_gl_renderer_t *renderer)
 {
 	if (!renderer)
 		return;
-	for (uint32_t i = 0u; i < KIKI_DISPLAY_D3D11_SLOT_COUNT; ++i) {
-		if (renderer->shared_display_fences[i] && renderer->gl.glDeleteSync) {
-			renderer->gl.glDeleteSync(renderer->shared_display_fences[i]);
-			renderer->shared_display_fences[i] = NULL;
-		}
-		if (renderer->shared_display_fbos[i] && renderer->gl.glDeleteFramebuffers) {
-			renderer->gl.glDeleteFramebuffers(1, &renderer->shared_display_fbos[i]);
-			renderer->shared_display_fbos[i] = 0;
-		}
-		if (renderer->shared_display_textures[i] && renderer->gl.glDeleteTextures) {
-			renderer->gl.glDeleteTextures(1, &renderer->shared_display_textures[i]);
-			renderer->shared_display_textures[i] = 0;
-		}
-		if (renderer->shared_display_images[i] != EGL_NO_IMAGE_KHR &&
-		    renderer->egl.eglDestroyImageKHR &&
-		    renderer->display != EGL_NO_DISPLAY) {
-			(void)renderer->egl.eglDestroyImageKHR(
-				renderer->display, renderer->shared_display_images[i]);
-			renderer->shared_display_images[i] = EGL_NO_IMAGE_KHR;
-		}
-	}
-	renderer->shared_display_gl_ready = 0;
-	if (renderer->active_display_shared) {
-		kiki_display_d3d11_release(renderer->active_display_shared);
-		renderer->active_display_shared = NULL;
-	}
+	for (uint32_t d = 0u; d < KIKI_GL_DISPLAY_COUNT; ++d)
+		release_display_shared_gl_for_index(renderer, d);
 }
 
-static void apply_display_shared_change(kiki_gl_renderer_t *renderer)
+static int shared_display_dimensions_valid(
+	const kiki_gl_renderer_t *renderer, uint32_t display_index,
+	const kiki_display_d3d11_t *desired)
 {
+	uint32_t w = kiki_display_d3d11_width(desired);
+	uint32_t h = kiki_display_d3d11_height(desired);
+	if (display_index == 0u)
+		return w == renderer->config.width && h == renderer->config.height;
+	if (w == 0u || h == 0u ||
+	    w > renderer->config.width || h > renderer->config.height)
+		return 0;
+	if (renderer->config.secondary_width && renderer->config.secondary_height)
+		return w == renderer->config.secondary_width &&
+		       h == renderer->config.secondary_height;
+	return 1;
+}
+
+static void apply_display_shared_change_for_index(
+	kiki_gl_renderer_t *renderer, uint32_t display_index)
+{
+	kiki_gl_shared_display_t *sd = &renderer->shared_displays[display_index];
 	host_mutex_lock(&renderer->lock);
-	uint64_t target_gen = atomic_load_explicit(
-		&renderer->display_share_sync_gen, memory_order_acquire);
-	kiki_display_d3d11_t *desired = renderer->desired_display_shared;
+	uint64_t target_gen = sd->sync_gen;
+	if (target_gen == sd->applied_gen) {
+		host_mutex_unlock(&renderer->lock);
+		return;
+	}
+	kiki_display_d3d11_t *desired = sd->desired;
 	if (desired)
 		kiki_display_d3d11_retain(desired);
 	host_mutex_unlock(&renderer->lock);
 
 	int ok = 1;
 	if (!desired) {
-		release_display_shared_gl(renderer);
+		release_display_shared_gl_for_index(renderer, display_index);
 	} else {
 #if defined(_WIN32)
 		if (!renderer->d3d11_display_share_supported ||
 		    !renderer->egl.eglCreateImageKHR ||
 		    !renderer->gl.glEGLImageTargetTexture2DOES ||
 		    !renderer->gl.glBlitFramebuffer ||
-		    kiki_display_d3d11_width(desired) != renderer->config.width ||
-		    kiki_display_d3d11_height(desired) != renderer->config.height) {
+		    !shared_display_dimensions_valid(renderer, display_index, desired)) {
 			ok = 0;
 		} else {
 			EGLImageKHR new_images[KIKI_DISPLAY_D3D11_SLOT_COUNT];
@@ -4165,9 +4571,11 @@ static void apply_display_shared_change(kiki_gl_renderer_t *renderer)
 				if (drain_internal_gl_errors(renderer) != 0) {
 					ok = 0;
 				} else {
-					/* Only D3D12 has a producer fence. Complete the one-time
-					 * clear before the other device can read the initial SRV. */
-					if (kiki_display_d3d11_share_kind(desired) != 3u)
+					/* Wait for the one-time black clear to finish on the GPU
+					 * before exposing slot 0 (initial_resource) to the host. */
+					if (kiki_display_d3d11_has_producer_fence(desired))
+						renderer->gl.glFlush();
+					else
 						renderer->gl.glFinish();
 					if (!kiki_display_d3d11_flush_producer_wait(desired))
 						ok = 0;
@@ -4179,18 +4587,23 @@ static void apply_display_shared_change(kiki_gl_renderer_t *renderer)
 			renderer->gl.glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
 
 			if (ok) {
-				release_display_shared_gl(renderer);
-				renderer->active_display_shared = desired;
+				release_display_shared_gl_for_index(renderer, display_index);
+				sd->active = desired;
 				desired = NULL;
 				for (uint32_t i = 0u; i < KIKI_DISPLAY_D3D11_SLOT_COUNT; ++i) {
-					renderer->shared_display_images[i] = new_images[i];
-					renderer->shared_display_textures[i] = new_textures[i];
-					renderer->shared_display_fbos[i] = new_fbos[i];
-					renderer->shared_display_fences[i] = NULL;
+					sd->images[i] = new_images[i];
+					sd->textures[i] = new_textures[i];
+					sd->fbos[i] = new_fbos[i];
+					sd->fences[i] = NULL;
 				}
-				renderer->shared_display_gl_ready = 1;
-				(void)drain_capture_pbo(renderer);
-				release_capture_pbos(renderer);
+				sd->gl_ready = 1;
+				if (display_index == 0u) {
+					(void)drain_capture_pbo(renderer);
+					release_capture_pbos(renderer);
+				} else {
+					(void)drain_secondary_capture_pbo(renderer);
+					release_secondary_capture_pbos(renderer);
+				}
 			} else {
 				for (uint32_t i = 0u; i < KIKI_DISPLAY_D3D11_SLOT_COUNT; ++i) {
 					if (new_fbos[i] && renderer->gl.glDeleteFramebuffers)
@@ -4213,39 +4626,68 @@ static void apply_display_shared_change(kiki_gl_renderer_t *renderer)
 	}
 
 	host_mutex_lock(&renderer->lock);
-	renderer->applied_display_share_gen = target_gen;
-	renderer->last_display_share_ok = ok;
+	sd->applied_gen = target_gen;
+	sd->last_ok = ok;
 	if (renderer->client_waiters)
 		host_cond_broadcast(&renderer->client_cond);
 	host_mutex_unlock(&renderer->lock);
 }
 
-static int capture_present_shared_gpu(
-	kiki_gl_renderer_t *renderer, const struct gl_payload_present *present,
+static void apply_display_shared_change(kiki_gl_renderer_t *renderer)
+{
+	uint64_t target_any = atomic_load_explicit(
+		&renderer->display_share_sync_gen, memory_order_acquire);
+	for (uint32_t d = 0u; d < KIKI_GL_DISPLAY_COUNT; ++d)
+		apply_display_shared_change_for_index(renderer, d);
+	host_mutex_lock(&renderer->lock);
+	renderer->applied_display_share_gen = target_any;
+	if (renderer->client_waiters)
+		host_cond_broadcast(&renderer->client_cond);
+	host_mutex_unlock(&renderer->lock);
+}
+
+static int capture_present_shared_gpu_display(
+	kiki_gl_renderer_t *renderer, uint32_t display_index,
+	const struct gl_payload_present *present,
 	uint64_t submitted_sequence, uint64_t presented_us)
 {
-	kiki_display_d3d11_t *shared = renderer->active_display_shared;
-	uint32_t width = renderer->config.width;
-	uint32_t height = renderer->config.height;
-	uint32_t slot = 0u;
-	uint64_t write_gen = 0u;
-	if (!shared || !renderer->shared_display_gl_ready ||
-	    !kiki_display_d3d11_begin_write(shared, &slot, &write_gen)) {
+	kiki_gl_shared_display_t *sd = &renderer->shared_displays[display_index];
+	kiki_display_d3d11_t *shared = sd->active;
+	uint32_t width = shared ? kiki_display_d3d11_width(shared) : 0u;
+	uint32_t height = shared ? kiki_display_d3d11_height(shared) : 0u;
+	if (!shared || !sd->gl_ready ||
+	    (uint32_t)present->width != width ||
+	    (uint32_t)present->height != height) {
 		++renderer->work.capture_skips;
-		record_submitted_present_result(renderer, submitted_sequence, 1);
+		if (display_index == 0u) {
+			record_submitted_present_result(renderer, submitted_sequence, 1);
+			renderer->window_presents++;
+		}
 		atomic_fetch_add_explicit(
 			&renderer->presents, 1, memory_order_release);
-		renderer->window_presents++;
 		return 0;
 	}
-	const int is_d3d12 = (kiki_display_d3d11_share_kind(shared) == 3u);
-	if (!is_d3d12 && renderer->shared_display_fences[slot] &&
+	uint32_t slot = 0u;
+	uint64_t write_gen = 0u;
+	if (!kiki_display_d3d11_begin_write(shared, &slot, &write_gen)) {
+		++renderer->work.capture_skips;
+		if (display_index == 0u) {
+			record_submitted_present_result(renderer, submitted_sequence, 1);
+			renderer->window_presents++;
+		}
+		atomic_fetch_add_explicit(
+			&renderer->presents, 1, memory_order_release);
+		return 0;
+	}
+	const int has_producer_fence =
+		kiki_display_d3d11_has_producer_fence(shared);
+	if (!has_producer_fence && sd->fences[slot] &&
 	    renderer->gl.glClientWaitSync && renderer->gl.glDeleteSync) {
 		(void)renderer->gl.glClientWaitSync(
-			renderer->shared_display_fences[slot],
+			sd->fences[slot],
 			GL_SYNC_FLUSH_COMMANDS_BIT, UINT64_C(50000000));
-		renderer->gl.glDeleteSync(renderer->shared_display_fences[slot]);
-		renderer->shared_display_fences[slot] = NULL;
+		renderer->gl.glDeleteSync(sd->fences[slot]);
+		sd->fences[slot] = NULL;
 	}
 	save_pending_guest_errors(renderer);
 	GLint prev_read_fbo = 0;
@@ -4263,21 +4705,20 @@ static int capture_present_shared_gpu(
 	if (prev_discard)
 		renderer->gl.glDisable(GL_RASTERIZER_DISCARD);
 
+	int rotate_180 = (display_index == 0u &&
+	                  renderer->config.present_rotate_180 != 0);
 	int bottom_left = (kiki_display_d3d11_flags(shared) & (1u << 2)) != 0u;
 	int flip_y = bottom_left
-		? ((renderer->config.present_source_top_down != 0) ^
-		   (renderer->config.present_rotate_180 != 0))
-		: ((renderer->config.present_source_top_down == 0) ^
-		   (renderer->config.present_rotate_180 != 0));
-	int flip_x = renderer->config.present_rotate_180 != 0;
+		? ((renderer->config.present_source_top_down != 0) ^ rotate_180)
+		: ((renderer->config.present_source_top_down == 0) ^ rotate_180);
+	int flip_x = rotate_180;
 	GLint dx0 = flip_x ? (GLint)width : 0;
 	GLint dx1 = flip_x ? 0 : (GLint)width;
 	GLint dy0 = flip_y ? (GLint)height : 0;
 	GLint dy1 = flip_y ? 0 : (GLint)height;
 
 	renderer->gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, present->read_fbo);
-	renderer->gl.glBindFramebuffer(
-		GL_DRAW_FRAMEBUFFER, renderer->shared_display_fbos[slot]);
+	renderer->gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, sd->fbos[slot]);
 	renderer->gl.glBlitFramebuffer(
 		0, 0, (GLint)width, (GLint)height,
 		dx0, dy0, dx1, dy1,
@@ -4304,21 +4745,27 @@ static int capture_present_shared_gpu(
 	if (gl_err != 0) {
 		kiki_run_log_fprintf(
 			stderr, "gl_daemon.log",
-			"[shared-display] blit error 0x%x (read_fbo=%u %ux%u flip_y=%d)\n",
-			(unsigned)gl_err, (unsigned)present->read_fbo,
+			"[shared-display] display=%u blit error 0x%x (read_fbo=%u %ux%u flip_y=%d)\n",
+			(unsigned)display_index, (unsigned)gl_err,
+			(unsigned)present->read_fbo,
 			(unsigned)width, (unsigned)height, flip_y);
 		kiki_display_d3d11_abort_write(shared, slot, 1);
-		record_submitted_present_terminal_failure(
-			renderer, submitted_sequence);
+		if (display_index == 0u)
+			record_submitted_present_terminal_failure(
+				renderer, submitted_sequence);
 		return -1;
 	}
 
-	if (!is_d3d12) {
+	if (!has_producer_fence) {
 		if (renderer->gl.glFenceSync)
-			renderer->shared_display_fences[slot] =
+			sd->fences[slot] =
 				renderer->gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 		renderer->gl.glFlush();
 		kiki_display_d3d11_flush_producer(shared);
+	} else {
+		/* Flush ANGLE GL commands into the D3D11 immediate context before
+		 * commit_write signals the producer ID3D11Fence and flushes. */
+		renderer->gl.glFlush();
 	}
 	uint64_t committed_seq = kiki_display_d3d11_commit_write(
 		shared, slot, write_gen, presented_us);
@@ -4330,17 +4777,21 @@ static int capture_present_shared_gpu(
 	} else {
 		++renderer->work.capture_skips;
 	}
-	record_submitted_present_result(renderer, submitted_sequence, 1);
+	if (display_index == 0u)
+		record_submitted_present_result(renderer, submitted_sequence, 1);
 	atomic_fetch_add_explicit(
 		&renderer->presents, 1, memory_order_release);
-	renderer->window_presents++;
-	renderer_log_present_fps(renderer, present->read_fbo);
+	if (display_index == 0u) {
+		renderer->window_presents++;
+		renderer_log_present_fps(renderer, present->read_fbo);
+	}
 	return 0;
 }
 
 static int capture_present(
 	kiki_gl_renderer_t *renderer, const struct gl_payload_present *present,
-	uint64_t submitted_sequence, uint64_t presented_us_override)
+	uint64_t submitted_sequence, uint64_t presented_us_override,
+	uint64_t capture_epoch)
 {
 	struct gl_payload_present resolved;
 	if (present->flags & GL_PRESENT_FLAG_LATEST_SCENE) {
@@ -4351,10 +4802,17 @@ static int capture_present(
 		resolved.flags &= ~GL_PRESENT_FLAG_LATEST_SCENE;
 		present = &resolved;
 	}
-	renderer->gl.glFlush();
 	if (present->flags & GL_PRESENT_FLAG_PROJECTOR)
 		return capture_secondary_present(
-			renderer, present, presented_us_override);
+			renderer, present, presented_us_override, capture_epoch);
+	if (renderer->secondary_capture_pbo_count > 0u)
+		poll_secondary_capture_pbos(renderer);
+	if (capture_epoch != atomic_load_explicit(
+	        &renderer->capture_epoch, memory_order_acquire)) {
+		atomic_fetch_add_explicit(
+			&renderer->presents, 1, memory_order_release);
+		return 0;
+	}
 	if (present->width != (int32_t)renderer->config.width ||
 	    present->height != (int32_t)renderer->config.height ||
 	    (present->flags & GL_PRESENT_FLAG_NO_YFLIP) == 0)
@@ -4383,19 +4841,22 @@ static int capture_present(
 	if (!period)
 		period = 1;
 	if ((!renderer_has_primary_capture(renderer) &&
-	     !renderer->shared_display_gl_ready) ||
+	     !renderer->shared_displays[0].gl_ready) ||
 	    (main_presents % period) != 0) {
+		renderer->gl.glFlush();
 		atomic_fetch_add_explicit(
 			&renderer->presents, 1, memory_order_release);
 		return 0;
 	}
-	if (renderer->active_display_shared && renderer->shared_display_gl_ready &&
+	if (renderer->shared_displays[0].active &&
+	    renderer->shared_displays[0].gl_ready &&
 	    (!boot_trace_frame || !renderer_has_primary_capture(renderer))) {
 		uint64_t presented_us = presented_us_override
 			? presented_us_override : monotonic_microseconds();
-		return capture_present_shared_gpu(
-			renderer, present, submitted_sequence, presented_us);
+		return capture_present_shared_gpu_display(
+			renderer, 0u, present, submitted_sequence, presented_us);
 	}
+	renderer->gl.glFlush();
 	uint32_t width = renderer->config.width;
 	uint32_t height = renderer->config.height;
 	size_t pixels = 0;
@@ -4467,6 +4928,7 @@ static int capture_present(
 				renderer->capture_pbo_fences[next] = fence;
 				renderer->capture_pbo_presented_us[next] = presented_us;
 				renderer->capture_pbo_sequence[next] = submitted_sequence;
+				renderer->capture_pbo_epoch[next] = capture_epoch;
 				renderer->capture_pbo_ready[next] = 1;
 				++renderer->capture_pbo_count;
 				renderer->capture_pbo_next =
@@ -7547,7 +8009,7 @@ static int execute_command(
 				job->executed_present_count;
 		job->executed_present_count++;
 		int capture_result = capture_present(
-			renderer, &value, submitted_sequence, 0);
+			renderer, &value, submitted_sequence, 0, job->capture_epoch);
 		if (capture_result <= 0)
 			record_submitted_present_result(
 				renderer, submitted_sequence, capture_result == 0);
@@ -9159,6 +9621,28 @@ static kiki_gl_job_t *take_job(kiki_gl_renderer_t *renderer)
 	while (!renderer->queue_head && !renderer->stopping &&
 	       atomic_load_explicit(&renderer->display_share_sync_gen,
 	           memory_order_acquire) == renderer->applied_display_share_gen) {
+		int need_drain = renderer->drain_captures_request_gen >
+			renderer->drain_captures_applied_gen;
+		uint64_t target_drain = renderer->drain_captures_request_gen;
+		if (need_drain || renderer->secondary_capture_pbo_count > 0u) {
+			host_mutex_unlock(&renderer->lock);
+			if (need_drain) {
+				(void)drain_capture_pbo(renderer);
+				(void)drain_secondary_capture_pbo(renderer);
+			} else {
+				poll_secondary_capture_pbos(renderer);
+			}
+			host_mutex_lock(&renderer->lock);
+			if (need_drain) {
+				renderer->drain_captures_applied_gen = target_drain;
+				if (renderer->client_waiters)
+					host_cond_broadcast(&renderer->client_cond);
+			}
+			if (renderer->queue_head || renderer->stopping ||
+			    atomic_load_explicit(&renderer->display_share_sync_gen,
+			        memory_order_acquire) != renderer->applied_display_share_gen)
+				break;
+		}
 #if defined(__linux__) || defined(__APPLE__)
 		if (renderer->pending_video_blit_count > 0u) {
 			host_mutex_unlock(&renderer->lock);
@@ -9170,9 +9654,11 @@ static kiki_gl_job_t *take_job(kiki_gl_renderer_t *renderer)
 				break;
 		}
 		uint32_t wait_ms =
-			renderer->pending_video_blit_count > 0u ? 2u : 100u;
+			(renderer->pending_video_blit_count > 0u ||
+			 renderer->secondary_capture_pbo_count > 0u) ? 2u : 100u;
 #else
-		uint32_t wait_ms = 100u;
+		uint32_t wait_ms =
+			renderer->secondary_capture_pbo_count > 0u ? 2u : 100u;
 #endif
 		renderer->worker_waiting = 1;
 		(void)host_cond_timedwait(
@@ -9532,6 +10018,7 @@ int kiki_gl_renderer_create(
 	atomic_init(&renderer->shader_cache_stores, 0);
 	atomic_init(&renderer->shared_gpu_presents, 0);
 	atomic_init(&renderer->display_share_sync_gen, 0);
+	atomic_init(&renderer->capture_epoch, 1);
 	atomic_init(&renderer->test_fail_next_capture_pbo_map, 0);
 	atomic_init(&renderer->test_fail_next_capture_pbo_unmap, 0);
 	atomic_init(&renderer->test_capture_poll_timeouts, 0);
@@ -9639,9 +10126,11 @@ void kiki_gl_renderer_destroy(kiki_gl_renderer_t *renderer)
 	if (!renderer)
 		return;
 	kiki_gl_renderer_stop(renderer);
-	if (renderer->desired_display_shared) {
-		kiki_display_d3d11_release(renderer->desired_display_shared);
-		renderer->desired_display_shared = NULL;
+	for (uint32_t d = 0u; d < KIKI_GL_DISPLAY_COUNT; ++d) {
+		if (renderer->shared_displays[d].desired) {
+			kiki_display_d3d11_release(renderer->shared_displays[d].desired);
+			renderer->shared_displays[d].desired = NULL;
+		}
 	}
 	free(renderer->capture_rgba);
 	free(renderer->capture_rgb);
@@ -9734,6 +10223,8 @@ static int renderer_submit(
 		job->admission_us = job->enqueued_us - admission_started;
 		job->queue_depth = renderer->queued_jobs + 1u;
 	}
+	job->capture_epoch = atomic_load_explicit(
+		&renderer->capture_epoch, memory_order_acquire);
 	if (renderer->queue_tail)
 		renderer->queue_tail->next = job;
 	else
@@ -9910,10 +10401,12 @@ void *kiki_gl_renderer_get_d3d11_device(kiki_gl_renderer_t *renderer)
 	return dev;
 }
 
-int kiki_gl_renderer_set_display_shared(
-	kiki_gl_renderer_t *renderer, struct kiki_display_d3d11 *shared)
+int kiki_gl_renderer_set_display_shared_for_index(
+	kiki_gl_renderer_t *renderer, uint32_t display_index,
+	struct kiki_display_d3d11 *shared)
 {
-	if (!renderer || !renderer->synchronization_initialized)
+	if (!renderer || !renderer->synchronization_initialized ||
+	    display_index >= KIKI_GL_DISPLAY_COUNT)
 		return -1;
 	host_mutex_lock(&renderer->display_share_api_lock);
 	host_mutex_lock(&renderer->lock);
@@ -9923,12 +10416,14 @@ int kiki_gl_renderer_set_display_shared(
 		host_mutex_unlock(&renderer->display_share_api_lock);
 		return -1;
 	}
+	kiki_gl_shared_display_t *sd = &renderer->shared_displays[display_index];
 	if (shared)
 		kiki_display_d3d11_retain(shared);
-	kiki_display_d3d11_t *previous = renderer->desired_display_shared;
-	renderer->desired_display_shared = shared;
-	uint64_t target_gen = atomic_fetch_add_explicit(
-		&renderer->display_share_sync_gen, 1u, memory_order_acq_rel) + 1u;
+	kiki_display_d3d11_t *previous = sd->desired;
+	sd->desired = shared;
+	uint64_t target_gen = ++sd->sync_gen;
+	atomic_fetch_add_explicit(
+		&renderer->display_share_sync_gen, 1u, memory_order_acq_rel);
 	if (renderer->worker_waiting)
 		host_cond_signal(&renderer->worker_cond);
 	int ok = 1;
@@ -9936,20 +10431,19 @@ int kiki_gl_renderer_set_display_shared(
 	if (renderer->thread && renderer->initialized && !renderer->stopping &&
 	    !renderer->failed) {
 		renderer->client_waiters++;
-		while (renderer->applied_display_share_gen < target_gen &&
+		while (sd->applied_gen < target_gen &&
 		       renderer->initialized && !renderer->stopping && !renderer->failed)
 			(void)host_cond_timedwait(
 				&renderer->client_cond, &renderer->lock, 50u);
 		renderer->client_waiters--;
-		ok = (renderer->applied_display_share_gen >= target_gen &&
-		      renderer->last_display_share_ok) ? 1 : 0;
-		if (shared && !ok && renderer->desired_display_shared == shared) {
+		ok = (sd->applied_gen >= target_gen && sd->last_ok) ? 1 : 0;
+		if (shared && !ok && sd->desired == shared) {
 			/* Keep the previously active shared target intact on failed replacement. */
-			renderer->desired_display_shared = previous;
+			sd->desired = previous;
 			to_release = shared;
 		}
 	} else if (shared) {
-		renderer->desired_display_shared = previous;
+		sd->desired = previous;
 		to_release = shared;
 		ok = 0;
 	}
@@ -9960,6 +10454,12 @@ int kiki_gl_renderer_set_display_shared(
 	return ok ? 0 : -1;
 }
 
+int kiki_gl_renderer_set_display_shared(
+	kiki_gl_renderer_t *renderer, struct kiki_display_d3d11 *shared)
+{
+	return kiki_gl_renderer_set_display_shared_for_index(renderer, 0u, shared);
+}
+
 void kiki_gl_renderer_drain(kiki_gl_renderer_t *renderer)
 {
 	if (!renderer || !renderer->synchronization_initialized)
@@ -9967,8 +10467,12 @@ void kiki_gl_renderer_drain(kiki_gl_renderer_t *renderer)
 	host_mutex_lock(&renderer->lock);
 	if (renderer->thread && renderer->initialized && !renderer->stopping &&
 	    !renderer->failed) {
+		uint64_t target_drain = ++renderer->drain_captures_request_gen;
+		if (renderer->worker_waiting)
+			host_cond_signal(&renderer->worker_cond);
 		renderer->client_waiters++;
-		while ((renderer->queue_head || renderer->worker_busy) &&
+		while ((renderer->queue_head || renderer->worker_busy ||
+		        renderer->drain_captures_applied_gen < target_drain) &&
 		       renderer->initialized && !renderer->stopping &&
 		       !renderer->failed)
 			(void)host_cond_timedwait(
@@ -9976,6 +10480,17 @@ void kiki_gl_renderer_drain(kiki_gl_renderer_t *renderer)
 		renderer->client_waiters--;
 	}
 	host_mutex_unlock(&renderer->lock);
+}
+
+void kiki_gl_renderer_discard_captures(kiki_gl_renderer_t *renderer)
+{
+	if (!renderer || !renderer->synchronization_initialized)
+		return;
+	host_mutex_lock(&renderer->lock);
+	atomic_fetch_add_explicit(
+		&renderer->capture_epoch, 1u, memory_order_acq_rel);
+	host_mutex_unlock(&renderer->lock);
+	kiki_gl_renderer_drain(renderer);
 }
 
 void kiki_gl_renderer_get_bc_caps(

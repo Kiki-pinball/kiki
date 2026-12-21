@@ -93,29 +93,38 @@ struct Fixture final : kiki::host::Machine {
         std::memcpy(dst, "rgb", 4);
         return KIKI_HOST_OK;
     }
-    int32_t enable_gpu(const kiki_host_gpu_request &request, uint32_t &count,
+    int32_t enable_gpu(uint32_t display, const kiki_host_gpu_request &request, uint32_t &count,
                        kiki_host_gpu_frame &out) noexcept override
     {
+        if (display > 1) return KIKI_HOST_INVALID;
         if (request.kind != KIKI_HOST_GPU_D3D12_RESOURCE) return KIKI_HOST_UNSUPPORTED;
+        out.display = display;
         out.kind = request.kind;
         count = 3;
-        out.resource = 0x1234;
-        out.generation = 8;
+        out.resource = display == 0 ? 0x1234 : 0x2234;
+        out.generation = 8 + display;
         return KIKI_HOST_OK;
     }
-    int32_t acquire_gpu(uint64_t after, uint32_t mask, uint32_t &slot,
+    int32_t acquire_gpu(uint32_t display, uint64_t after, uint32_t mask, uint32_t &slot,
                         kiki_host_gpu_frame &out) noexcept override
     {
+        if (display > 1) return KIKI_HOST_INVALID;
         released = mask;
         if (after >= 21) return KIKI_HOST_END;
         slot = 1;
+        out.display = display;
         out.kind = KIKI_HOST_GPU_D3D12_RESOURCE;
         out.sequence = 21;
-        out.resource = 0x1235;
-        out.generation = 8;
+        out.resource = display == 0 ? 0x1235 : 0x2235;
+        out.generation = 8 + display;
         return KIKI_HOST_OK;
     }
-    int32_t disable_gpu() noexcept override { ++disabled; return KIKI_HOST_OK; }
+    int32_t disable_gpu(uint32_t display) noexcept override
+    {
+        if (display > 1) return KIKI_HOST_INVALID;
+        ++disabled;
+        return KIKI_HOST_OK;
+    }
 };
 } // namespace
 
@@ -158,7 +167,9 @@ int main()
     CHECK(kiki_host_destroy(s) == KIKI_HOST_OK && stopped == 1 && destroyed == 2);
     fail_start = false;
     s = nullptr;
+    options.flags = KIKI_HOST_OPTION_SKIP_SECONDARY_DISPLAY;
     CHECK(kiki_host_open(&options, &s) == KIKI_HOST_OK && kiki_host_start(s) == KIKI_HOST_OK);
+    options.flags = 0;
     CHECK(kiki_host_start(s) == KIKI_HOST_WRONG_STATE);
     kiki_host_status status = INIT(kiki_host_status);
     CHECK(kiki_host_get_status(s, &status) == KIKI_HOST_OK && status.state == KIKI_HOST_RUNNING);
@@ -198,34 +209,41 @@ int main()
     CHECK(kiki_host_stop(s) == KIKI_HOST_OK && kiki_host_destroy(s) == KIKI_HOST_OK);
 
     s = nullptr;
+    options.flags = KIKI_HOST_OPTION_SKIP_SECONDARY_DISPLAY;
     CHECK(kiki_host_open(&options, &s) == KIKI_HOST_OK && kiki_host_start(s) == KIKI_HOST_OK);
+    options.flags = 0;
     kiki_host_gpu_request gpu = INIT(kiki_host_gpu_request);
     kiki_host_gpu_frame initial = INIT(kiki_host_gpu_frame);
+    kiki_host_gpu_frame initial1 = INIT(kiki_host_gpu_frame);
     kiki_host_gpu_frame live = INIT(kiki_host_gpu_frame);
-    CHECK(kiki_host_enable_gpu(s, &gpu, &initial) == KIKI_HOST_UNSUPPORTED);
+    CHECK(kiki_host_enable_gpu(s, 0, &gpu, &initial) == KIKI_HOST_UNSUPPORTED);
     gpu.kind = KIKI_HOST_GPU_D3D12_RESOURCE;
-    CHECK(kiki_host_enable_gpu(s, &gpu, &initial) == KIKI_HOST_OK && initial.resource == 0x1234);
-    CHECK(kiki_host_enable_gpu(s, &gpu, &initial) == KIKI_HOST_WRONG_STATE);
+    CHECK(kiki_host_enable_gpu(s, 0, &gpu, &initial) == KIKI_HOST_OK && initial.resource == 0x1234 && initial.display == 0);
+    CHECK(kiki_host_enable_gpu(s, 0, &gpu, &initial) == KIKI_HOST_WRONG_STATE);
+    CHECK(kiki_host_enable_gpu(s, 1, &gpu, &initial1) == KIKI_HOST_OK && initial1.resource == 0x2234 && initial1.display == 1);
     CHECK(kiki_host_read_frame(s, 0, 0, rgb, 4, &frame) == KIKI_HOST_WRONG_STATE && cpu_reads == 3);
-    CHECK(kiki_host_acquire_gpu(s, 0, &live) == KIKI_HOST_OK && live.resource == 0x1235 && !released);
-    CHECK(live.lease && initial.lease && live.lease != initial.lease);
-    CHECK(kiki_host_acquire_gpu(s, 0, &live) == KIKI_HOST_END && live.sequence == 21);
-    CHECK(kiki_host_disable_gpu(s) == KIKI_HOST_BUSY && disabled == 0);
+    CHECK(kiki_host_read_frame(s, 1, 0, rgb, 4, &frame) == KIKI_HOST_WRONG_STATE && cpu_reads == 3);
+    CHECK(kiki_host_acquire_gpu(s, 0, 0, &live) == KIKI_HOST_OK && live.resource == 0x1235 && !released);
+    CHECK(live.lease && initial.lease && live.lease != initial.lease && initial1.lease != initial.lease);
+    CHECK(kiki_host_acquire_gpu(s, 0, 0, &live) == KIKI_HOST_END && live.sequence == 21);
+    CHECK(kiki_host_disable_gpu(s, 0) == KIKI_HOST_BUSY && disabled == 0);
+    CHECK(kiki_host_release_gpu(s, initial1.lease) == KIKI_HOST_OK);
+    CHECK(kiki_host_disable_gpu(s, 1) == KIKI_HOST_OK && disabled == 1);
     CHECK(kiki_host_release_gpu(s, initial.lease) == KIKI_HOST_OK);
     CHECK(kiki_host_release_gpu(s, initial.lease) == KIKI_HOST_INVALID);
-    CHECK(kiki_host_acquire_gpu(s, 21, &live) == KIKI_HOST_END && released == 1 && live.resource == 0x1235);
-    CHECK(kiki_host_acquire_gpu(s, 21, &live) == KIKI_HOST_END && released == 0);
+    CHECK(kiki_host_acquire_gpu(s, 0, 21, &live) == KIKI_HOST_END && released == 1 && live.resource == 0x1235);
+    CHECK(kiki_host_acquire_gpu(s, 0, 21, &live) == KIKI_HOST_END && released == 0);
     CHECK(kiki_host_release_gpu(s, live.lease) == KIKI_HOST_OK);
-    CHECK(kiki_host_disable_gpu(s) == KIKI_HOST_OK && disabled == 1);
+    CHECK(kiki_host_disable_gpu(s, 0) == KIKI_HOST_OK && disabled == 2);
     auto stale = initial.lease;
-    CHECK(kiki_host_enable_gpu(s, &gpu, &initial) == KIKI_HOST_OK && initial.lease != stale);
+    CHECK(kiki_host_enable_gpu(s, 0, &gpu, &initial) == KIKI_HOST_OK && initial.lease != stale);
     CHECK(kiki_host_release_gpu(s, stale) == KIKI_HOST_INVALID);
     guest_failure = true;
     CHECK(kiki_host_get_status(s, &status) == KIKI_HOST_OK && status.state == KIKI_HOST_FAULTED);
-    CHECK(kiki_host_stop(s) == KIKI_HOST_BUSY && disabled == 1 && stopped == 2);
+    CHECK(kiki_host_stop(s) == KIKI_HOST_BUSY && disabled == 2 && stopped == 2);
     CHECK(kiki_host_destroy(s) == KIKI_HOST_WRONG_STATE);
     CHECK(kiki_host_release_gpu(s, initial.lease) == KIKI_HOST_OK);
-    CHECK(kiki_host_stop(s) == KIKI_HOST_OK && disabled == 2);
+    CHECK(kiki_host_stop(s) == KIKI_HOST_OK && disabled == 3);
     CHECK(kiki_host_get_status(s, &status) == KIKI_HOST_OK && status.native_code == -75);
     CHECK(status.error && !std::strcmp(status.error, "fixture failed"));
     CHECK(kiki_host_destroy(s) == KIKI_HOST_OK && opened == 4 && stopped == 3 && destroyed == 4);

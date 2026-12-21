@@ -82,6 +82,12 @@ typedef struct {
 	kiki_gl_publish_secondary_rgb24_t publish_secondary_rgb24;
 	kiki_gl_acquire_secondary_rgb24_t acquire_secondary_rgb24;
 	kiki_gl_finish_secondary_rgb24_t finish_secondary_rgb24;
+	/* Optional expected native size of display 1 (0 if dynamic/absent). */
+	uint32_t secondary_width;
+	uint32_t secondary_height;
+	/* Explicit host opt-out for unconsumed secondary displays: skip CPU
+	 * readback and pixel conversion when display 1 is not GPU-shared. */
+	uint32_t skip_secondary_capture;
 	/* Optional UTF-8 host directory for persistent EGL shader/program binary
 	 * caching (EGL_ANDROID_blob_cache). Overridden by KIKI_GL_SHADER_CACHE_DIR. */
 	const char *shader_cache_dir;
@@ -156,14 +162,21 @@ void kiki_gl_renderer_get_bc_caps(
  * non-NULL return value via kiki_display_d3d11_release_device(). */
 void *kiki_gl_renderer_get_d3d11_device(kiki_gl_renderer_t *renderer);
 /* Synchronously attaches (shared != NULL) or detaches (shared == NULL) a
- * shared D3D11 display target on the GL worker thread. When attached, primary
- * presents blit directly into the shared D3D11 textures on GPU and skip
- * PBO/CPU readback. Returns 0 on success, -1 on failure. */
+ * shared D3D11 display target on the GL worker thread for the given display
+ * index (0 = primary, 1 = secondary). When attached, presents for that display
+ * blit directly into the shared D3D11 textures on GPU and skip PBO/CPU
+ * readback. Returns 0 on success, -1 on failure. */
+int kiki_gl_renderer_set_display_shared_for_index(
+	kiki_gl_renderer_t *renderer, uint32_t display_index,
+	struct kiki_display_d3d11 *shared);
 int kiki_gl_renderer_set_display_shared(
 	kiki_gl_renderer_t *renderer, struct kiki_display_d3d11 *shared);
-/* Drains all queued and in-flight GL commands on the render thread before
- * returning (for example prior to resetting display state on restore). */
+/* Drains all queued and in-flight GL commands and pending async PBO captures
+ * on the render thread before returning. */
 void kiki_gl_renderer_drain(kiki_gl_renderer_t *renderer);
+/* Advances the capture epoch and drains queued commands so any pre-reset
+ * in-flight PBO captures are discarded rather than published after reset. */
+void kiki_gl_renderer_discard_captures(kiki_gl_renderer_t *renderer);
 int kiki_gl_renderer_test_fail_next_capture_pbo_map(
 	kiki_gl_renderer_t *renderer);
 int kiki_gl_renderer_test_fail_next_capture_pbo_unmap(

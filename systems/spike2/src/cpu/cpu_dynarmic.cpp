@@ -685,7 +685,11 @@ public:
             if (megabytes) code_cache_bytes_ = size_t{megabytes} << 20;
         }
         const char *fast_dispatch = kiki_diagnostic_getenv("KIKI_DYNARMIC_FAST_DISPATCH");
+#if defined(__x86_64__) || defined(_M_X64)
+        fast_dispatch_ = !(fast_dispatch && std::strcmp(fast_dispatch, "0") == 0);
+#else
         fast_dispatch_ = fast_dispatch && std::strcmp(fast_dispatch, "1") == 0;
+#endif
         try {
             cp15_ = std::make_shared<Coprocessor>(&arch_.tpidrurw, &arch_.tpidruro);
             absent_ = std::make_shared<Coprocessor>(nullptr, nullptr);
@@ -1501,12 +1505,9 @@ private:
         config.check_halt_on_memory_access = true;
         config.enable_cycle_counting = counted;
         config.code_cache_size = code_cache_bytes_;
-        /* Fast-dispatch hits jump between translated blocks without
-         * checking for a halt or the cycle budget, so a guest loop made only
-         * of indirect branches could ignore stops and serial slices forever.
-         * Without it, every non-return indirect branch passes the dispatcher.
-         * Return-stack hits still skip the check, but each one needs a push
-         * from a call block whose exit does check. */
+        /* On x64, terminal handlers check halt_reason and cycles_remaining on
+         * RSB and fast-dispatch paths, so fast dispatch is safe by default. On
+         * other hosts, leave it opt-in until their terminal handlers match. */
         if (!fast_dispatch_) config.optimizations &= ~OptimizationFlag::FastDispatch;
         try {
             slot = std::make_unique<A32::Jit>(config);

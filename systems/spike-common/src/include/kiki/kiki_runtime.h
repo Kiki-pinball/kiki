@@ -53,6 +53,9 @@ extern "C" {
  * instead of top-left RGB24, matching GPU texture layouts without host Y-flip
  * or RGB24->RGBA32 CPU expansion. Read via kiki_runtime_read_display_frame(). */
 #define KIKI_RUNTIME_FLAG_DISPLAY_RGBA32_BOTTOM_LEFT (1u << 8)
+/* Explicit host opt-out for unconsumed secondary displays: skip CPU readback
+ * and pixel conversion when display 1 is not GPU-shared. */
+#define KIKI_RUNTIME_FLAG_SKIP_SECONDARY_DISPLAY (1u << 9)
 /* Source-compatible names retained from the initial Spike 2 implementation. */
 #define KIKI_RUNTIME_FLAG_SPIKE2_FACTORY_CONFIG_INVALID \
 	KIKI_RUNTIME_FLAG_FACTORY_CONFIG_INVALID
@@ -66,7 +69,8 @@ extern "C" {
 	 KIKI_RUNTIME_FLAG_QR_READER_DISCONNECTED | \
 	 KIKI_RUNTIME_FLAG_IC_ONLINE | KIKI_RUNTIME_FLAG_RECORD_SCORES | \
 	 KIKI_RUNTIME_FLAG_PROFILE_FREE | \
-	 KIKI_RUNTIME_FLAG_DISPLAY_RGBA32_BOTTOM_LEFT)
+	 KIKI_RUNTIME_FLAG_DISPLAY_RGBA32_BOTTOM_LEFT | \
+	 KIKI_RUNTIME_FLAG_SKIP_SECONDARY_DISPLAY)
 #define KIKI_SWITCH_BATCH_MAX 128u
 #define KIKI_RUNTIME_OPTIONAL_FEATURE_TOPPER (UINT64_C(1) << 0)
 #define KIKI_QR_SCAN_PAYLOAD_CAPACITY 255u
@@ -2674,7 +2678,9 @@ typedef struct {
 	uintptr_t resource;
 } kiki_display_shared_frame_t;
 
-/* Enables or replaces shared GPU display output for primary display 0.
+/* Enables or replaces shared GPU display output for display 0 (primary) or
+ * display 1 (GL-backed secondary display; node-LCD secondary displays return
+ * KIKI_STATUS_NOT_IMPLEMENTED and continue using CPU frames).
  *
  * Ownership & GPU lifetime contract:
  * - Returned initial_resource and frame_out->resource pointers are borrowed

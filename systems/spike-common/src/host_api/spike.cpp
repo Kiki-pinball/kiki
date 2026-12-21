@@ -15,19 +15,21 @@ static_assert(KIKI_HOST_GPU_SRGB == KIKI_DISPLAY_SHARE_FLAG_SRGB &&
               KIKI_HOST_GPU_BOTTOM_LEFT == KIKI_DISPLAY_SHARE_FLAG_BOTTOM_LEFT_ORIGIN);
 
 class GraphicsLinked final : public Linked {
-    uint32_t gpu_origin = 0;
+    uint32_t gpu_origin[4]{};
 public:
     using Linked::Linked;
-    int32_t enable_gpu(const kiki_host_gpu_request &request, uint32_t &slots,
+    int32_t enable_gpu(uint32_t display, const kiki_host_gpu_request &request, uint32_t &slots,
                        kiki_host_gpu_frame &out) noexcept override
     {
+        if (display >= 4) return KIKI_HOST_INVALID;
         kiki_display_shared_info_t info{};
         info.struct_size = sizeof(info);
         int32_t rc = kiki_runtime_enable_display_sharing(
-            runtime, 0, request.kind, request.flags, request.device, &info);
+            runtime, display, request.kind, request.flags, request.device, &info);
         if (rc != KIKI_STATUS_OK) return translate(rc);
         slots = info.slot_count;
-        out.origin = gpu_origin = info.origin;
+        out.display = display;
+        out.origin = gpu_origin[display] = info.origin;
         out.kind = info.share_kind;
         out.width = info.width;
         out.height = info.height;
@@ -36,16 +38,19 @@ public:
         return KIKI_HOST_OK;
     }
 
-    int32_t acquire_gpu(uint64_t after, uint32_t returned, uint32_t &slot,
+    int32_t acquire_gpu(uint32_t display, uint64_t after, uint32_t returned, uint32_t &slot,
                         kiki_host_gpu_frame &out) noexcept override
     {
+        if (display >= 4) return KIKI_HOST_INVALID;
         kiki_display_shared_frame_t frame{};
         frame.struct_size = sizeof(frame);
-        int32_t rc = kiki_runtime_acquire_shared_display_frame(runtime, 0, after, returned, &frame);
+        int32_t rc = kiki_runtime_acquire_shared_display_frame(
+            runtime, display, after, returned, &frame);
         if (rc != KIKI_STATUS_OK) return translate(rc);
         if (!frame.resource) return KIKI_HOST_END;
         slot = frame.slot_index;
-        out.origin = gpu_origin;
+        out.display = display;
+        out.origin = gpu_origin[display];
         out.kind = frame.share_kind;
         out.width = frame.width;
         out.height = frame.height;
@@ -56,9 +61,9 @@ public:
         return KIKI_HOST_OK;
     }
 
-    int32_t disable_gpu() noexcept override
+    int32_t disable_gpu(uint32_t display) noexcept override
     {
-        return translate(kiki_runtime_disable_display_sharing(runtime, 0));
+        return translate(kiki_runtime_disable_display_sharing(runtime, display));
     }
 };
 
@@ -89,6 +94,8 @@ int32_t open_spike(const kiki_host_profile &profile, const kiki_host_options &op
     if (options.flags & KIKI_HOST_OPTION_VIDEO_DECODE) config.flags |= KIKI_RUNTIME_FLAG_VIDEO_DECODE;
     if (options.flags & KIKI_HOST_OPTION_RGBA_BOTTOM_LEFT)
         config.flags |= KIKI_RUNTIME_FLAG_DISPLAY_RGBA32_BOTTOM_LEFT;
+    if (options.flags & KIKI_HOST_OPTION_SKIP_SECONDARY_DISPLAY)
+        config.flags |= KIKI_RUNTIME_FLAG_SKIP_SECONDARY_DISPLAY;
 
     kiki_runtime_t *runtime = nullptr;
     int32_t rc = kiki_spike_create(&config, &runtime);

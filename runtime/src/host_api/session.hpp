@@ -16,6 +16,7 @@ enum Lane : uint32_t {
 };
 // The all-ones mask has a distinct "keep latest" meaning in the linked ABI.
 constexpr uint32_t slot_limit = 31;
+constexpr uint32_t gpu_display_limit = 4;
 inline std::atomic<uint64_t> next_lease{1};
 
 template<class T> int32_t check(const T *record)
@@ -43,10 +44,19 @@ struct kiki_host_session {
     // Written only by lifecycle or status. The first diagnostic survives stop.
     char error[1024]{};
     int32_t native_code = 0;
-    uint32_t slots = 0;
-    uint32_t returned = 0;
-    uint64_t last_sequence = 0;
-    std::array<uint64_t, kiki::host::detail::slot_limit> leases{};
+    struct GpuChannel {
+        uint32_t slots = 0;
+        uint32_t returned = 0;
+        uint64_t last_sequence = 0;
+        std::array<uint64_t, kiki::host::detail::slot_limit> leases{};
+
+        bool borrowed() const noexcept
+        {
+            for (auto lease : leases) if (lease) return true;
+            return false;
+        }
+    };
+    std::array<GpuChannel, kiki::host::detail::gpu_display_limit> gpu{};
 
     void fault() noexcept
     {
@@ -58,31 +68,48 @@ struct kiki_host_session {
         phase.store(KIKI_HOST_FAULTED);
     }
 
-    bool borrowed() const noexcept
+    int32_t lend(uint32_t display, uint32_t slot, kiki_host_gpu_frame &frame) noexcept
     {
-        for (auto lease : leases) if (lease) return true;
-        return false;
-    }
-
-    int32_t lend(uint32_t slot, kiki_host_gpu_frame &frame) noexcept
-    {
-        if (slot >= slots || leases[slot] || !frame.resource) return KIKI_HOST_INTERNAL;
+        if (display >= gpu.size()) return KIKI_HOST_INVALID;
+        auto &ch = gpu[display];
+        if (slot >= ch.slots || ch.leases[slot] || !frame.resource) return KIKI_HOST_INTERNAL;
+        frame.display = display;
         frame.slot = slot;
-        frame.slot_count = slots;
-        frame.lease = leases[slot] = kiki::host::detail::next_lease.fetch_add(1, std::memory_order_relaxed);
+        frame.slot_count = ch.slots;
+        frame.lease = ch.leases[slot] = kiki::host::detail::next_lease.fetch_add(1, std::memory_order_relaxed);
         return KIKI_HOST_OK;
     }
 
-    int32_t disable() noexcept
+    int32_t disable(uint32_t display) noexcept
     {
-        if (!slots) return KIKI_HOST_OK;
-        if (borrowed()) return KIKI_HOST_BUSY;
-        int32_t rc = machine->disable_gpu();
+        if (display >= gpu.size()) return KIKI_HOST_INVALID;
+        auto &ch = gpu[display];
+        if (!ch.slots) return KIKI_HOST_OK;
+        if (ch.borrowed()) return KIKI_HOST_BUSY;
+        int32_t rc = machine->disable_gpu(display);
         if (rc == KIKI_HOST_OK) {
-            slots = returned = 0;
-            last_sequence = 0;
+            ch.slots = ch.returned = 0;
+            ch.last_sequence = 0;
         }
         return rc;
+    }
+
+    bool borrowed() const noexcept
+    {
+        for (const auto &ch : gpu) {
+            if (ch.slots && ch.borrowed()) return true;
+        }
+        return false;
+    }
+
+    int32_t disable_all() noexcept
+    {
+        if (borrowed()) return KIKI_HOST_BUSY;
+        for (uint32_t d = 0; d < gpu.size(); ++d) {
+            int32_t rc = disable(d);
+            if (rc != KIKI_HOST_OK) return rc;
+        }
+        return KIKI_HOST_OK;
     }
 };
 

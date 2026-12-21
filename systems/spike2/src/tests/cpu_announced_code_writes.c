@@ -10,6 +10,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 #define PAGE_BYTES 4096u
 #define CODE_ADDRESS UINT64_C(0x10000)  /* readable, writable, executable */
@@ -436,6 +443,378 @@ cleanup:
     return result;
 }
 
+#ifdef _WIN32
+typedef struct {
+    kiki_cpu_t *cpu;
+    volatile LONG *ready;
+    HANDLE handle;
+} stop_thread_ctx_t;
+
+static DWORD WINAPI stop_cpu_delayed(LPVOID arg)
+{
+    stop_thread_ctx_t *ctx = (stop_thread_ctx_t *)arg;
+    for (int i = 0; i < 200 && InterlockedCompareExchange(ctx->ready, 0, 0) == 0; ++i)
+        Sleep(1);
+    Sleep(10);
+    (void)kiki_cpu_request_stop(ctx->cpu);
+    return 0;
+}
+#else
+#include <stdatomic.h>
+typedef struct {
+    kiki_cpu_t *cpu;
+    atomic_int *ready;
+    pthread_t handle;
+    int started;
+} stop_thread_ctx_t;
+
+static void *stop_cpu_delayed(void *arg)
+{
+    stop_thread_ctx_t *ctx = (stop_thread_ctx_t *)arg;
+    for (int i = 0; i < 200 && atomic_load(ctx->ready) == 0; ++i)
+        usleep(1000);
+    usleep(10000);
+    (void)kiki_cpu_request_stop(ctx->cpu);
+    return NULL;
+}
+#endif
+
+static uint32_t cpsr_reg(kiki_cpu_t *cpu)
+{
+    uint32_t value = 0;
+    (void)kiki_cpu_read_register(cpu, (kiki_cpu_register_t){KIKI_CPU_STATUS, 0},
+        &value, sizeof(value));
+    return value;
+}
+
+static uint32_t pc_reg(kiki_cpu_t *cpu)
+{
+    uint32_t value = 0;
+    (void)kiki_cpu_read_register(cpu, (kiki_cpu_register_t){KIKI_CPU_PC, 0},
+        &value, sizeof(value));
+    return value;
+}
+
+static bool count_svc_cb(kiki_cpu_t *cpu, const kiki_cpu_event_t *event, void *user)
+{
+    (void)cpu;
+    (void)event;
+    (*(int *)user)++;
+    return false;
+}
+
+typedef struct {
+    int hits;
+    uint32_t observed_r0;
+    uint32_t observed_value;
+} watch_inspect_t;
+
+static bool inspect_watch_cb(kiki_cpu_t *cpu, const kiki_cpu_event_t *event, void *user)
+{
+    watch_inspect_t *st = (watch_inspect_t *)user;
+    st->hits++;
+    st->observed_r0 = gpr(cpu, 0);
+    st->observed_value = (uint32_t)event->value;
+    return false;
+}
+
+static bool request_stop_on_write_cb(kiki_cpu_t *cpu, const kiki_cpu_event_t *event, void *user)
+{
+    (void)event;
+    (*(int *)user)++;
+    (void)kiki_cpu_request_stop(cpu);
+    return false;
+}
+
+/* Verify FastDispatch + RSB + LinkBlock obey instruction limits and
+ * asynchronous stop requests with observable guest progress. */
+static int fast_dispatch_halt_and_cycles(void)
+{
+    int result = 0;
+    kiki_cpu_domain_t *domain = NULL;
+    kiki_cpu_t *cpu = NULL;
+#ifdef _WIN32
+    volatile LONG ready1 = 0;
+    stop_thread_ctx_t t1 = {NULL, &ready1, NULL};
+#else
+    atomic_int ready1 = 0;
+    stop_thread_ctx_t t1 = {NULL, &ready1, 0, 0};
+#endif
+    OK(kiki_cpu_domain_create_ex(kiki_cpu_dynarmic_backend(), KIKI_CPU_ARMV7,
+        KIKI_CPU_DOMAIN_ANNOUNCED_CODE_WRITES, &domain));
+    OK(kiki_cpu_create(domain, &cpu));
+    OK(kiki_cpu_map_anonymous(cpu, 0x10000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_EXEC));
+
+    /* 0x10000: add r1, r1, #1 (0xe2811001); bx r0 (0xe12fff10)
+     * 0x10008: add r1, r1, #1 (0xe2811001); b 0x10008 (0xeafffffd)
+     * 0x10010: bl 0x10018 (0xeb000000); b 0x10010 (0xeafffffd)
+     * 0x10018: add r1, r1, #1 (0xe2811001); bx lr (0xe12fff1e) */
+    uint32_t prog[] = {
+        UINT32_C(0xe2811001), UINT32_C(0xe12fff10),
+        UINT32_C(0xe2811001), UINT32_C(0xeafffffd),
+        UINT32_C(0xeb000000), UINT32_C(0xeafffffd),
+        UINT32_C(0xe2811001), UINT32_C(0xe12fff1e),
+    };
+    OK(kiki_cpu_write_memory(cpu, 0x10000, prog, sizeof(prog)));
+
+    /* 1. Counted indirect-branch loop must retire bounded iterations and stop. */
+    OK(set_gpr(cpu, 0, 0x10000));
+    OK(set_gpr(cpu, 1, 0));
+    const kiki_cpu_run_t counted_indirect = {0x10000, 0, 0, 64};
+    OK(kiki_cpu_execute(cpu, &counted_indirect));
+    uint32_t iters = gpr(cpu, 1);
+    CHECK(iters >= 16u && iters <= 64u);
+
+    /* 2. Counted RSB hit loop (bl + bx lr) must also obey cycle budget. */
+    OK(set_gpr(cpu, 1, 0));
+    const kiki_cpu_run_t counted_rsb = {0x10010, 0, 0, 64};
+    OK(kiki_cpu_execute(cpu, &counted_rsb));
+    uint32_t rsb_iters = gpr(cpu, 1);
+    CHECK(rsb_iters >= 8u && rsb_iters <= 64u);
+
+    /* 3. Uncounted indirect-branch loop stops promptly on async stop with progress. */
+    OK(set_gpr(cpu, 0, 0x10000));
+    OK(set_gpr(cpu, 1, 0));
+    const kiki_cpu_run_t uncounted_indirect = {0x10000, 0, 0, 0};
+    t1.cpu = cpu;
+#ifdef _WIN32
+    InterlockedExchange(&ready1, 1);
+    t1.handle = CreateThread(NULL, 0, stop_cpu_delayed, &t1, 0, NULL);
+    CHECK(t1.handle != NULL);
+    OK(kiki_cpu_execute(cpu, &uncounted_indirect));
+    WaitForSingleObject(t1.handle, 5000);
+    CloseHandle(t1.handle);
+    t1.handle = NULL;
+#else
+    atomic_store(&ready1, 1);
+    CHECK(pthread_create(&t1.handle, NULL, stop_cpu_delayed, &t1) == 0);
+    t1.started = 1;
+    OK(kiki_cpu_execute(cpu, &uncounted_indirect));
+    pthread_join(t1.handle, NULL);
+    t1.started = 0;
+#endif
+    CHECK(gpr(cpu, 1) > 0u);
+
+    /* 4. Counted direct-branch loop halts immediately inside ONE JIT run slice
+     *    when halt_reason is set (via kiki_cpu_request_stop in MEMORY_WRITE hook).
+     *    0x10020: str r1, [r4] (0xe5841000)
+     *    0x10024: add r1, r1, #1 (0xe2811001)
+     *    0x10028: b 0x10020 (0xeafffffc) */
+    kiki_cpu_hook_t *stop_hook = NULL;
+    OK(kiki_cpu_map_anonymous(cpu, 0x20000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_WRITE));
+    uint32_t direct_halt_prog[] = {
+        UINT32_C(0xe5841000),
+        UINT32_C(0xe2811001),
+        UINT32_C(0xeafffffc),
+    };
+    OK(kiki_cpu_write_memory(cpu, 0x10020, direct_halt_prog, sizeof(direct_halt_prog)));
+    int stop_hits = 0;
+    OK(kiki_cpu_hook_add(cpu, KIKI_CPU_EVENT_MEMORY_WRITE, 0x20000, 0x21000,
+        request_stop_on_write_cb, &stop_hits, &stop_hook));
+    OK(set_gpr(cpu, 1, 0));
+    OK(set_gpr(cpu, 4, 0x20000));
+    const kiki_cpu_run_t counted_direct = {0x10020, 0, 0, UINT64_C(500000)};
+    OK(kiki_cpu_execute(cpu, &counted_direct));
+    kiki_cpu_hook_remove(stop_hook);
+    stop_hook = NULL;
+    /* Without LinkBlock halt_reason check in counted mode, all 500k instructions
+     * (~166k iterations) would run; with it, execution halts right after iter 1. */
+    CHECK(stop_hits == 1);
+    CHECK(gpr(cpu, 1) == 1u);
+
+cleanup:
+    if (stop_hook) kiki_cpu_hook_remove(stop_hook);
+#ifdef _WIN32
+    if (t1.handle) {
+        InterlockedExchange(&ready1, 1);
+        WaitForSingleObject(t1.handle, 5000);
+        CloseHandle(t1.handle);
+    }
+#else
+    if (t1.started) { atomic_store(&ready1, 1); pthread_join(t1.handle, NULL); }
+#endif
+    kiki_cpu_destroy(cpu);
+    if (domain) (void)kiki_cpu_domain_destroy(domain);
+    return result;
+}
+
+/* Verify A32GetSetElimination + DCE with check_halt_on_memory_access preserves
+ * faulting loads (even when their destination is overwritten!) and exact
+ * pre-fault GPRs, CPSR/C/Q/GE flags, VFP/NEON registers, and Thumb IT state. */
+static int precise_abort_get_set_elimination(void)
+{
+    int result = 0;
+    kiki_cpu_domain_t *domain = NULL;
+    kiki_cpu_t *cpu = NULL;
+    kiki_cpu_hook_t *svc_hook = NULL;
+    kiki_cpu_hook_t *write_hook = NULL;
+    OK(kiki_cpu_domain_create_ex(kiki_cpu_dynarmic_backend(), KIKI_CPU_ARMV7,
+        KIKI_CPU_DOMAIN_ANNOUNCED_CODE_WRITES, &domain));
+    OK(kiki_cpu_create(domain, &cpu));
+    OK(kiki_cpu_map_anonymous(cpu, 0x10000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_EXEC));
+    OK(kiki_cpu_map_anonymous(cpu, 0x20000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_WRITE));
+
+    int svc_hits = 0;
+    OK(kiki_cpu_hook_add(cpu, KIKI_CPU_EVENT_SVC, 0, 0, count_svc_cb, &svc_hits, &svc_hook));
+
+    /* 1. Overwritten load destination MUST NOT be dead-code-eliminated!
+     *   0x10000: mov r0, #0x11   (0xe3a00011)
+     *   0x10004: ldr r0, [r3]    (0xe5930000) -> faults (r3=0x40000 unmapped)
+     *   0x10008: mov r0, #0x42   (0xe3a00042) -> overwrites load dest r0!
+     *   0x1000c: str r0, [r4]    (0xe5840000) -> must NOT run! */
+    uint32_t dead_load_prog[] = {
+        UINT32_C(0xe3a00011),
+        UINT32_C(0xe5930000),
+        UINT32_C(0xe3a00042),
+        UINT32_C(0xe5840000),
+    };
+    OK(kiki_cpu_write_memory(cpu, 0x10000, dead_load_prog, sizeof(dead_load_prog)));
+    uint32_t sentinel = UINT32_C(0xfeedface);
+    OK(kiki_cpu_write_memory(cpu, 0x20000, &sentinel, sizeof(sentinel)));
+    OK(set_gpr(cpu, 0, 0x99u));
+    OK(set_gpr(cpu, 3, 0x40000u));
+    OK(set_gpr(cpu, 4, 0x20000u));
+    const kiki_cpu_run_t run_dead_load = {0x10000, 0x10010, 0, 0};
+    CHECK(kiki_cpu_execute(cpu, &run_dead_load) == KIKI_CPU_READ_UNMAPPED);
+    CHECK(pc_reg(cpu) == 0x10004u);
+    CHECK(gpr(cpu, 0) == 0x11u);
+    uint32_t mem_after = 0;
+    OK(kiki_cpu_read_memory(cpu, 0x20000, &mem_after, sizeof(mem_after)));
+    CHECK(mem_after == sentinel);
+
+    /* 2. ARM block: pre-fault GPR + CPSR NZCV/C/Q/GE + post-fault overwrite/store/SVC.
+     *   0x10040: mov  r0, #0x11          (0xe3a00011)
+     *   0x10044: adds r1, r0, #0         (0xe2901000) -> r1=0x11, Z=0, C=0
+     *   0x10048: qadd r5, r6, r6         (0xe1065056) -> saturates 0x7fffffff -> Q=1
+     *   0x1004c: ldr  r2, [r3]           (0xe5932000) -> faults
+     *   0x10050: mov  r0, #0x22          (0xe3a00022)
+     *   0x10054: subs r1, r1, r1         (0xe0511001) -> Z=1, C=1
+     *   0x10058: str  r0, [r4]           (0xe5840000)
+     *   0x1005c: svc  #0                 (0xef000000) */
+    uint32_t arm_prog[] = {
+        UINT32_C(0xe3a00011),
+        UINT32_C(0xe2901000),
+        UINT32_C(0xe1065056),
+        UINT32_C(0xe5932000),
+        UINT32_C(0xe3a00022),
+        UINT32_C(0xe0511001),
+        UINT32_C(0xe5840000),
+        UINT32_C(0xef000000),
+    };
+    OK(kiki_cpu_write_memory(cpu, 0x10040, arm_prog, sizeof(arm_prog)));
+    OK(set_gpr(cpu, 0, 0x99u));
+    OK(set_gpr(cpu, 1, 0x88u));
+    OK(set_gpr(cpu, 6, UINT32_C(0x7fffffff)));
+    OK(set_gpr(cpu, 3, 0x40000u));
+    OK(set_gpr(cpu, 4, 0x20000u));
+    uint32_t init_cpsr = UINT32_C(0x60000010); /* Z=1, C=1, Q=0 before block */
+    OK(kiki_cpu_write_register(cpu, (kiki_cpu_register_t){KIKI_CPU_STATUS, 0},
+        &init_cpsr, sizeof(init_cpsr)));
+    const kiki_cpu_run_t run_arm = {0x10040, 0x10060, 0, 0};
+    CHECK(kiki_cpu_execute(cpu, &run_arm) == KIKI_CPU_READ_UNMAPPED);
+    CHECK(pc_reg(cpu) == 0x1004cu);
+    CHECK(gpr(cpu, 0) == 0x11u);
+    CHECK(gpr(cpu, 1) == 0x11u);
+    CHECK((cpsr_reg(cpu) & UINT32_C(0x60000000)) == 0u); /* Z=0, C=0 */
+    CHECK((cpsr_reg(cpu) & UINT32_C(0x08000000)) != 0u); /* Q=1 preserved */
+    OK(kiki_cpu_read_memory(cpu, 0x20000, &mem_after, sizeof(mem_after)));
+    CHECK(mem_after == sentinel);
+    CHECK(svc_hits == 0);
+
+    /* 3. Thumb + IT block + overwritten destination load fault:
+     *   0x10100: movs r0, #0x33          (0x2033) -> r0=0x33, Z=0
+     *   0x10102: it   ne                 (0xbf18)
+     *   0x10104: ldr  r0, [r3, #0]       (0x6818) -> executes (Z=0), faults!
+     *   0x10106: movs r0, #0x00          (0x2000) -> post-fault overwrite + Z=1 */
+    uint16_t thumb_prog[] = { 0x2033u, 0xbf18u, 0x6818u, 0x2000u };
+    OK(kiki_cpu_write_memory(cpu, 0x10100, thumb_prog, sizeof(thumb_prog)));
+    OK(set_gpr(cpu, 0, 0x77u));
+    OK(set_gpr(cpu, 3, 0x40000u));
+    uint32_t thumb_cpsr = UINT32_C(0x40000030); /* T=1, Z=1 */
+    OK(kiki_cpu_write_register(cpu, (kiki_cpu_register_t){KIKI_CPU_STATUS, 0},
+        &thumb_cpsr, sizeof(thumb_cpsr)));
+    const kiki_cpu_run_t run_thumb = {0x10101, 0x10108, 0, 0};
+    CHECK(kiki_cpu_execute(cpu, &run_thumb) == KIKI_CPU_READ_UNMAPPED);
+    CHECK(pc_reg(cpu) == 0x10104u);
+    CHECK(gpr(cpu, 0) == 0x33u);
+    CHECK((cpsr_reg(cpu) & UINT32_C(0x40000000)) == 0u);
+
+    /* 4. Exclusive load (LDREX) fault with overwritten destination:
+     *   0x10140: mov   r0, #0xaa         (0xe3a000aa)
+     *   0x10144: ldrex r0, [r3]          (0xe1930f9f) -> faults
+     *   0x10148: mov   r0, #0xbb         (0xe3a000bb) */
+    uint32_t ldrex_prog[] = {
+        UINT32_C(0xe3a000aa),
+        UINT32_C(0xe1930f9f),
+        UINT32_C(0xe3a000bb),
+    };
+    OK(kiki_cpu_write_memory(cpu, 0x10140, ldrex_prog, sizeof(ldrex_prog)));
+    uint32_t arm_cpsr = UINT32_C(0x00000010);
+    OK(kiki_cpu_write_register(cpu, (kiki_cpu_register_t){KIKI_CPU_STATUS, 0},
+        &arm_cpsr, sizeof(arm_cpsr)));
+    OK(set_gpr(cpu, 3, 0x40000u));
+    const kiki_cpu_run_t run_ldrex = {0x10140, 0x1014c, 0, 0};
+    CHECK(kiki_cpu_execute(cpu, &run_ldrex) == KIKI_CPU_READ_UNMAPPED);
+    CHECK(pc_reg(cpu) == 0x10144u);
+    CHECK(gpr(cpu, 0) == 0xaau);
+
+    /* 5. VFP overlapping S0/D0 write before faulting load + overwrite after load:
+     *   0x10180: vmov s0, r0             (0xee000a10) -> d0.lo = 0x12345678
+     *   0x10184: ldr  r2, [r3]           (0xe5932000) -> faults
+     *   0x10188: vmov s0, r1             (0xee001a10) -> post-fault overwrite */
+    uint32_t vfp_prog[] = {
+        UINT32_C(0xee000a10),
+        UINT32_C(0xe5932000),
+        UINT32_C(0xee001a10),
+    };
+    OK(kiki_cpu_write_memory(cpu, 0x10180, vfp_prog, sizeof(vfp_prog)));
+    OK(kiki_cpu_write_register(cpu, (kiki_cpu_register_t){KIKI_CPU_STATUS, 0},
+        &arm_cpsr, sizeof(arm_cpsr)));
+    OK(set_gpr(cpu, 0, UINT32_C(0x12345678)));
+    OK(set_gpr(cpu, 1, UINT32_C(0x9abcdef0)));
+    OK(set_gpr(cpu, 3, 0x40000u));
+    uint64_t d0_init = 0;
+    OK(kiki_cpu_write_register(cpu, (kiki_cpu_register_t){KIKI_CPU_VECTOR64, 0},
+        &d0_init, sizeof(d0_init)));
+    const kiki_cpu_run_t run_vfp = {0x10180, 0x1018c, 0, 0};
+    CHECK(kiki_cpu_execute(cpu, &run_vfp) == KIKI_CPU_READ_UNMAPPED);
+    uint64_t d0_after = 0;
+    OK(kiki_cpu_read_register(cpu, (kiki_cpu_register_t){KIKI_CPU_VECTOR64, 0},
+        &d0_after, sizeof(d0_after)));
+    CHECK((uint32_t)d0_after == UINT32_C(0x12345678));
+
+    /* 6. Watched write callback observes pre-write r0=0x55 despite post-write
+     *    overwrite mov r0, #0x66. */
+    watch_inspect_t wi = {0, 0, 0};
+    OK(kiki_cpu_hook_add(cpu, KIKI_CPU_EVENT_MEMORY_WRITE, 0x20000, 0x21000,
+        inspect_watch_cb, &wi, &write_hook));
+    uint32_t watch_prog[] = {
+        UINT32_C(0xe3a00055), /* mov r0, #0x55 */
+        UINT32_C(0xe5840000), /* str r0, [r4] */
+        UINT32_C(0xe3a00066), /* mov r0, #0x66 */
+        UINT32_C(0xe1a00000), /* nop */
+    };
+    OK(kiki_cpu_write_memory(cpu, 0x10200, watch_prog, sizeof(watch_prog)));
+    OK(kiki_cpu_write_register(cpu, (kiki_cpu_register_t){KIKI_CPU_STATUS, 0},
+        &arm_cpsr, sizeof(arm_cpsr)));
+    OK(set_gpr(cpu, 4, 0x20000u));
+    const kiki_cpu_run_t run_watch = {0x10200, 0x10210, 0, 0};
+    OK(kiki_cpu_execute(cpu, &run_watch));
+    CHECK(wi.hits == 1);
+    CHECK(wi.observed_r0 == 0x55u);
+    CHECK(wi.observed_value == 0x55u);
+    CHECK(gpr(cpu, 0) == 0x66u);
+    OK(kiki_cpu_read_memory(cpu, 0x20000, &mem_after, sizeof(mem_after)));
+    CHECK(mem_after == 0x55u);
+
+cleanup:
+    if (write_hook) kiki_cpu_hook_remove(write_hook);
+    if (svc_hook) kiki_cpu_hook_remove(svc_hook);
+    kiki_cpu_destroy(cpu);
+    if (domain) (void)kiki_cpu_domain_destroy(domain);
+    return result;
+}
+
 int main(void)
 {
     int failures = domain_flags();
@@ -443,6 +822,8 @@ int main(void)
     failures |= store_over_translated_code(true);
     failures |= readonly_constant_folding_coherence();
     failures |= shared_address_space_coherence();
+    failures |= fast_dispatch_halt_and_cycles();
+    failures |= precise_abort_get_set_elimination();
     if (failures) {
         fprintf(stderr, "ANNOUNCED CODE WRITES FAIL\n");
         return 1;

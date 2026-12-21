@@ -43,13 +43,13 @@ struct Machine {
     }
 
     // Slots belong to the provider. The core only lends opaque leases to the caller.
-    virtual int32_t enable_gpu(const kiki_host_gpu_request &, uint32_t &, kiki_host_gpu_frame &) noexcept {
+    virtual int32_t enable_gpu(uint32_t, const kiki_host_gpu_request &, uint32_t &, kiki_host_gpu_frame &) noexcept {
         return KIKI_HOST_UNSUPPORTED;
     }
-    virtual int32_t acquire_gpu(uint64_t, uint32_t, uint32_t &, kiki_host_gpu_frame &) noexcept {
+    virtual int32_t acquire_gpu(uint32_t, uint64_t, uint32_t, uint32_t &, kiki_host_gpu_frame &) noexcept {
         return KIKI_HOST_UNSUPPORTED;
     }
-    virtual int32_t disable_gpu() noexcept { return KIKI_HOST_UNSUPPORTED; }
+    virtual int32_t disable_gpu(uint32_t) noexcept { return KIKI_HOST_UNSUPPORTED; }
 };
 
 int32_t open_machine(const kiki_host_profile &, const kiki_host_options &,

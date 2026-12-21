@@ -281,9 +281,17 @@ static int verify_case(
 			uintptr_t res = 0;
 			uint32_t rel_mask = pending_release_mask;
 			pending_release_mask = 0u;
-			if (!kiki_display_d3d11_acquire_frame(
-			        shared, last_seq, rel_mask, &slot, &seq, &pres_us, &res, &gen) ||
-			    seq <= last_seq || res == 0u || gen != 1u) {
+			int acquired = 0;
+			for (int attempt = 0; attempt < 400; ++attempt) {
+				if (kiki_display_d3d11_acquire_frame(
+				        shared, last_seq, rel_mask, &slot, &seq, &pres_us, &res, &gen)) {
+					acquired = 1;
+					break;
+				}
+				rel_mask = 0u;
+				Sleep(2);
+			}
+			if (!acquired || seq <= last_seq || res == 0u || gen != 1u) {
 				fprintf(stderr, "[%s] acquire frame %d failed\n", label, f);
 				goto fail;
 			}
@@ -1034,6 +1042,277 @@ cleanup:
 	return rc;
 }
 
+static int g_secondary_cpu_frames = 0;
+static uint8_t g_secondary_last_r = 0;
+
+static void secondary_cpu_publish_cb(
+	void *user, const uint8_t *pixels, uint32_t width, uint32_t height,
+	size_t byte_count, uint64_t presented_us)
+{
+	(void)user;
+	(void)presented_us;
+	if (width == 16u && height == 16u && byte_count == 16u * 16u * 4u) {
+		g_secondary_cpu_frames++;
+		g_secondary_last_r = pixels[0];
+	}
+}
+
+static int verify_dual_display_d3d11_and_fallback(void)
+{
+	const uint32_t W0 = 32u, H0 = 32u;
+	const uint32_t W1 = 16u, H1 = 16u;
+	kiki_gl_renderer_config_t cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.width = W0;
+	cfg.height = H0;
+	cfg.secondary_width = W1;
+	cfg.secondary_height = H1;
+	cfg.capture_every_n_presents = 1u;
+	cfg.present_rotate_180 = 1u; /* Primary rotates 180; secondary must NOT rotate. */
+	cfg.capture_rgba32_bottom_left = 1u;
+	cfg.publish_secondary_rgb24 = secondary_cpu_publish_cb;
+
+	kiki_gl_renderer_t *renderer = NULL;
+	if (kiki_gl_renderer_create(&cfg, &renderer) != 0 ||
+	    kiki_gl_renderer_start(renderer) != 0) {
+		fprintf(stderr, "[dual_display] renderer start failed\n");
+		kiki_gl_renderer_destroy(renderer);
+		return 1;
+	}
+
+	void *angle_dev = kiki_gl_renderer_get_d3d11_device(renderer);
+	if (!angle_dev) {
+		printf("[dual_display] SKIP: ANGLE D3D11 device unavailable\n");
+		kiki_gl_renderer_destroy(renderer);
+		return 0;
+	}
+
+	ID3D11Device *consumer_dev = nullptr;
+	ID3D11DeviceContext *consumer_ctx = nullptr;
+	D3D_FEATURE_LEVEL fl;
+	if (FAILED(D3D11CreateDevice(
+	        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+	        D3D11_SDK_VERSION, &consumer_dev, &fl, &consumer_ctx)) ||
+	    !consumer_dev || !consumer_ctx) {
+		kiki_display_d3d11_release_device(angle_dev);
+		kiki_gl_renderer_destroy(renderer);
+		return 1;
+	}
+
+	int rc = 1;
+	kiki_display_d3d11_t *shared0 = kiki_display_d3d11_create(
+		angle_dev, W0, H0, 2u /* D3D11_SRV */, 0u,
+		reinterpret_cast<uintptr_t>(consumer_dev), 1u);
+	kiki_display_d3d11_t *shared1 = kiki_display_d3d11_create(
+		angle_dev, W1, H1, 2u /* D3D11_SRV */, 0u,
+		reinterpret_cast<uintptr_t>(consumer_dev), 2u);
+	kiki_display_d3d11_release_device(angle_dev);
+	if (!shared0 || !shared1) {
+		fprintf(stderr, "[dual_display] create failed\n");
+		goto cleanup;
+	}
+	if (kiki_gl_renderer_set_display_shared_for_index(renderer, 0u, shared0) != 0 ||
+	    kiki_gl_renderer_set_display_shared_for_index(renderer, 1u, shared1) != 0) {
+		fprintf(stderr, "[dual_display] attach failed\n");
+		goto cleanup;
+	}
+
+	/* Submit a secondary (16x16 projector) present and a primary (32x32) present.
+	 * Secondary top (y=8..15) is R=220, bottom (y=0..7) is R=40. With top-left
+	 * origin and NO rot180, Display 1 row0 must be 220 and rowH-1 must be 40.
+	 * Primary top (y=16..31) is R=210, bottom (y=0..15) is R=100. With top-left
+	 * origin AND rot180, Display 0 row0 must be 100 and rowH-1 must be 210. */
+	{
+		uint8_t cmd_buf[1024];
+		size_t off = 0;
+		struct gl_payload_enable cap = { 0x0C11u /* GL_SCISSOR_TEST */ };
+		struct gl_payload_clear clr = { 0x00004000u };
+		append_cmd(cmd_buf, &off, GL_OP_GL_ENABLE, 0, &cap, sizeof(cap));
+		struct gl_payload_viewport s1b = { 0, 0, (int32_t)W1, (int32_t)(H1 / 2u) };
+		struct gl_payload_clear_color c1b = { 40.0f / 255.0f, 10.0f / 255.0f, 10.0f / 255.0f, 0.0f };
+		append_cmd(cmd_buf, &off, GL_OP_GL_SCISSOR, 0, &s1b, sizeof(s1b));
+		append_cmd(cmd_buf, &off, GL_OP_GL_CLEAR_COLOR, 0, &c1b, sizeof(c1b));
+		append_cmd(cmd_buf, &off, GL_OP_GL_CLEAR, 0, &clr, sizeof(clr));
+		struct gl_payload_viewport s1t = { 0, (int32_t)(H1 / 2u), (int32_t)W1, (int32_t)(H1 / 2u) };
+		struct gl_payload_clear_color c1t = { 220.0f / 255.0f, 10.0f / 255.0f, 10.0f / 255.0f, 0.0f };
+		append_cmd(cmd_buf, &off, GL_OP_GL_SCISSOR, 0, &s1t, sizeof(s1t));
+		append_cmd(cmd_buf, &off, GL_OP_GL_CLEAR_COLOR, 0, &c1t, sizeof(c1t));
+		append_cmd(cmd_buf, &off, GL_OP_GL_CLEAR, 0, &clr, sizeof(clr));
+		append_cmd(cmd_buf, &off, GL_OP_GL_DISABLE, 0, &cap, sizeof(cap));
+		struct gl_payload_present p1 = {};
+		p1.width = (int32_t)W1;
+		p1.height = (int32_t)H1;
+		p1.flags = GL_PRESENT_FLAG_NO_YFLIP | GL_PRESENT_FLAG_PROJECTOR;
+		append_cmd(cmd_buf, &off, GL_OP_GL_PRESENT, 0, &p1, sizeof(p1));
+
+		append_cmd(cmd_buf, &off, GL_OP_GL_ENABLE, 0, &cap, sizeof(cap));
+		struct gl_payload_viewport s0b = { 0, 0, (int32_t)W0, (int32_t)(H0 / 2u) };
+		struct gl_payload_clear_color c0b = { 100.0f / 255.0f, 20.0f / 255.0f, 30.0f / 255.0f, 0.0f };
+		append_cmd(cmd_buf, &off, GL_OP_GL_SCISSOR, 0, &s0b, sizeof(s0b));
+		append_cmd(cmd_buf, &off, GL_OP_GL_CLEAR_COLOR, 0, &c0b, sizeof(c0b));
+		append_cmd(cmd_buf, &off, GL_OP_GL_CLEAR, 0, &clr, sizeof(clr));
+		struct gl_payload_viewport s0t = { 0, (int32_t)(H0 / 2u), (int32_t)W0, (int32_t)(H0 / 2u) };
+		struct gl_payload_clear_color c0t = { 210.0f / 255.0f, 20.0f / 255.0f, 30.0f / 255.0f, 0.0f };
+		append_cmd(cmd_buf, &off, GL_OP_GL_SCISSOR, 0, &s0t, sizeof(s0t));
+		append_cmd(cmd_buf, &off, GL_OP_GL_CLEAR_COLOR, 0, &c0t, sizeof(c0t));
+		append_cmd(cmd_buf, &off, GL_OP_GL_CLEAR, 0, &clr, sizeof(clr));
+		append_cmd(cmd_buf, &off, GL_OP_GL_DISABLE, 0, &cap, sizeof(cap));
+		struct gl_payload_present p0 = {};
+		p0.width = (int32_t)W0;
+		p0.height = (int32_t)H0;
+		p0.flags = GL_PRESENT_FLAG_NO_YFLIP;
+		append_cmd(cmd_buf, &off, GL_OP_GL_PRESENT, 0, &p0, sizeof(p0));
+
+		uint8_t *reply = NULL;
+		size_t reply_bytes = 0;
+		if (kiki_gl_renderer_submit(renderer, cmd_buf, off, &reply, &reply_bytes) != 0) {
+			free(reply);
+			goto cleanup;
+		}
+		free(reply);
+
+		uint32_t slot0 = 0, slot1 = 0;
+		uint64_t seq0 = 0, seq1 = 0, us0 = 0, us1 = 0, gen0 = 0, gen1 = 0;
+		uintptr_t res0 = 0, res1 = 0;
+		int acq0 = 0, acq1 = 0;
+		uint32_t rel0 = 1u << 0, rel1 = 1u << 0;
+		for (int attempt = 0; attempt < 400 && (!acq0 || !acq1); ++attempt) {
+			if (!acq0 && kiki_display_d3d11_acquire_frame(
+			        shared0, 0, rel0, &slot0, &seq0, &us0, &res0, &gen0))
+				acq0 = 1;
+			rel0 = 0u;
+			if (!acq1 && kiki_display_d3d11_acquire_frame(
+			        shared1, 0, rel1, &slot1, &seq1, &us1, &res1, &gen1))
+				acq1 = 1;
+			rel1 = 0u;
+			if (!acq0 || !acq1)
+				Sleep(2);
+		}
+		if (!acq0 || !acq1) {
+			fprintf(stderr, "[dual_display] acquire failed (acq0=%d acq1=%d)\n", acq0, acq1);
+			goto cleanup;
+		}
+		uint8_t top0[4] = {}, bot0[4] = {}, top1[4] = {}, bot1[4] = {};
+		if (read_srv_top_bottom(consumer_dev, consumer_ctx,
+		        reinterpret_cast<ID3D11ShaderResourceView *>(res0), W0, H0, top0, bot0) != 0 ||
+		    read_srv_top_bottom(consumer_dev, consumer_ctx,
+		        reinterpret_cast<ID3D11ShaderResourceView *>(res1), W1, H1, top1, bot1) != 0) {
+			fprintf(stderr, "[dual_display] readback failed\n");
+			goto cleanup;
+		}
+		if (top0[0] != 100u || bot0[0] != 210u || top0[3] != 255u ||
+		    top1[0] != 220u || bot1[0] != 40u || top1[3] != 255u) {
+			fprintf(stderr, "[dual_display] pixel mismatch d0=(%u,%u) d1=(%u,%u)\n",
+			        top0[0], bot0[0], top1[0], bot1[0]);
+			goto cleanup;
+		}
+
+		/* Detach Display 1 ONLY and verify Display 0 keeps working while
+		 * Display 1 falls back cleanly to async 3-slot PBO CPU capture. */
+		if (kiki_gl_renderer_set_display_shared_for_index(renderer, 1u, NULL) != 0) {
+			fprintf(stderr, "[dual_display] detach display 1 failed\n");
+			goto cleanup;
+		}
+		g_secondary_cpu_frames = 0;
+		for (int i = 0; i < 6; ++i) {
+			reply = NULL;
+			if (kiki_gl_renderer_submit(renderer, cmd_buf, off, &reply, &reply_bytes) != 0) {
+				free(reply);
+				goto cleanup;
+			}
+			free(reply);
+		}
+		kiki_gl_renderer_drain(renderer);
+		uint32_t next_slot0 = 0;
+		uint64_t next_seq0 = 0, next_us0 = 0, next_gen0 = 0;
+		uintptr_t next_res0 = 0;
+		int next_acq0 = 0;
+		uint32_t next_rel0 = 1u << slot0;
+		for (int attempt = 0; attempt < 400; ++attempt) {
+			if (kiki_display_d3d11_acquire_frame(
+			        shared0, seq0, next_rel0, &next_slot0, &next_seq0,
+			        &next_us0, &next_res0, &next_gen0)) {
+				next_acq0 = 1;
+				break;
+			}
+			next_rel0 = 0u;
+			Sleep(2);
+		}
+		if (!next_acq0 || next_seq0 <= seq0) {
+			fprintf(stderr, "[dual_display] display 0 disturbed by display 1 detach\n");
+			goto cleanup;
+		}
+		/* With explicit drain completing pending async PBO captures, ALL 6
+		 * secondary submissions must publish cleanly! */
+		if (g_secondary_cpu_frames != 6) {
+			fprintf(stderr, "[dual_display] secondary async PBO fallback published %d/6 frames after drain\n",
+			        g_secondary_cpu_frames);
+			goto cleanup;
+		}
+
+		/* Isolated secondary update with ZERO subsequent secondary presents
+		 * must still publish promptly via worker idle polling (no drain needed). */
+		{
+			uint8_t iso_buf[256];
+			size_t ioff = 0;
+			struct gl_payload_clear_color ic = { 177.0f / 255.0f, 10.0f / 255.0f, 10.0f / 255.0f, 1.0f };
+			append_cmd(iso_buf, &ioff, GL_OP_GL_CLEAR_COLOR, 0, &ic, sizeof(ic));
+			append_cmd(iso_buf, &ioff, GL_OP_GL_CLEAR, 0, &clr, sizeof(clr));
+			append_cmd(iso_buf, &ioff, GL_OP_GL_PRESENT, 0, &p1, sizeof(p1));
+			g_secondary_last_r = 0;
+			reply = NULL;
+			if (kiki_gl_renderer_submit(renderer, iso_buf, ioff, &reply, &reply_bytes) != 0) {
+				free(reply);
+				goto cleanup;
+			}
+			free(reply);
+			for (int wait = 0; wait < 200 && g_secondary_cpu_frames < 7; ++wait)
+				Sleep(5);
+			if (g_secondary_cpu_frames != 7 || g_secondary_last_r != 177u) {
+				fprintf(stderr, "[dual_display] isolated secondary update stuck: count=%d last_r=%u\n",
+				        g_secondary_cpu_frames, g_secondary_last_r);
+				goto cleanup;
+			}
+
+			/* Discard captures (checkpoint rewind) must drop a held pending PBO
+			 * with zero stale publications. */
+			struct gl_payload_clear_color dc = { 99.0f / 255.0f, 10.0f / 255.0f, 10.0f / 255.0f, 1.0f };
+			ioff = 0;
+			append_cmd(iso_buf, &ioff, GL_OP_GL_CLEAR_COLOR, 0, &dc, sizeof(dc));
+			append_cmd(iso_buf, &ioff, GL_OP_GL_CLEAR, 0, &clr, sizeof(clr));
+			append_cmd(iso_buf, &ioff, GL_OP_GL_PRESENT, 0, &p1, sizeof(p1));
+			int before_discard = g_secondary_cpu_frames;
+			(void)kiki_gl_renderer_test_delay_capture_polls(renderer, 50u);
+			reply = NULL;
+			if (kiki_gl_renderer_submit(renderer, iso_buf, ioff, &reply, &reply_bytes) != 0) {
+				free(reply);
+				goto cleanup;
+			}
+			free(reply);
+			kiki_gl_renderer_discard_captures(renderer);
+			(void)kiki_gl_renderer_test_delay_capture_polls(renderer, 0u);
+			if (g_secondary_cpu_frames != before_discard || g_secondary_last_r == 99u) {
+				fprintf(stderr, "[dual_display] stale pre-rewind frame published after discard (before=%d after=%d last_r=%u)\n",
+				        before_discard, g_secondary_cpu_frames, g_secondary_last_r);
+				goto cleanup;
+			}
+		}
+	}
+
+	printf("[dual_display] PASS (d0+d1 concurrent D3D11 SRV + independent detach + async PBO 6/6 + isolated poll + discard)\n");
+	rc = 0;
+
+cleanup:
+	(void)kiki_gl_renderer_set_display_shared_for_index(renderer, 0u, NULL);
+	(void)kiki_gl_renderer_set_display_shared_for_index(renderer, 1u, NULL);
+	if (shared0) kiki_display_d3d11_release(shared0);
+	if (shared1) kiki_display_d3d11_release(shared1);
+	consumer_ctx->Release();
+	consumer_dev->Release();
+	kiki_gl_renderer_destroy(renderer);
+	return rc;
+}
+
 int main(void)
 {
 	ID3D12Debug *dbg12 = nullptr;
@@ -1081,6 +1360,8 @@ int main(void)
 	if (verify_d3d12_case("d3d12_topleft_srgb_rot180_child", 1, 1, 1, 0, 1, 210u, 100u) != 0)
 		return 1;
 	if (verify_d3d12_sync_semantics() != 0)
+		return 1;
+	if (verify_dual_display_d3d11_and_fallback() != 0)
 		return 1;
 	return 0;
 }

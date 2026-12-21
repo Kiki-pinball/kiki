@@ -254,22 +254,31 @@ kiki_display_d3d11_t *kiki_display_d3d11_create(
 		d->angle_multithread->SetMultithreadProtected(TRUE);
 	}
 
-	if (share_kind == kShareKindD3d12Resource) {
+	/* Create a producer-side ID3D11Fence for completion-gated slot acquisition
+	 * and reuse. Required for D3D12 cross-API sharing and enabled whenever
+	 * ID3D11Device5 + ID3D11DeviceContext4 are supported for D3D11 sharing so
+	 * consumer acquire never returns a frame whose producer blit is in flight. */
+	{
 		ID3D11Device5 *angle_dev5 = nullptr;
-		if (FAILED(d->angle_device->QueryInterface(
-		        __uuidof(ID3D11Device5), (void **)&angle_dev5)) ||
-		    !angle_dev5) {
-			destroy_display_d3d11(d);
-			return nullptr;
+		if (SUCCEEDED(d->angle_device->QueryInterface(
+		        __uuidof(ID3D11Device5), (void **)&angle_dev5)) &&
+		    angle_dev5) {
+			ID3D11Fence *fence = nullptr;
+			ID3D11DeviceContext4 *ctx4 = nullptr;
+			if (SUCCEEDED(angle_dev5->CreateFence(
+			        0u, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence),
+			        (void **)&fence)) && fence &&
+			    SUCCEEDED(d->angle_context->QueryInterface(
+			        __uuidof(ID3D11DeviceContext4), (void **)&ctx4)) && ctx4) {
+				d->producer_fence = fence;
+				d->angle_context4 = ctx4;
+			} else {
+				if (ctx4) ctx4->Release();
+				if (fence) fence->Release();
+			}
+			angle_dev5->Release();
 		}
-		HRESULT fhr = angle_dev5->CreateFence(
-			0u, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence),
-			(void **)&d->producer_fence);
-		angle_dev5->Release();
-		if (FAILED(fhr) || !d->producer_fence ||
-		    FAILED(d->angle_context->QueryInterface(
-		        __uuidof(ID3D11DeviceContext4), (void **)&d->angle_context4)) ||
-		    !d->angle_context4) {
+		if (!d->producer_fence || !d->angle_context4) {
 			destroy_display_d3d11(d);
 			return nullptr;
 		}
@@ -605,6 +614,11 @@ uint32_t kiki_display_d3d11_share_kind(const kiki_display_d3d11_t *shared)
 	return shared ? shared->share_kind : 0u;
 }
 
+int kiki_display_d3d11_has_producer_fence(const kiki_display_d3d11_t *shared)
+{
+	return (shared && shared->producer_fence && shared->angle_context4) ? 1 : 0;
+}
+
 uint32_t kiki_display_d3d11_flags(const kiki_display_d3d11_t *shared)
 {
 	return shared ? shared->flags : 0u;
@@ -754,6 +768,7 @@ uint64_t kiki_display_d3d11_commit_write(kiki_display_d3d11_t *shared, uint32_t 
 uint32_t kiki_display_d3d11_width(const kiki_display_d3d11_t *shared) { (void)shared; return 0u; }
 uint32_t kiki_display_d3d11_height(const kiki_display_d3d11_t *shared) { (void)shared; return 0u; }
 uint32_t kiki_display_d3d11_share_kind(const kiki_display_d3d11_t *shared) { (void)shared; return 0u; }
+int kiki_display_d3d11_has_producer_fence(const kiki_display_d3d11_t *shared) { (void)shared; return 0; }
 uint32_t kiki_display_d3d11_flags(const kiki_display_d3d11_t *shared) { (void)shared; return 0u; }
 uint64_t kiki_display_d3d11_generation(const kiki_display_d3d11_t *shared) { (void)shared; return 0u; }
 uintptr_t kiki_display_d3d11_initial_resource(const kiki_display_d3d11_t *shared) { (void)shared; return 0u; }

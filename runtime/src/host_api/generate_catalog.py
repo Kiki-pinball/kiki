@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 
 constants = {
-    "ABI": 3, "EXTRACTED": 1, "ROM_SET": 2,
+    "ABI": 4, "EXTRACTED": 1, "ROM_SET": 2,
     "OK": 0, "END": 1, "BUSY": 2, "INVALID": -1, "INCOMPATIBLE": -2,
     "NOT_FOUND": -3, "INTERNAL": -4, "UNSUPPORTED": -5, "WRONG_STATE": -6,
     "IO_ERROR": -7, "BUFFER_TOO_SMALL": -8, "FAILED": -9,
@@ -24,6 +24,7 @@ constants = {
     # Launch requires a validated installation and fresh run directory.
     "CAP_PREPARED_GAME": 16384,
     "OPTION_VIDEO_DECODE": 1, "OPTION_RGBA_BOTTOM_LEFT": 2, "OPTION_RECORD_SCORES": 4, "OPTION_ONLINE": 8,
+    "OPTION_SKIP_SECONDARY_DISPLAY": 16,
     "LAMP": 1, "GI": 2, "COIL": 3, "MOTOR": 4,
     "SIGNAL_LINKED": 0, "SIGNAL_V1": 1, "SIGNAL_V2": 2,
     "PHYSICAL": 1, "LOGICAL": 2, "MOTION": 3,
@@ -69,7 +70,7 @@ records = {
     "frame": u32("display role pixel_format origin width height row_bytes bytes") +
              u64("generation sequence presented_us") + u32("flags"),
     "gpu_request": u32("kind flags") + fields("uintptr_t", "device"),
-    "gpu_frame": u32("kind origin width height") + u64("lease generation sequence presented_us")
+    "gpu_frame": u32("display kind origin width height") + u64("lease generation sequence presented_us")
                  + fields("uintptr_t", "resource") + u32("slot slot_count"),
 }
 
@@ -97,11 +98,12 @@ functions = {
     "get_display": session + u32("display") + fields("kiki_host_frame *", "result"),
     "read_frame": session + u32("display") + u64("after_sequence") + buffer
                   + fields("kiki_host_frame *", "result"),
-    "enable_gpu": session + fields("const kiki_host_gpu_request *", "request")
+    "enable_gpu": session + u32("display") + fields("const kiki_host_gpu_request *", "request")
                   + fields("kiki_host_gpu_frame *", "result"),
-    "acquire_gpu": session + u64("after_sequence") + fields("kiki_host_gpu_frame *", "result"),
+    "acquire_gpu": session + u32("display") + u64("after_sequence")
+                   + fields("kiki_host_gpu_frame *", "result"),
     "release_gpu": session + u64("lease"),
-    "disable_gpu": session,
+    "disable_gpu": session + u32("display"),
     "stop": session,
     "destroy": session,
     # Validates an opened session before start (see KIKI_HOST_CAP_PREPARED_GAME).

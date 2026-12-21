@@ -87,7 +87,7 @@ int32_t KIKI_HOST_CALL kiki_host_spike_reload(kiki_host_session *s) {
     if (s->phase != KIKI_HOST_RUNNING || s->machine->state() != KIKI_HOST_STOPPED)
         return KIKI_HOST_WRONG_STATE;
     if (s->borrowed()) return KIKI_HOST_BUSY;
-    auto rc = s->disable();
+    auto rc = s->disable_all();
     if (rc) return rc;
     s->phase = KIKI_HOST_STARTING;
     rc = s->machine->start();
