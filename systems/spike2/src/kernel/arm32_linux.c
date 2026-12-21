@@ -579,6 +579,7 @@ typedef struct arm32_linux_thread {
 	uint64_t last_slice_ns;
 	uint64_t max_slice_ns;
 	uint32_t slice_blocks;
+	int boot_waking;
 } arm32_linux_thread_t;
 
 typedef enum {
@@ -664,6 +665,91 @@ typedef struct {
 	uint32_t tid;
 	arm32_debug_guest_call_frame_t saved_frame;
 } arm32_debug_guest_call_t;
+
+#define ARM32_BOOT_WAIT_BUCKETS 48u
+
+enum {
+	ARM32_BOOT_WAIT_NANOSLEEP = 0,
+	ARM32_BOOT_WAIT_FUTEX_TIMED = 1,
+	ARM32_BOOT_WAIT_FUTEX_INDEF = 2,
+	ARM32_BOOT_WAIT_IO_TIMED = 3,
+	ARM32_BOOT_WAIT_IO_INDEF = 4,
+	ARM32_BOOT_WAIT_TIMER = 5,
+	ARM32_BOOT_WAIT_UART = 6,
+	ARM32_BOOT_WAIT_SPI = 7,
+	ARM32_BOOT_WAIT_GL = 8,
+	ARM32_BOOT_WAIT_VIDEO = 9,
+	ARM32_BOOT_WAIT_HOST_SVC = 10,
+	ARM32_BOOT_WAIT_KIND_COUNT = 11,
+};
+
+typedef struct {
+	uint32_t pc;
+	uint32_t kind;
+	uint64_t count;
+	uint64_t total_ns;
+	uint64_t max_ns;
+} arm32_boot_wait_bucket_t;
+
+typedef struct {
+	int dumped;
+	uint64_t start_ns;
+	uint64_t end_ns;
+	uint64_t last_state_ns;
+	uint32_t bql_waiters;
+	uint32_t waking_waiters;
+	uint32_t finite_waiters;
+	uint32_t external_busy;
+	int audio_pcm_started;
+	uint64_t any_runnable_ns;
+	uint64_t all_blocked_any_ns;
+	uint64_t all_blocked_finite_no_ext_no_audio_ns;
+	uint64_t all_blocked_finite_no_ext_incl_audio_ns;
+	uint64_t all_blocked_ext_busy_ns;
+	uint64_t all_blocked_indef_only_ns;
+	uint64_t first_open_us;
+	uint64_t first_so_open_us;
+	uint64_t first_gl_open_us;
+	uint64_t first_gl_submit_us;
+	uint64_t first_video_write_us;
+	uint64_t first_audio_pcm_us;
+	uint64_t first_nonzero_audio_pcm_us;
+	uint64_t audio_pcm_writes;
+	uint64_t audio_pcm_nonzero_writes;
+	uint64_t last_enotdir_us;
+	uint64_t open_calls;
+	uint64_t open_ns;
+	uint64_t enotdir_count;
+	uint64_t enotdir_resolve_ns;
+	uint64_t enotdir_log_ns;
+	uint64_t enoent_count;
+	uint64_t enoent_ns;
+	uint64_t fill_mapping_count;
+	uint64_t fill_mapping_bytes;
+	uint64_t fill_mapping_zero_ns;
+	uint64_t fill_mapping_read_ns;
+	uint64_t read_calls;
+	uint64_t read_bytes;
+	uint64_t read_ns;
+	uint64_t brk_calls;
+	uint32_t brk_peak;
+	uint64_t mmap_anon_count;
+	uint64_t mmap_anon_bytes;
+	uint64_t mmap_file_count;
+	uint64_t mmap_file_bytes;
+	uint64_t mmap_file_view_count;
+	uint64_t mmap_file_view_bytes;
+	uint64_t stack_mapping_count;
+	uint64_t stack_mapping_bytes;
+	uint64_t agent_defer_count;
+	uint64_t agent_defer_park;
+	uint64_t agent_defer_timeout;
+	atomic_uint_least64_t startup_hook_hits;
+	uint64_t wait_count[ARM32_BOOT_WAIT_KIND_COUNT];
+	uint64_t wait_ns[ARM32_BOOT_WAIT_KIND_COUNT];
+	uint32_t wait_bucket_count;
+	arm32_boot_wait_bucket_t wait_buckets[ARM32_BOOT_WAIT_BUCKETS];
+} arm32_boot_profile_t;
 
 struct arm32_linux_impl {
 	guest_mem_t heap;
@@ -1021,6 +1107,7 @@ struct arm32_linux_impl {
 	uint64_t guest_trace_total;
 	uint64_t guest_trace_point_hits[
 		ARM32_LINUX_GUEST_TRACE_POINT_CAPACITY];
+	arm32_boot_profile_t *boot_profile;
 };
 
 typedef struct {
@@ -1441,10 +1528,338 @@ static void topology_profile_record(
 	impl->topology_profile_started_ns = finished;
 }
 
+static void boot_profile_account_locked(arm32_linux_impl_t *impl, uint64_t now_ns)
+{
+	arm32_boot_profile_t *bp = impl->boot_profile;
+	if (!bp || !bp->start_ns || bp->end_ns)
+		return;
+	if (!bp->last_state_ns) {
+		bp->last_state_ns = now_ns;
+		return;
+	}
+	if (now_ns <= bp->last_state_ns)
+		return;
+	uint64_t dt = now_ns - bp->last_state_ns;
+	bp->last_state_ns = now_ns;
+	if (impl->runnable_threads > 0 || bp->bql_waiters > 0 || bp->waking_waiters > 0) {
+		bp->any_runnable_ns += dt;
+		return;
+	}
+	bp->all_blocked_any_ns += dt;
+	if (bp->external_busy > 0) {
+		bp->all_blocked_ext_busy_ns += dt;
+	} else if (bp->finite_waiters > 0) {
+		bp->all_blocked_finite_no_ext_incl_audio_ns += dt;
+		if (!bp->audio_pcm_started)
+			bp->all_blocked_finite_no_ext_no_audio_ns += dt;
+	} else {
+		bp->all_blocked_indef_only_ns += dt;
+	}
+}
+
+static uint64_t boot_profile_wait_enter(
+	arm32_linux_impl_t *impl, int is_finite, int is_external)
+{
+	arm32_boot_profile_t *bp = impl ? impl->boot_profile : NULL;
+	if (!bp)
+		return 0u;
+	host_mutex_lock(&impl->state_lock);
+	uint64_t now = monotonic_nanoseconds();
+	boot_profile_account_locked(impl, now);
+	if (is_finite) bp->finite_waiters++;
+	if (is_external) bp->external_busy++;
+	host_mutex_unlock(&impl->state_lock);
+	return now;
+}
+
+static void boot_profile_wait_exit(
+	arm32_linux_impl_t *impl, arm32_linux_thread_t *thread,
+	uint32_t kind, uint32_t pc, uint64_t started_ns,
+	int is_finite, int is_external, int mark_waking)
+{
+	arm32_boot_profile_t *bp = impl ? impl->boot_profile : NULL;
+	if (!bp || !started_ns)
+		return;
+	host_mutex_lock(&impl->state_lock);
+	uint64_t now = monotonic_nanoseconds();
+	boot_profile_account_locked(impl, now);
+	if (is_finite && bp->finite_waiters) bp->finite_waiters--;
+	if (is_external && bp->external_busy) bp->external_busy--;
+	if (mark_waking && thread && !thread->boot_waking) {
+		thread->boot_waking = 1;
+		bp->waking_waiters++;
+	}
+	uint64_t elapsed_ns = now >= started_ns ? now - started_ns : 0u;
+	if (kind < ARM32_BOOT_WAIT_KIND_COUNT) {
+		bp->wait_count[kind]++;
+		bp->wait_ns[kind] += elapsed_ns;
+		if (pc) {
+			int found = 0;
+			for (uint32_t i = 0; i < bp->wait_bucket_count; i++) {
+				if (bp->wait_buckets[i].pc == pc &&
+				    bp->wait_buckets[i].kind == kind) {
+					bp->wait_buckets[i].count++;
+					bp->wait_buckets[i].total_ns += elapsed_ns;
+					if (elapsed_ns > bp->wait_buckets[i].max_ns)
+						bp->wait_buckets[i].max_ns = elapsed_ns;
+					found = 1;
+					break;
+				}
+			}
+			if (!found && bp->wait_bucket_count < ARM32_BOOT_WAIT_BUCKETS) {
+				arm32_boot_wait_bucket_t *b =
+					&bp->wait_buckets[bp->wait_bucket_count++];
+				b->pc = pc;
+				b->kind = kind;
+				b->count = 1;
+				b->total_ns = elapsed_ns;
+				b->max_ns = elapsed_ns;
+			}
+		}
+	}
+	host_mutex_unlock(&impl->state_lock);
+}
+
+static void boot_profile_freeze(arm32_linux_impl_t *impl)
+{
+	arm32_boot_profile_t *bp = impl ? impl->boot_profile : NULL;
+	if (!bp)
+		return;
+	host_mutex_lock(&impl->state_lock);
+	if (bp->start_ns && !bp->end_ns) {
+		uint64_t now = monotonic_nanoseconds();
+		boot_profile_account_locked(impl, now);
+		bp->end_ns = now;
+	}
+	host_mutex_unlock(&impl->state_lock);
+}
+
+static void boot_profile_dump(arm32_linux_impl_t *impl)
+{
+	arm32_boot_profile_t *bp = impl->boot_profile;
+	if (!bp || !bp->start_ns || bp->dumped)
+		return;
+	bp->dumped = 1;
+	static const char *const wait_names[ARM32_BOOT_WAIT_KIND_COUNT] = {
+		"nanosleep", "futex_timed", "futex_indef", "io_timed",
+		"io_indef", "timer", "uart", "spi_handoff",
+		"gl_submit", "video_io", "host_svc",
+	};
+	host_mutex_lock(&impl->state_lock);
+	uint64_t end_ns = bp->end_ns ? bp->end_ns : monotonic_nanoseconds();
+	if (!bp->end_ns) {
+		boot_profile_account_locked(impl, end_ns);
+		bp->end_ns = end_ns;
+	}
+	uint64_t wall_us = end_ns >= bp->start_ns
+		? (end_ns - bp->start_ns) / UINT64_C(1000) : 0u;
+	uint64_t brk_peak_bytes = bp->brk_peak > impl->brk_base
+		? (uint64_t)(bp->brk_peak - impl->brk_base) : 0u;
+	uint64_t hook_hits = atomic_load_explicit(
+		&bp->startup_hook_hits, memory_order_relaxed);
+	uint64_t spi_count = bp->wait_count[ARM32_BOOT_WAIT_SPI];
+	uint64_t spi_ns = bp->wait_ns[ARM32_BOOT_WAIT_SPI];
+	fprintf(stderr,
+	        "[boot-profile-occ] wall_ms=%.2f runnable_ms=%.2f all_blocked_ms=%.2f "
+	        "idle_finite_pre_audio_ms=%.2f idle_finite_incl_audio_ms=%.2f "
+	        "blocked_ext_ms=%.2f blocked_indef_only_ms=%.2f "
+	        "threads_hw_run=%u threads_hw_wait=%u\n",
+	        (double)wall_us / 1000.0,
+	        (double)bp->any_runnable_ns / 1e6,
+	        (double)bp->all_blocked_any_ns / 1e6,
+	        (double)bp->all_blocked_finite_no_ext_no_audio_ns / 1e6,
+	        (double)bp->all_blocked_finite_no_ext_incl_audio_ns / 1e6,
+	        (double)bp->all_blocked_ext_busy_ns / 1e6,
+	        (double)bp->all_blocked_indef_only_ns / 1e6,
+	        impl->runnable_high_water,
+	        impl->waiting_high_water);
+	(void)kiki_run_log_printf("boot_profile.log",
+	        "[boot-profile-occ] wall_ms=%.2f runnable_ms=%.2f all_blocked_ms=%.2f "
+	        "idle_finite_pre_audio_ms=%.2f idle_finite_incl_audio_ms=%.2f "
+	        "blocked_ext_ms=%.2f blocked_indef_only_ms=%.2f "
+	        "threads_hw_run=%u threads_hw_wait=%u\n",
+	        (double)wall_us / 1000.0,
+	        (double)bp->any_runnable_ns / 1e6,
+	        (double)bp->all_blocked_any_ns / 1e6,
+	        (double)bp->all_blocked_finite_no_ext_no_audio_ns / 1e6,
+	        (double)bp->all_blocked_finite_no_ext_incl_audio_ns / 1e6,
+	        (double)bp->all_blocked_ext_busy_ns / 1e6,
+	        (double)bp->all_blocked_indef_only_ns / 1e6,
+	        impl->runnable_high_water,
+	        impl->waiting_high_water);
+	(void)kiki_run_log_printf("boot_profile.log",
+	        "[boot-profile-milestones] first_open_ms=%.2f first_so_ms=%.2f "
+	        "first_gl_open_ms=%.2f first_gl_submit_ms=%.2f "
+	        "first_video_ms=%.2f first_audio_pcm_ms=%.2f first_nz_audio_ms=%.2f "
+	        "audio_writes=%llu(nz=%llu) last_enotdir_ms=%.2f\n",
+	        (double)bp->first_open_us / 1000.0,
+	        (double)bp->first_so_open_us / 1000.0,
+	        (double)bp->first_gl_open_us / 1000.0,
+	        (double)bp->first_gl_submit_us / 1000.0,
+	        (double)bp->first_video_write_us / 1000.0,
+	        (double)bp->first_audio_pcm_us / 1000.0,
+	        (double)bp->first_nonzero_audio_pcm_us / 1000.0,
+	        (unsigned long long)bp->audio_pcm_writes,
+	        (unsigned long long)bp->audio_pcm_nonzero_writes,
+	        (double)bp->last_enotdir_us / 1000.0);
+	(void)kiki_run_log_printf("boot_profile.log",
+	        "[boot-profile-io] open_calls=%llu open_ms=%.2f "
+	        "enotdir_count=%llu enotdir_resolve_ms=%.2f enotdir_log_ms=%.2f "
+	        "enoent_count=%llu enoent_ms=%.2f "
+	        "fill_maps=%llu fill_mb=%.2f fill_zero_ms=%.2f fill_read_ms=%.2f "
+	        "read_calls=%llu read_mb=%.2f read_ms=%.2f\n",
+	        (unsigned long long)bp->open_calls,
+	        (double)bp->open_ns / 1e6,
+	        (unsigned long long)bp->enotdir_count,
+	        (double)bp->enotdir_resolve_ns / 1e6,
+	        (double)bp->enotdir_log_ns / 1e6,
+	        (unsigned long long)bp->enoent_count,
+	        (double)bp->enoent_ns / 1e6,
+	        (unsigned long long)bp->fill_mapping_count,
+	        (double)bp->fill_mapping_bytes / (1024.0 * 1024.0),
+	        (double)bp->fill_mapping_zero_ns / 1e6,
+	        (double)bp->fill_mapping_read_ns / 1e6,
+	        (unsigned long long)bp->read_calls,
+	        (double)bp->read_bytes / (1024.0 * 1024.0),
+	        (double)bp->read_ns / 1e6);
+	(void)kiki_run_log_printf("boot_profile.log",
+	        "[boot-profile-mem] brk_calls=%llu brk_peak_mb=%.2f "
+	        "mmap_anon=%llu(%.2fMB) mmap_file=%llu(%.2fMB) mmap_view=%llu(%.2fMB) "
+	        "stacks=%llu(%.2fMB) spi_handoffs=%llu(%.2fms) "
+	        "agent_defers=%llu(park=%llu,to=%llu) startup_hooks=%llu\n",
+	        (unsigned long long)bp->brk_calls,
+	        (double)brk_peak_bytes / (1024.0 * 1024.0),
+	        (unsigned long long)bp->mmap_anon_count,
+	        (double)bp->mmap_anon_bytes / (1024.0 * 1024.0),
+	        (unsigned long long)bp->mmap_file_count,
+	        (double)bp->mmap_file_bytes / (1024.0 * 1024.0),
+	        (unsigned long long)bp->mmap_file_view_count,
+	        (double)bp->mmap_file_view_bytes / (1024.0 * 1024.0),
+	        (unsigned long long)bp->stack_mapping_count,
+	        (double)bp->stack_mapping_bytes / (1024.0 * 1024.0),
+	        (unsigned long long)spi_count,
+	        (double)spi_ns / 1e6,
+	        (unsigned long long)bp->agent_defer_count,
+	        (unsigned long long)bp->agent_defer_park,
+	        (unsigned long long)bp->agent_defer_timeout,
+	        (unsigned long long)hook_hits);
+	for (uint32_t k = 0; k < ARM32_BOOT_WAIT_KIND_COUNT; k++) {
+		if (!bp->wait_count[k])
+			continue;
+		(void)kiki_run_log_printf("boot_profile.log",
+		        "[boot-profile-wait] kind=%s count=%llu total_ms=%.2f\n",
+		        wait_names[k],
+		        (unsigned long long)bp->wait_count[k],
+		        (double)bp->wait_ns[k] / 1e6);
+	}
+	for (uint32_t i = 0; i < bp->wait_bucket_count; i++) {
+		const arm32_boot_wait_bucket_t *b = &bp->wait_buckets[i];
+		if (b->total_ns < UINT64_C(5000000))
+			continue;
+		(void)kiki_run_log_printf("boot_profile.log",
+		        "[boot-profile-pc] kind=%s pc=0x%08x count=%llu total_ms=%.2f max_ms=%.2f\n",
+		        wait_names[b->kind], b->pc,
+		        (unsigned long long)b->count,
+		        (double)b->total_ns / 1e6,
+		        (double)b->max_ns / 1e6);
+	}
+	fflush(stderr);
+	fprintf(stderr,
+	        "[boot-profile-milestones] first_open_ms=%.2f first_so_ms=%.2f "
+	        "first_gl_open_ms=%.2f first_gl_submit_ms=%.2f "
+	        "first_video_ms=%.2f first_audio_pcm_ms=%.2f last_enotdir_ms=%.2f\n",
+	        (double)bp->first_open_us / 1000.0,
+	        (double)bp->first_so_open_us / 1000.0,
+	        (double)bp->first_gl_open_us / 1000.0,
+	        (double)bp->first_gl_submit_us / 1000.0,
+	        (double)bp->first_video_write_us / 1000.0,
+	        (double)bp->first_audio_pcm_us / 1000.0,
+	        (double)bp->last_enotdir_us / 1000.0);
+	fprintf(stderr,
+	        "[boot-profile-io] open_calls=%llu open_ms=%.2f "
+	        "enotdir_count=%llu enotdir_resolve_ms=%.2f enotdir_log_ms=%.2f "
+	        "enoent_count=%llu enoent_ms=%.2f "
+	        "fill_maps=%llu fill_mb=%.2f fill_zero_ms=%.2f fill_read_ms=%.2f "
+	        "read_calls=%llu read_mb=%.2f read_ms=%.2f\n",
+	        (unsigned long long)bp->open_calls,
+	        (double)bp->open_ns / 1e6,
+	        (unsigned long long)bp->enotdir_count,
+	        (double)bp->enotdir_resolve_ns / 1e6,
+	        (double)bp->enotdir_log_ns / 1e6,
+	        (unsigned long long)bp->enoent_count,
+	        (double)bp->enoent_ns / 1e6,
+	        (unsigned long long)bp->fill_mapping_count,
+	        (double)bp->fill_mapping_bytes / (1024.0 * 1024.0),
+	        (double)bp->fill_mapping_zero_ns / 1e6,
+	        (double)bp->fill_mapping_read_ns / 1e6,
+	        (unsigned long long)bp->read_calls,
+	        (double)bp->read_bytes / (1024.0 * 1024.0),
+	        (double)bp->read_ns / 1e6);
+	fprintf(stderr,
+	        "[boot-profile-mem] brk_calls=%llu brk_peak_mb=%.2f "
+	        "mmap_anon=%llu(%.2fMB) mmap_file=%llu(%.2fMB) mmap_view=%llu(%.2fMB) "
+	        "stacks=%llu(%.2fMB) spi_handoffs=%llu(%.2fms) "
+	        "agent_defers=%llu(park=%llu,to=%llu) startup_hooks=%llu\n",
+	        (unsigned long long)bp->brk_calls,
+	        (double)brk_peak_bytes / (1024.0 * 1024.0),
+	        (unsigned long long)bp->mmap_anon_count,
+	        (double)bp->mmap_anon_bytes / (1024.0 * 1024.0),
+	        (unsigned long long)bp->mmap_file_count,
+	        (double)bp->mmap_file_bytes / (1024.0 * 1024.0),
+	        (unsigned long long)bp->mmap_file_view_count,
+	        (double)bp->mmap_file_view_bytes / (1024.0 * 1024.0),
+	        (unsigned long long)bp->stack_mapping_count,
+	        (double)bp->stack_mapping_bytes / (1024.0 * 1024.0),
+	        (unsigned long long)spi_count,
+	        (double)spi_ns / 1e6,
+	        (unsigned long long)bp->agent_defer_count,
+	        (unsigned long long)bp->agent_defer_park,
+	        (unsigned long long)bp->agent_defer_timeout,
+	        (unsigned long long)hook_hits);
+	for (uint32_t k = 0; k < ARM32_BOOT_WAIT_KIND_COUNT; k++) {
+		if (!bp->wait_count[k])
+			continue;
+		fprintf(stderr, "[boot-profile-wait] kind=%s count=%llu total_ms=%.2f\n",
+		        wait_names[k],
+		        (unsigned long long)bp->wait_count[k],
+		        (double)bp->wait_ns[k] / 1e6);
+	}
+	for (uint32_t i = 0; i < bp->wait_bucket_count; i++) {
+		const arm32_boot_wait_bucket_t *b = &bp->wait_buckets[i];
+		if (b->total_ns < UINT64_C(5000000))
+			continue;
+		fprintf(stderr,
+		        "[boot-profile-pc] kind=%s pc=0x%08x count=%llu total_ms=%.2f max_ms=%.2f\n",
+		        wait_names[b->kind], b->pc,
+		        (unsigned long long)b->count,
+		        (double)b->total_ns / 1e6,
+		        (double)b->max_ns / 1e6);
+	}
+	fflush(stderr);
+	host_mutex_unlock(&impl->state_lock);
+}
+
 static void set_thread_state_locked(
 	arm32_linux_thread_t *thread, uint32_t state, uint32_t wait_reason)
 {
 	arm32_linux_impl_t *impl = thread->process;
+	if (impl->boot_profile) {
+		arm32_boot_profile_t *bp = impl->boot_profile;
+		boot_profile_account_locked(impl, monotonic_nanoseconds());
+		if (thread->boot_waking &&
+		    (state != ARM32_LINUX_THREAD_WAITING ||
+		     wait_reason == ARM32_LINUX_THREAD_WAIT_BQL)) {
+			thread->boot_waking = 0;
+			if (bp->waking_waiters) bp->waking_waiters--;
+		}
+		if (thread->diagnostic_state == ARM32_LINUX_THREAD_WAITING &&
+		    thread->diagnostic_wait_reason == ARM32_LINUX_THREAD_WAIT_BQL &&
+		    bp->bql_waiters)
+			bp->bql_waiters--;
+		if (state == ARM32_LINUX_THREAD_WAITING &&
+		    wait_reason == ARM32_LINUX_THREAD_WAIT_BQL)
+			bp->bql_waiters++;
+	}
 	if (thread->diagnostic_state != state) {
 		switch (thread->diagnostic_state) {
 		case ARM32_LINUX_THREAD_RUNNABLE:
@@ -1715,6 +2130,13 @@ static int wait_for_io_event(
 		? &sleeping_thread->io_cond : &impl->io_ready_cond;
 	arm32_io_waiter_t waiter = {wait_mask, 0, wait_cond, NULL};
 	host_mutex_lock(&impl->state_lock);
+	uint64_t bp_wait_start = 0;
+	if (impl->boot_profile) {
+		bp_wait_start = monotonic_nanoseconds();
+		boot_profile_account_locked(impl, bp_wait_start);
+		if (has_deadline)
+			impl->boot_profile->finite_waiters++;
+	}
 	if (sleeping_thread)
 		set_thread_state_locked(
 			sleeping_thread, ARM32_LINUX_THREAD_WAITING, wait_reason);
@@ -1753,6 +2175,40 @@ static int wait_for_io_event(
 	}
 	impl->io_waiter_mask = new_mask;
 	impl->io_waiters--;
+	if (bp_wait_start) {
+		arm32_boot_profile_t *bp = impl->boot_profile;
+		uint64_t bp_wait_end = monotonic_nanoseconds();
+		boot_profile_account_locked(impl, bp_wait_end);
+		if (has_deadline && bp->finite_waiters)
+			bp->finite_waiters--;
+		if (sleeping_thread && !sleeping_thread->boot_waking) {
+			sleeping_thread->boot_waking = 1;
+			bp->waking_waiters++;
+		}
+		uint32_t kind = has_deadline ? ARM32_BOOT_WAIT_IO_TIMED : ARM32_BOOT_WAIT_IO_INDEF;
+		uint32_t pc = sleeping_thread ? sleeping_thread->current_pc : 0u;
+		uint64_t elapsed_ns = bp_wait_end >= bp_wait_start ? bp_wait_end - bp_wait_start : 0u;
+		bp->wait_count[kind]++;
+		bp->wait_ns[kind] += elapsed_ns;
+		if (pc) {
+			int found = 0;
+			for (uint32_t i = 0; i < bp->wait_bucket_count; i++) {
+				if (bp->wait_buckets[i].pc == pc && bp->wait_buckets[i].kind == kind) {
+					bp->wait_buckets[i].count++;
+					bp->wait_buckets[i].total_ns += elapsed_ns;
+					if (elapsed_ns > bp->wait_buckets[i].max_ns)
+						bp->wait_buckets[i].max_ns = elapsed_ns;
+					found = 1;
+					break;
+				}
+			}
+			if (!found && bp->wait_bucket_count < ARM32_BOOT_WAIT_BUCKETS) {
+				arm32_boot_wait_bucket_t *b = &bp->wait_buckets[bp->wait_bucket_count++];
+				b->pc = pc; b->kind = kind; b->count = 1;
+				b->total_ns = elapsed_ns; b->max_ns = elapsed_ns;
+			}
+		}
+	}
 	host_mutex_unlock(&impl->state_lock);
 	lock_guest_execution(impl, sleeping_thread);
 	impl->dispatch_cpu = sleeping_cpu;
@@ -3089,6 +3545,11 @@ static int32_t sys_brk(arm32_linux_impl_t *impl, uint32_t requested)
 		}
 	}
 	impl->brk_current = requested;
+	if (impl->boot_profile) {
+		impl->boot_profile->brk_calls++;
+		if (requested > impl->boot_profile->brk_peak)
+			impl->boot_profile->brk_peak = requested;
+	}
 	return (int32_t)requested;
 }
 
@@ -3549,11 +4010,27 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 {
 	char host[ARM32_LINUX_PATH_MAX];
 	host_metadata_t metadata;
+	uint64_t bp_open_start = impl->boot_profile
+		? monotonic_nanoseconds() : 0u;
+	if (bp_open_start) {
+		impl->boot_profile->open_calls++;
+		if (!impl->boot_profile->first_open_us && impl->boot_profile->start_ns)
+			impl->boot_profile->first_open_us =
+				(bp_open_start - impl->boot_profile->start_ns) / UINT64_C(1000);
+		if (!impl->boot_profile->first_so_open_us && impl->boot_profile->start_ns &&
+		    strstr(guest, ".so") != NULL)
+			impl->boot_profile->first_so_open_us =
+				(bp_open_start - impl->boot_profile->start_ns) / UINT64_C(1000);
+	}
 	int fd = allocate_fd(impl);
 	if (fd < 0)
 		return -L_EMFILE;
 	int type = synthetic_path_type(impl, guest);
 	if (type != FD_UNUSED) {
+		if (bp_open_start && type == FD_KIKI_GL &&
+		    !impl->boot_profile->first_gl_open_us && impl->boot_profile->start_ns)
+			impl->boot_profile->first_gl_open_us =
+				(bp_open_start - impl->boot_profile->start_ns) / UINT64_C(1000);
 		impl->fds[fd].type = type;
 		impl->fds[fd].flags = flags & ~ARM32_O_CLOEXEC;
 		impl->fds[fd].descriptor_flags =
@@ -3657,6 +4134,7 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 		return log_open_failure(
 			guest, raw, flags, "EROFS(read-only-fs)", -L_EROFS);
 	}
+	uint64_t bp_resolve_start = bp_open_start ? monotonic_nanoseconds() : 0u;
 	int exists;
 	enum host_fs_origin origin = HOST_FS_NONE;
 	if (writable) {
@@ -3676,6 +4154,7 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 		exists = resolve_existing(
 			impl, guest, host, sizeof(host), &metadata, &origin) == 0;
 	}
+	uint64_t bp_resolve_end = bp_resolve_start ? monotonic_nanoseconds() : 0u;
 	if (!exists) {
 		if (!(flags & 0100u)) { /* O_CREAT */
 			host_mutex_lock(&impl->state_lock);
@@ -3685,8 +4164,15 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 			if (fs_trace_enabled())
 				fprintf(stderr, "[arm32-fs] open raw=%s guest=%s flags=0x%x -> -ENOENT cwd=%s\n",
 				        raw, guest, flags, impl->vfs.cwd);
-			return log_open_failure(
+			int32_t rc = log_open_failure(
 				guest, raw, flags, "ENOENT(readonly)", -L_ENOENT);
+			if (bp_open_start) {
+				uint64_t now = monotonic_nanoseconds();
+				impl->boot_profile->enoent_count++;
+				impl->boot_profile->enoent_ns += now - bp_open_start;
+				impl->boot_profile->open_ns += now - bp_open_start;
+			}
+			return rc;
 		}
 	} else if (metadata.is_directory) {
 		if (writable)
@@ -3715,9 +4201,23 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 			        (unsigned long long)directory->count);
 		return fd;
 	}
-	if (flags & ARM32_O_DIRECTORY)
-		return log_open_failure(
+	if (flags & ARM32_O_DIRECTORY) {
+		uint64_t bp_log_start = bp_open_start ? monotonic_nanoseconds() : 0u;
+		int32_t rc = log_open_failure(
 			guest, raw, flags, "ENOTDIR(O_DIRECTORY)", -L_ENOTDIR);
+		if (bp_open_start) {
+			uint64_t now = monotonic_nanoseconds();
+			impl->boot_profile->enotdir_count++;
+			impl->boot_profile->enotdir_resolve_ns +=
+				bp_resolve_end >= bp_resolve_start ? bp_resolve_end - bp_resolve_start : 0u;
+			impl->boot_profile->enotdir_log_ns += now - bp_log_start;
+			impl->boot_profile->open_ns += now - bp_open_start;
+			if (impl->boot_profile->start_ns)
+				impl->boot_profile->last_enotdir_us =
+					(now - impl->boot_profile->start_ns) / UINT64_C(1000);
+		}
+		return rc;
+	}
 	int nv_regular = is_nv_regular_path(guest);
 	if (exists && nv_regular && (flags & 0100u) && access_mode != 0 &&
 	    (metadata.mode & 0222u) == 0) {
@@ -3818,6 +4318,8 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 		fprintf(stderr, "[arm32-fs] open raw=%s guest=%s host=%s flags=0x%x -> fd=%d size=%llu\n",
 		        raw, guest, host, flags, fd,
 		        (unsigned long long)(exists ? metadata.size : 0));
+	if (bp_open_start)
+		impl->boot_profile->open_ns += monotonic_nanoseconds() - bp_open_start;
 	return fd;
 }
 
@@ -4134,6 +4636,7 @@ static int32_t wait_for_uart_input(
 		arm32_linux_thread_t *sleeping_thread = impl->dispatch_thread;
 		/* Preserve BQL -> uart_lock ordering. cond wait atomically releases the
 		 * device lock, allowing another guest thread to enqueue a response. */
+		uint64_t bp_uart_start = boot_profile_wait_enter(impl, deadline != 0, 0);
 		thread_begin_explicit_wait(
 			sleeping_thread, ARM32_LINUX_THREAD_WAIT_UART);
 		host_mutex_unlock(&impl->bql);
@@ -4149,6 +4652,10 @@ static int32_t wait_for_uart_input(
 		}
 		impl->uart_waiters--;
 		host_mutex_unlock(&impl->uart_lock);
+		if (bp_uart_start)
+			boot_profile_wait_exit(impl, sleeping_thread, ARM32_BOOT_WAIT_UART,
+				sleeping_thread ? sleeping_thread->current_pc : 0u,
+				bp_uart_start, deadline != 0, 0, 1);
 		reacquire_guest_execution_after_explicit_wait(
 			impl, sleeping_thread, sleeping_cpu);
 		if (process_stopping(impl) || checkpoint_requested(impl))
@@ -4240,6 +4747,7 @@ static int32_t uart_write_bytes(
 		arm32_linux_thread_t *sleeping_thread = impl->dispatch_thread;
 		/* Keep the native bytes unaccepted while releasing guest execution.
 		 * Lighting has no external wakeup; retry its bounded chunk promptly. */
+		uint64_t bp_uw_start = boot_profile_wait_enter(impl, !external_wait, external_wait);
 		thread_begin_explicit_wait(sleeping_thread, ARM32_LINUX_THREAD_WAIT_UART);
 		host_mutex_unlock(&impl->bql);
 		impl->node_request_space_waiters++;
@@ -4247,6 +4755,10 @@ static int32_t uart_write_bytes(
 			external_wait ? 50u : 1u);
 		impl->node_request_space_waiters--;
 		host_mutex_unlock(&impl->uart_lock);
+		if (bp_uw_start)
+			boot_profile_wait_exit(impl, sleeping_thread, ARM32_BOOT_WAIT_UART,
+				sleeping_thread ? sleeping_thread->current_pc : 0u,
+				bp_uw_start, !external_wait, external_wait, 1);
 		lock_guest_execution(impl, sleeping_thread);
 		impl->dispatch_cpu = sleeping_cpu;
 		impl->dispatch_thread = sleeping_thread;
@@ -4715,6 +5227,11 @@ static int32_t sys_kiki_video_write(
 	kiki_cpu_t *video_cpu = impl->dispatch_cpu;
 	arm32_linux_thread_t *video_thread = impl->dispatch_thread;
 	int released = video_thread != NULL;
+	uint64_t bp_vid_start = boot_profile_wait_enter(impl, 0, 1);
+	if (bp_vid_start && !impl->boot_profile->first_video_write_us &&
+	    impl->boot_profile->start_ns)
+		impl->boot_profile->first_video_write_us =
+			(bp_vid_start - impl->boot_profile->start_ns) / UINT64_C(1000);
 	if (released) {
 		thread_begin_explicit_wait(
 			video_thread, ARM32_LINUX_THREAD_WAIT_POLL);
@@ -4725,6 +5242,10 @@ static int32_t sys_kiki_video_write(
 			&media_extent, &response, &response_bytes)
 		: impl->video_exchange(impl->video_user, request, length, &response, &response_bytes);
 	free(request);
+	if (bp_vid_start)
+		boot_profile_wait_exit(impl, video_thread, ARM32_BOOT_WAIT_VIDEO,
+			video_thread ? video_thread->current_pc : 0u,
+			bp_vid_start, 0, 1, released);
 	if (released) {
 		reacquire_guest_execution_after_explicit_wait(
 			impl, video_thread, video_cpu);
@@ -4802,6 +5323,11 @@ static int32_t sys_kiki_gl_write(
 	if (!exchange)
 		exchange = ++impl->next_gl_exchange;
 	entry->gl_exchange = exchange;
+	uint64_t bp_gl_start = boot_profile_wait_enter(impl, 0, 1);
+	if (bp_gl_start && !impl->boot_profile->first_gl_submit_us &&
+	    impl->boot_profile->start_ns)
+		impl->boot_profile->first_gl_submit_us =
+			(bp_gl_start - impl->boot_profile->start_ns) / UINT64_C(1000);
 	if (gl_thread) {
 		thread_begin_explicit_wait(gl_thread, ARM32_LINUX_THREAD_WAIT_POLL);
 		host_mutex_unlock(&impl->bql);
@@ -4809,6 +5335,10 @@ static int32_t sys_kiki_gl_write(
 	int result = impl->gl_submit(
 		impl->gl_user, commands, length, &response, &response_bytes);
 	free(commands);
+	if (bp_gl_start)
+		boot_profile_wait_exit(impl, gl_thread, ARM32_BOOT_WAIT_GL,
+			gl_thread ? gl_thread->current_pc : 0u,
+			bp_gl_start, 0, 1, gl_thread != NULL);
 	if (gl_thread) {
 		reacquire_guest_execution_after_explicit_wait(impl, gl_thread, gl_cpu);
 		thread_end_explicit_wait(gl_thread);
@@ -4857,13 +5387,15 @@ static int32_t sys_kiki_gl_write(
 typedef struct {
 	kiki_cpu_t *cpu;
 	arm32_linux_thread_t *thread;
+	uint64_t bp_start;
 } host_service_call_t;
 
 static host_service_call_t begin_host_service(arm32_linux_impl_t *impl)
 {
-	host_service_call_t call = {impl->dispatch_cpu, impl->dispatch_thread};
+	host_service_call_t call = {impl->dispatch_cpu, impl->dispatch_thread, 0u};
 	uint64_t ticket = impl->service_next_ticket++;
 	impl->service_calls++;
+	call.bp_start = boot_profile_wait_enter(impl, 0, 1);
 	if (call.thread) {
 		thread_begin_explicit_wait(call.thread, ARM32_LINUX_THREAD_WAIT_POLL);
 		host_mutex_unlock(&impl->bql);
@@ -4880,6 +5412,10 @@ static host_service_call_t begin_host_service(arm32_linux_impl_t *impl)
 
 static void end_host_service(arm32_linux_impl_t *impl, host_service_call_t call)
 {
+	if (call.bp_start)
+		boot_profile_wait_exit(impl, call.thread, ARM32_BOOT_WAIT_HOST_SVC,
+			call.thread ? call.thread->current_pc : 0u,
+			call.bp_start, 0, 1, call.thread != NULL);
 	if (call.thread) {
 		lock_guest_execution(impl, call.thread);
 		impl->dispatch_cpu = call.cpu;
@@ -5356,6 +5892,8 @@ static int32_t sys_read(arm32_linux_impl_t *impl, int fd, uint32_t address,
 		return -L_EISDIR;
 	uint8_t buffer[16384];
 	uint32_t total = 0;
+	uint64_t bp_read_start = impl->boot_profile &&
+		impl->fds[fd].type == FD_HOST_FILE ? monotonic_nanoseconds() : 0u;
 	while (total < length) {
 		size_t chunk = length - total;
 		if (chunk > sizeof(buffer)) chunk = sizeof(buffer);
@@ -5398,6 +5936,11 @@ static int32_t sys_read(arm32_linux_impl_t *impl, int fd, uint32_t address,
 		total += (uint32_t)count;
 		if (count < chunk) break;
 	}
+	if (bp_read_start) {
+		impl->boot_profile->read_calls++;
+		impl->boot_profile->read_bytes += total;
+		impl->boot_profile->read_ns += monotonic_nanoseconds() - bp_read_start;
+	}
 	return (int32_t)total;
 }
 
@@ -5435,6 +5978,30 @@ static int32_t sys_write(arm32_linux_impl_t *impl, int fd, uint32_t address,
 			size_t accepted = sink(impl->pcm_user, samples, frames);
 			if (accepted > frames)
 				accepted = frames;
+			if (impl->boot_profile && accepted > 0) {
+				arm32_boot_profile_t *bp = impl->boot_profile;
+				if (!bp->audio_pcm_started) {
+					host_mutex_lock(&impl->state_lock);
+					uint64_t now = monotonic_nanoseconds();
+					boot_profile_account_locked(impl, now);
+					bp->audio_pcm_started = 1;
+					if (bp->start_ns)
+						bp->first_audio_pcm_us =
+							(now - bp->start_ns) / UINT64_C(1000);
+					host_mutex_unlock(&impl->state_lock);
+				}
+				bp->audio_pcm_writes++;
+				int nz = 0;
+				for (size_t si = 0; si < accepted * 2u; si++) {
+					if (samples[si] != 0) { nz = 1; break; }
+				}
+				if (nz) {
+					bp->audio_pcm_nonzero_writes++;
+					if (!bp->first_nonzero_audio_pcm_us && bp->start_ns)
+						bp->first_nonzero_audio_pcm_us =
+							(monotonic_nanoseconds() - bp->start_ns) / UINT64_C(1000);
+				}
+			}
 			total += (uint32_t)accepted * 4u;
 			if (accepted < frames)
 				break;
@@ -5996,10 +6563,15 @@ static void handoff_after_spi_poll(arm32_linux_impl_t *impl)
 	/* The CPU-board SPI worker polls without blocking. Give sibling guest
 	 * threads a bounded opportunity to acquire the cooperative execution lock
 	 * instead of letting this worker immediately win it again. */
+	uint64_t bp_spi_start = boot_profile_wait_enter(impl, 1, 0);
 	thread_begin_explicit_wait(
 		polling_thread, ARM32_LINUX_THREAD_WAIT_POLL);
 	host_mutex_unlock(&impl->bql);
 	host_sleep_us(ARM32_SPI_POLL_HANDOFF_US);
+	if (bp_spi_start)
+		boot_profile_wait_exit(impl, polling_thread, ARM32_BOOT_WAIT_SPI,
+			polling_thread ? polling_thread->current_pc : 0u,
+			bp_spi_start, 1, 0, 1);
 	/* Keep the poller classified as WAIT_POLL so it does not participate in
 	 * the BQL fairness handoff, but retain the lock-contention duration in the
 	 * scheduler diagnostics. */
@@ -7281,9 +7853,17 @@ static void fill_backing_mutation(void *destination, size_t length, void *user)
 	arm32_linux_impl_t *impl = operation->impl;
 	int fd = operation->fd;
 	uint64_t offset = operation->offset;
+	uint64_t bp_zero_start = impl->boot_profile ? monotonic_nanoseconds() : 0u;
 	memset(destination, 0, length);
-	if (fd < 0)
+	uint64_t bp_zero_end = bp_zero_start ? monotonic_nanoseconds() : 0u;
+	if (fd < 0) {
+		if (bp_zero_start) {
+			impl->boot_profile->fill_mapping_count++;
+			impl->boot_profile->fill_mapping_bytes += length;
+			impl->boot_profile->fill_mapping_zero_ns += bp_zero_end - bp_zero_start;
+		}
 		return;
+	}
 	if (fd >= ARM32_LINUX_FD_MAX || impl->fds[fd].type != FD_HOST_FILE) {
 		operation->result = -L_EBADF;
 		return;
@@ -7298,6 +7878,13 @@ static void fill_backing_mutation(void *destination, size_t length, void *user)
 	/* Bytes past the stream's end stay zero, as Linux fills them. */
 	int failed = 0;
 	size_t count = fd_stream_read(entry, destination, length, &failed);
+	if (bp_zero_start) {
+		uint64_t bp_read_end = monotonic_nanoseconds();
+		impl->boot_profile->fill_mapping_count++;
+		impl->boot_profile->fill_mapping_bytes += length;
+		impl->boot_profile->fill_mapping_zero_ns += bp_zero_end - bp_zero_start;
+		impl->boot_profile->fill_mapping_read_ns += bp_read_end - bp_zero_end;
+	}
 	if (failed) {
 		clearerr(entry->file);
 		if (original >= 0) (void)fd_stream_seek(entry, original, SEEK_SET);
@@ -7529,6 +8116,21 @@ static int32_t sys_mmap2(arm32_linux_impl_t *impl, const uint32_t arguments[7])
 		impl->mmap_cursor = base + size;
 		if (impl->mmap_cursor >= impl->mmap_limit)
 			impl->mmap_cursor = impl->mmap_base;
+	}
+	if (impl->boot_profile) {
+		if (stack_mapping) {
+			impl->boot_profile->stack_mapping_count++;
+			impl->boot_profile->stack_mapping_bytes += size;
+		} else if (anonymous) {
+			impl->boot_profile->mmap_anon_count++;
+			impl->boot_profile->mmap_anon_bytes += size;
+		} else if (mapping_is_file_backed(mapping)) {
+			impl->boot_profile->mmap_file_view_count++;
+			impl->boot_profile->mmap_file_view_bytes += size;
+		} else {
+			impl->boot_profile->mmap_file_count++;
+			impl->boot_profile->mmap_file_bytes += size;
+		}
 	}
 	return (int32_t)base;
 }
@@ -8399,6 +9001,9 @@ static int32_t futex_wait(
 	uint32_t agent_owner_before = impl->agent_startup.owner_tid;
 	arm32_agent_park(&impl->agent_startup, thread->tid, address);
 	int agent_released = agent_owner_before != 0 && impl->agent_startup.owner_tid == 0;
+	if (agent_released && impl->boot_profile)
+		impl->boot_profile->agent_defer_park++;
+	uint64_t bp_futex_start = boot_profile_wait_enter(impl, has_deadline, 0);
 	thread_begin_explicit_wait(thread, ARM32_LINUX_THREAD_WAIT_FUTEX);
 	if (agent_released)
 		signal_io_state_mask(impl, ARM32_IO_MASK_BIT(FD_LOCAL_SOCKET));
@@ -8445,6 +9050,11 @@ static int32_t futex_wait(
 	memset(&thread->futex_waiter.key, 0, sizeof(thread->futex_waiter.key));
 	thread->futex_waiter.bitset = 0;
 	host_mutex_unlock(&impl->futex_lock);
+	if (bp_futex_start)
+		boot_profile_wait_exit(
+			impl, sleeping_thread,
+			has_deadline ? ARM32_BOOT_WAIT_FUTEX_TIMED : ARM32_BOOT_WAIT_FUTEX_INDEF,
+			pc, bp_futex_start, has_deadline, 0, 1);
 	/* Never reacquire the BQL while holding futex_lock: a waker owns the BQL
 	 * before it takes futex_lock. */
 	lock_guest_execution(impl, sleeping_thread);
@@ -8665,6 +9275,7 @@ static int32_t sys_nanosleep(
 	/* The SVC callback runs while the cooperative execution lock is held.
 	 * Drop it for the host wait so a cloned peer can run, then reacquire it
 	 * before returning to the surrounding execution call. */
+	uint64_t bp_ns_start = boot_profile_wait_enter(impl, 1, 0);
 	thread_begin_explicit_wait(
 		sleeping_thread, ARM32_LINUX_THREAD_WAIT_NANOSLEEP);
 	host_mutex_unlock(&impl->bql);
@@ -8677,6 +9288,9 @@ static int32_t sys_nanosleep(
 		if (!execution_pause_requested(impl))
 			remaining_us -= chunk;
 	}
+	if (bp_ns_start)
+		boot_profile_wait_exit(impl, sleeping_thread, ARM32_BOOT_WAIT_NANOSLEEP,
+			pc, bp_ns_start, 1, 0, 1);
 	lock_guest_execution(impl, sleeping_thread);
 	impl->dispatch_cpu = sleeping_cpu;
 	impl->dispatch_thread = sleeping_thread;
@@ -9882,8 +10496,16 @@ static int listener_ready(arm32_linux_impl_t *impl, arm32_fd_t *listener)
 	if (!impl->agent_service_endpoint || !pending ||
 	    pending->pair != impl->agent_service_endpoint->pair || !impl->dispatch_thread)
 		return 1;
-	return arm32_agent_ready(
+	uint32_t owner_before = impl->agent_startup.owner_tid;
+	int ready = arm32_agent_ready(
 		&impl->agent_startup, impl->dispatch_thread->tid, host_now_ms());
+	if (impl->boot_profile && owner_before) {
+		if (!ready)
+			impl->boot_profile->agent_defer_count++;
+		else if (!impl->agent_startup.owner_tid)
+			impl->boot_profile->agent_defer_timeout++;
+	}
+	return ready;
 }
 
 static int32_t sys_listen(arm32_linux_impl_t *impl, int fd)
@@ -12141,6 +12763,9 @@ static bool on_startup_point(kiki_cpu_t *cpu, const kiki_cpu_event_t *event, voi
     if (kiki_cpu_read_register(cpu, (kiki_cpu_register_t){KIKI_CPU_GPR, 13}, &sp, sizeof(sp)) != KIKI_CPU_OK ||
         kiki_cpu_read_register(cpu, (kiki_cpu_register_t){KIKI_CPU_GPR, 14}, &lr, sizeof(lr)) != KIKI_CPU_OK)
         point = ARM32_STARTUP_READ_FAILURE;
+    if (impl->boot_profile)
+        atomic_fetch_add_explicit(
+            &impl->boot_profile->startup_hook_hits, 1u, memory_order_relaxed);
     impl->startup_event(impl->startup_user, point, thread->tid, sp, lr, startup_read, cpu);
     return false;
 }
@@ -16285,6 +16910,13 @@ static int32_t sys_rt_sigtimedwait(
 			continue;
 		}
 		uint64_t observed_gen = impl->timer_ready_generation;
+		uint64_t bp_tmr_start = 0;
+		if (impl->boot_profile) {
+			bp_tmr_start = monotonic_nanoseconds();
+			boot_profile_account_locked(impl, bp_tmr_start);
+			if (armed)
+				impl->boot_profile->finite_waiters++;
+		}
 		if (waiting_thread)
 			set_thread_state_locked(
 				waiting_thread, ARM32_LINUX_THREAD_WAITING,
@@ -16309,6 +16941,40 @@ static int32_t sys_rt_sigtimedwait(
 			break;
 		}
 		impl->timer_waiters--;
+		if (bp_tmr_start) {
+			arm32_boot_profile_t *bp = impl->boot_profile;
+			uint64_t bp_tmr_end = monotonic_nanoseconds();
+			boot_profile_account_locked(impl, bp_tmr_end);
+			if (armed && bp->finite_waiters)
+				bp->finite_waiters--;
+			if (waiting_thread && !waiting_thread->boot_waking) {
+				waiting_thread->boot_waking = 1;
+				bp->waking_waiters++;
+			}
+			uint64_t elapsed_ns = bp_tmr_end >= bp_tmr_start ? bp_tmr_end - bp_tmr_start : 0u;
+			uint32_t pc = waiting_thread ? waiting_thread->current_pc : 0u;
+			bp->wait_count[ARM32_BOOT_WAIT_TIMER]++;
+			bp->wait_ns[ARM32_BOOT_WAIT_TIMER] += elapsed_ns;
+			if (pc) {
+				int found = 0;
+				for (uint32_t i = 0; i < bp->wait_bucket_count; i++) {
+					if (bp->wait_buckets[i].pc == pc &&
+					    bp->wait_buckets[i].kind == ARM32_BOOT_WAIT_TIMER) {
+						bp->wait_buckets[i].count++;
+						bp->wait_buckets[i].total_ns += elapsed_ns;
+						if (elapsed_ns > bp->wait_buckets[i].max_ns)
+							bp->wait_buckets[i].max_ns = elapsed_ns;
+						found = 1;
+						break;
+					}
+				}
+				if (!found && bp->wait_bucket_count < ARM32_BOOT_WAIT_BUCKETS) {
+					arm32_boot_wait_bucket_t *b = &bp->wait_buckets[bp->wait_bucket_count++];
+					b->pc = pc; b->kind = ARM32_BOOT_WAIT_TIMER; b->count = 1;
+					b->total_ns = elapsed_ns; b->max_ns = elapsed_ns;
+				}
+			}
+		}
 		host_mutex_unlock(&impl->state_lock);
 		reacquire_guest_execution_after_explicit_wait(
 			impl, waiting_thread, waiting_cpu);
@@ -17161,6 +17827,15 @@ int arm32_linux_init_internal(
 	impl->service_profile_enabled = kiki_diagnostic_getenv("KIKI_ARM32_SERVICE_PROFILE") != NULL;
 	impl->uart_trace_enabled = kiki_diagnostic_getenv("KIKI_ARM32_UART_TRACE") != NULL;
 	{
+		const char *bp_env = kiki_diagnostic_getenv("KIKI_BOOT_PROFILE");
+		if (bp_env && bp_env[0] && strcmp(bp_env, "0") != 0) {
+			impl->boot_profile = (arm32_boot_profile_t *)calloc(
+				1, sizeof(*impl->boot_profile));
+			if (impl->boot_profile)
+				atomic_init(&impl->boot_profile->startup_hook_hits, 0u);
+		}
+	}
+	{
 		const char *nodebus = getenv("KIKI_LOG_NODEBUS");
 		impl->nodebus_log_enabled =
 			nodebus && nodebus[0] && strcmp(nodebus, "0") != 0;
@@ -18007,6 +18682,11 @@ int arm32_linux_run_cpu(
 		return -1;
 	}
 	host_mutex_lock(&impl->state_lock);
+	if (impl->boot_profile && !impl->boot_profile->start_ns) {
+		uint64_t now = monotonic_nanoseconds();
+		impl->boot_profile->start_ns = now;
+		impl->boot_profile->last_state_ns = now;
+	}
 	impl->main_thread->done = 0;
 	impl->main_thread->start_pc = start_pc;
 	impl->main_thread->start_thumb = (start_pc & 1u) != 0;
@@ -18016,8 +18696,10 @@ int arm32_linux_run_cpu(
 		ARM32_LINUX_THREAD_WAIT_NONE);
 	host_mutex_unlock(&impl->state_lock);
 	run_thread(impl->main_thread);
+	boot_profile_freeze(impl);
 	arm32_linux_request_stop(linux);
 	arm32_linux_join_threads(linux);
+	boot_profile_dump(impl);
 	if (run_error) *run_error = impl->main_thread->run_error;
 	return impl->main_thread->run_error == KIKI_CPU_OK ? 0 : -1;
 }
@@ -18028,6 +18710,9 @@ void arm32_linux_destroy(arm32_linux_t *linux)
 	if (!impl) return;
 	arm32_linux_request_stop(linux);
 	arm32_linux_join_threads(linux);
+	boot_profile_dump(impl);
+	free(impl->boot_profile);
+	impl->boot_profile = NULL;
 	dependency_trace_dump_and_destroy(impl);
 	(void)kiki_run_log_printf(
 		"fd_evidence.log",

@@ -39,6 +39,7 @@ extern "C" {
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -146,8 +147,60 @@ struct Domain {
     std::map<uintptr_t, HostSpan> spans;
     std::atomic<u64> folded_ro_epoch{1};
 
+    bool boot_profile_enabled = false;
+    std::atomic<u64> profile_cpu_created{0};
+    std::atomic<u64> profile_cpu_live{0};
+    std::atomic<u64> profile_cpu_peak{0};
+    std::atomic<u64> profile_jit_uncounted{0};
+    std::atomic<u64> profile_jit_counted{0};
+    std::atomic<u64> profile_jit_live{0};
+    std::atomic<u64> profile_jit_peak{0};
+    std::atomic<u64> profile_folded_ro_marks{0};
+    std::atomic<u64> profile_epoch_bumps{0};
+    std::atomic<u64> profile_exec_invals{0};
+    std::atomic<u64> profile_local_clears{0};
+    std::atomic<u64> profile_peer_clears{0};
+
+    static bool boot_profile_env_enabled()
+    {
+        const char *val = kiki_diagnostic_getenv("KIKI_BOOT_PROFILE");
+        return val && val[0] && std::strcmp(val, "0") != 0;
+    }
+
+    Domain() : boot_profile_enabled(boot_profile_env_enabled()) {}
+
+    ~Domain()
+    {
+        if (boot_profile_enabled) {
+            std::fprintf(stderr,
+                "[boot-profile-cpu] cpu_created=%llu cpu_peak=%llu "
+                "jit_uncounted=%llu jit_counted=%llu jit_peak=%llu "
+                "folded_ro_marks=%llu epoch_bumps=%llu exec_inval=%llu "
+                "local_clears=%llu peer_clears=%llu\n",
+                static_cast<unsigned long long>(profile_cpu_created.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(profile_cpu_peak.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(profile_jit_uncounted.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(profile_jit_counted.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(profile_jit_peak.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(profile_folded_ro_marks.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(profile_epoch_bumps.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(profile_exec_invals.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(profile_local_clears.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(profile_peer_clears.load(std::memory_order_relaxed)));
+            std::fflush(stderr);
+        }
+    }
+
+    static void note_peak(std::atomic<u64> &peak, u64 value)
+    {
+        u64 current = peak.load(std::memory_order_relaxed);
+        while (value > current && !peak.compare_exchange_weak(current, value, std::memory_order_relaxed)) {}
+    }
+
     void bump_folded_ro_epoch()
     {
+        if (boot_profile_enabled)
+            profile_epoch_bumps.fetch_add(1, std::memory_order_relaxed);
         folded_ro_epoch.fetch_add(1, std::memory_order_release);
         std::lock_guard<std::mutex> guard(lock);
         for (size_t i = 0; i < kMaxProcessors; ++i) {
@@ -476,6 +529,8 @@ public:
     ~Cpu() override
     {
         if (slot_) {
+            if (domain_->boot_profile_enabled)
+                domain_->profile_cpu_live.fetch_sub(1, std::memory_order_relaxed);
             std::lock_guard<std::mutex> guard(domain_->lock);
             domain_->active_jits[processor_] = nullptr;
             domain_->slots[processor_] = false;
@@ -485,6 +540,10 @@ public:
                 const Mapping &m = entry.second;
                 adjust_guest_spans(page_of(m.begin), pages_in(m.size), -1, -1);
             }
+        }
+        if (domain_->boot_profile_enabled) {
+            u64 destroyed = (jits_[0] ? 1u : 0u) + (jits_[1] ? 1u : 0u);
+            if (destroyed) domain_->profile_jit_live.fetch_sub(destroyed, std::memory_order_relaxed);
         }
         jits_[0].reset();
         jits_[1].reset();
@@ -506,6 +565,11 @@ public:
             }
         }
         if (!slot_) return KIKI_CPU_NO_MEMORY;
+        if (domain_->boot_profile_enabled) {
+            domain_->profile_cpu_created.fetch_add(1, std::memory_order_relaxed);
+            const u64 live = domain_->profile_cpu_live.fetch_add(1, std::memory_order_relaxed) + 1;
+            Domain::note_peak(domain_->profile_cpu_peak, live);
+        }
         fast_ = static_cast<u8 **>(std::calloc(kPageCount, sizeof(u8 *)));
         backing_ = static_cast<u8 **>(std::calloc(kPageCount, sizeof(u8 *)));
         flags_ = static_cast<u8 *>(std::calloc(kPageCount, 1));
@@ -786,13 +850,21 @@ public:
             return;
         }
         for (auto &jit : jits_)
-            if (jit) jit->InvalidateCacheRange(static_cast<u32>(address), static_cast<size_t>(size));
+            if (jit) {
+                if (domain_->boot_profile_enabled)
+                    domain_->profile_exec_invals.fetch_add(1, std::memory_order_relaxed);
+                jit->InvalidateCacheRange(static_cast<u32>(address), static_cast<size_t>(size));
+            }
     }
 
     void flush()
     {
         for (auto &jit : jits_)
-            if (jit) jit->ClearCache();
+            if (jit) {
+                if (domain_->boot_profile_enabled)
+                    domain_->profile_local_clears.fetch_add(1, std::memory_order_relaxed);
+                jit->ClearCache();
+            }
     }
 
     /* ---- Exclusive monitor ------------------------------------------- */
@@ -851,7 +923,11 @@ public:
 
         for (;;) {
             const u64 ro_epoch = domain_->folded_ro_epoch.load(std::memory_order_acquire);
-            if (seen_folded_ro_epoch_ != ro_epoch) flush_folded_ro();
+            if (seen_folded_ro_epoch_ != ro_epoch) {
+                if (domain_->boot_profile_enabled)
+                    domain_->profile_peer_clears.fetch_add(1, std::memory_order_relaxed);
+                flush_folded_ro();
+            }
             const u32 pc = jit->Regs()[15];
             const bool step = step_over && *step_over == pc;
             step_over.reset();
@@ -1074,6 +1150,8 @@ public:
         flags_[page] |= kFoldedRo;
         if (spans_next) flags_[page + 1] |= kFoldedRo;
         has_folded_ro_ = true;
+        if (domain_->boot_profile_enabled)
+            domain_->profile_folded_ro_marks.fetch_add(spans_next ? 2u : 1u, std::memory_order_relaxed);
         return true;
     }
 
@@ -1274,6 +1352,12 @@ private:
             slot = std::make_unique<A32::Jit>(config);
         } catch (...) {
             return nullptr; /* std::bad_alloc, or Xbyak::Error for the code cache. */
+        }
+        if (domain_->boot_profile_enabled) {
+            if (counted) domain_->profile_jit_counted.fetch_add(1, std::memory_order_relaxed);
+            else domain_->profile_jit_uncounted.fetch_add(1, std::memory_order_relaxed);
+            const u64 live = domain_->profile_jit_live.fetch_add(1, std::memory_order_relaxed) + 1;
+            Domain::note_peak(domain_->profile_jit_peak, live);
         }
         return slot.get();
     }
