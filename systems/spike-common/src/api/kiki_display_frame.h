@@ -79,7 +79,7 @@ typedef struct {
 	int replaced;
 } kiki_display_frame_write_t;
 
-/* Returns non-zero after allocating exactly three frame buffers. */
+/* Returns non-zero after initializing metadata; slot buffers allocate lazily on first write. */
 int kiki_display_frame_init(
 	kiki_display_frame_store_t *store, uint32_t width, uint32_t height,
 	uint32_t bytes_per_pixel);

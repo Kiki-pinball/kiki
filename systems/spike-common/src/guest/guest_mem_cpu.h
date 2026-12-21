@@ -27,6 +27,8 @@ typedef struct {
                         * pointers — lets ported host code deref directly)  */
     int      mmapped;  /* nonzero if freed via munmap (vs host_free_aligned) */
     int      host_ram; /* aliases use the same host bytes, not separate views */
+    int      lazy_commit;    /* nonzero if backing commits explicitly via guest_mem_set_committed */
+    size_t   committed_size; /* guest-visible committed prefix when lazy_commit != 0 */
 } guest_mem_t;
 
 /* Neutral entrypoints. Creation maps zeroed backing with guest RWX permission;
@@ -39,6 +41,9 @@ kiki_cpu_status_t guest_mem_create_cpu(guest_mem_t *gm, kiki_cpu_t *cpu,
     uint64_t base, size_t size);
 kiki_cpu_status_t guest_mem_reserve_cpu(guest_mem_t *gm,
     uint64_t base, size_t size);
+kiki_cpu_status_t guest_mem_reserve_lazy_cpu(guest_mem_t *gm,
+    uint64_t base, size_t size);
+int guest_mem_set_committed(guest_mem_t *gm, size_t new_committed_size);
 kiki_cpu_status_t guest_mem_attach_cpu(const guest_mem_t *gm, kiki_cpu_t *cpu);
 
 /* Free the host backing. The caller is responsible for having closed (or no

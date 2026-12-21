@@ -3092,7 +3092,9 @@ int32_t KIKI_CALL kiki_runtime_load(kiki_runtime_t *runtime)
 	/* The ARM32 Linux kernel invalidates every thread's CPU on cacheflush,
 	 * the only way ARMv7 user code may publish code it wrote. */
 	kiki_cpu_status_t error = runtime_create_cpu(
-		runtime, KIKI_CPU_ARMV7, KIKI_CPU_DOMAIN_ANNOUNCED_CODE_WRITES);
+		runtime, KIKI_CPU_ARMV7,
+		KIKI_CPU_DOMAIN_ANNOUNCED_CODE_WRITES |
+		KIKI_CPU_DOMAIN_SHARED_ADDRESS_SPACE);
 	if (error != KIKI_CPU_OK)
 		return kiki_internal_fail(runtime, KIKI_STATUS_INTERNAL_ERROR,
 		            kiki_cpu_status_string(error));
@@ -4023,7 +4025,7 @@ int32_t KIKI_CALL kiki_runtime_start(kiki_runtime_t *runtime)
 	linux_config.heap_size = KIKI_HEAP_SIZE;
 	linux_config.mmap_base = (uint32_t)mmap_base;
 	linux_config.mmap_limit = KIKI_STACK_BASE;
-	linux_config.stack_limit = KIKI_STACK_SIZE;
+	linux_config.stack_limit = KIKI_WORKER_STACK_LIMIT;
 	linux_config.pid = 1000u;
 	linux_config.tid = 1000u;
 	/* Diagnostic comparison with the existing cooperative scheduler.

@@ -94,9 +94,70 @@ constexpr u64 kAddressSpace = u64{1} << 32;
 constexpr u8 kPermissionMask = KIKI_CPU_READ | KIKI_CPU_WRITE | KIKI_CPU_EXEC;
 constexpr u8 kMapped = 0x08;
 constexpr u8 kWatched = 0x10;
-constexpr u8 kFoldedRo = 0x20;
 constexpr u8 kHostRam = 0x40;
-constexpr u8 kFetchedExec = 0x80;
+
+class SparsePageBitset {
+public:
+    static constexpr size_t kL1Count = 1024;
+    static constexpr size_t kL2Pages = 1024; /* 1024 * 1024 == kPageCount */
+    static constexpr size_t kL2Words = kL2Pages / 64;
+
+    bool test(u32 page) const
+    {
+        const auto &chunk = l1_[page >> 10];
+        if (!chunk) return false;
+        const u32 idx = page & 1023u;
+        return ((*chunk)[idx >> 6] & (u64{1} << (idx & 63u))) != 0;
+    }
+
+    bool set(u32 page)
+    {
+        auto &chunk = l1_[page >> 10];
+        if (!chunk) {
+            chunk = std::unique_ptr<std::array<u64, kL2Words>>(
+                new (std::nothrow) std::array<u64, kL2Words>{});
+            if (!chunk) return false;
+        }
+        const u32 idx = page & 1023u;
+        (*chunk)[idx >> 6] |= (u64{1} << (idx & 63u));
+        return true;
+    }
+
+    bool any_in_range(u32 first, u32 count) const
+    {
+        if (!count) return false;
+        const u32 end = first + count;
+        u32 p = first;
+        while (p < end) {
+            const u32 l1 = p >> 10;
+            const u32 chunk_end = std::min(end, (l1 + 1u) << 10);
+            const auto &chunk = l1_[l1];
+            if (chunk) {
+                u32 idx = p & 1023u;
+                const u32 idx_end = chunk_end - (l1 << 10);
+                while (idx < idx_end) {
+                    const u32 word = idx >> 6;
+                    const u32 bit = idx & 63u;
+                    const u32 bits_in_word = std::min<u32>(64u - bit, idx_end - idx);
+                    const u64 mask = (bits_in_word == 64u)
+                        ? ~u64{0} : (((u64{1} << bits_in_word) - 1u) << bit);
+                    if ((*chunk)[word] & mask) return true;
+                    idx += bits_in_word;
+                }
+            }
+            p = chunk_end;
+        }
+        return false;
+    }
+
+    void clear_all()
+    {
+        for (auto &chunk : l1_) chunk.reset();
+    }
+
+private:
+    std::array<std::unique_ptr<std::array<u64, kL2Words>>, kL1Count> l1_{};
+};
 
 constexpr u32 kCpsrThumb = 0x20;
 constexpr size_t kMaxProcessors = 256;
@@ -128,8 +189,48 @@ struct HostSpan {
     bool fetched_exec = false;
 };
 
+struct Mapping {
+    u32 begin;
+    u64 size;
+    u8 *host;
+    std::shared_ptr<u8> owned;
+};
+
+struct AddressSpace {
+    u8 **fast = nullptr;    /* dynarmic page table: host page or null */
+    u8 **backing = nullptr; /* host page of every mapped guest page */
+    u8 *flags = nullptr;    /* permissions, kMapped, kWatched, kHostRam */
+    std::map<u32, Mapping> mappings;
+    std::unique_ptr<u16[]> watch_counts; /* lazy per-page refcount for shared domains */
+
+    bool init()
+    {
+        fast = static_cast<u8 **>(std::calloc(kPageCount, sizeof(u8 *)));
+        backing = static_cast<u8 **>(std::calloc(kPageCount, sizeof(u8 *)));
+        flags = static_cast<u8 *>(std::calloc(kPageCount, 1));
+        if (!fast || !backing || !flags) {
+            std::free(fast); fast = nullptr;
+            std::free(backing); backing = nullptr;
+            std::free(flags); flags = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    void free_tables()
+    {
+        mappings.clear();
+        watch_counts.reset();
+        std::free(fast); fast = nullptr;
+        std::free(backing); backing = nullptr;
+        std::free(flags); flags = nullptr;
+    }
+};
+
 struct Domain {
     Dynarmic::ExclusiveMonitor monitor{kMaxProcessors};
+    bool shared_address_space = false;
+    AddressSpace shared_as;
     std::mutex lock;
     std::array<bool, kMaxProcessors> slots{};
     std::array<std::atomic<A32::Jit *> *, kMaxProcessors> active_jits{};
@@ -171,6 +272,8 @@ struct Domain {
 
     ~Domain()
     {
+        if (shared_address_space)
+            shared_as.free_tables();
         if (boot_profile_enabled) {
             std::fprintf(stderr,
                 "[boot-profile-cpu] cpu_created=%llu cpu_peak=%llu "
@@ -416,13 +519,6 @@ private:
     bool locked_ = true;
 };
 
-struct Mapping {
-    u32 begin;
-    u64 size;
-    u8 *host;
-    std::shared_ptr<u8> owned;
-};
-
 /* Coprocessors as Linux user mode sees them: CP15's thread ID registers and
  * legacy barriers. The decoder screen in PreCodeReadHook turns every other
  * coprocessor access into a trap before translation, so the fallbacks run
@@ -535,8 +631,8 @@ public:
             domain_->active_jits[processor_] = nullptr;
             domain_->slots[processor_] = false;
         }
-        if (flags_ && backing_) {
-            for (const auto &entry : mappings_) {
+        if (!shared_address_space_ && as_ && as_->flags && as_->backing) {
+            for (const auto &entry : as_->mappings) {
                 const Mapping &m = entry.second;
                 adjust_guest_spans(page_of(m.begin), pages_in(m.size), -1, -1);
             }
@@ -547,9 +643,8 @@ public:
         }
         jits_[0].reset();
         jits_[1].reset();
-        std::free(fast_);
-        std::free(backing_);
-        std::free(flags_);
+        if (!shared_address_space_)
+            owned_as_.free_tables();
     }
 
     kiki_cpu_status_t open()
@@ -570,10 +665,13 @@ public:
             const u64 live = domain_->profile_cpu_live.fetch_add(1, std::memory_order_relaxed) + 1;
             Domain::note_peak(domain_->profile_cpu_peak, live);
         }
-        fast_ = static_cast<u8 **>(std::calloc(kPageCount, sizeof(u8 *)));
-        backing_ = static_cast<u8 **>(std::calloc(kPageCount, sizeof(u8 *)));
-        flags_ = static_cast<u8 *>(std::calloc(kPageCount, 1));
-        if (!fast_ || !backing_ || !flags_) return KIKI_CPU_NO_MEMORY;
+        shared_address_space_ = domain_->shared_address_space;
+        if (shared_address_space_) {
+            as_ = &domain_->shared_as;
+        } else {
+            if (!owned_as_.init()) return KIKI_CPU_NO_MEMORY;
+            as_ = &owned_as_;
+        }
         if (owner_->model == KIKI_CPU_ARMV7) arch_.fpexc = 0x40000000u;
         /* KIKI_DYNARMIC_DETECT_CODE_WRITES=1 keeps detecting guest stores to
          * code even when the kernel announces them, for diagnosing a guest
@@ -655,17 +753,43 @@ public:
     {
         const u32 first = page_of(address), count = pages_in(size);
         for (u32 page = first; page < first + count; ++page)
-            if (flags_[page] & kMapped) return KIKI_CPU_MAP_ERROR;
+            if (as_->flags[page] & kMapped) return KIKI_CPU_MAP_ERROR;
         bool bumped = false;
         try {
-            auto inserted = mappings_.emplace(static_cast<u32>(address), Mapping{static_cast<u32>(address),
-                static_cast<u64>(size), static_cast<u8 *>(host), std::move(owned)});
+            u8 *host_bytes = static_cast<u8 *>(host);
+            auto next = as_->mappings.lower_bound(static_cast<u32>(address));
+            bool merged_prev = false;
+            auto merged_it = as_->mappings.end();
+            u64 prev_old_size = 0;
+            if (next != as_->mappings.begin()) {
+                auto prev = std::prev(next);
+                if (u64{prev->second.begin} + prev->second.size == address &&
+                    prev->second.host + prev->second.size == host_bytes &&
+                    prev->second.owned.get() == owned.get()) {
+                    prev_old_size = prev->second.size;
+                    prev->second.size += static_cast<u64>(size);
+                    merged_prev = true;
+                    merged_it = prev;
+                }
+            }
+            if (!merged_prev) {
+                merged_it = as_->mappings.emplace(static_cast<u32>(address), Mapping{static_cast<u32>(address),
+                    static_cast<u64>(size), host_bytes, std::move(owned)}).first;
+            }
             try {
                 bumped = domain_->adjust_span(reinterpret_cast<uintptr_t>(host), size,
                     +1, (permissions & KIKI_CPU_WRITE) ? +1 : 0);
             } catch (const std::bad_alloc &) {
-                mappings_.erase(inserted.first);
+                if (merged_prev) merged_it->second.size = prev_old_size;
+                else as_->mappings.erase(merged_it);
                 return KIKI_CPU_NO_MEMORY;
+            }
+            if (next != as_->mappings.end() &&
+                u64{merged_it->second.begin} + merged_it->second.size == next->second.begin &&
+                merged_it->second.host + merged_it->second.size == next->second.host &&
+                merged_it->second.owned.get() == next->second.owned.get()) {
+                merged_it->second.size += next->second.size;
+                as_->mappings.erase(next);
             }
         } catch (const std::bad_alloc &) {
             return KIKI_CPU_NO_MEMORY;
@@ -673,8 +797,8 @@ public:
         const u8 ram_flag = host_ram ? kHostRam : 0;
         for (u32 i = 0; i < count; ++i) {
             const u32 page = first + i;
-            backing_[page] = static_cast<u8 *>(host) + size_t{i} * kPageSize;
-            flags_[page] = static_cast<u8>(kMapped | permissions | ram_flag | (flags_[page] & kWatched));
+            as_->backing[page] = static_cast<u8 *>(host) + size_t{i} * kPageSize;
+            as_->flags[page] = static_cast<u8>(kMapped | permissions | ram_flag | (as_->flags[page] & kWatched));
             refresh(page);
         }
         if (bumped) flush_folded_ro();
@@ -701,7 +825,7 @@ public:
         const u64 end = address + size;
         std::vector<Mapping> remainders;
         try {
-            for (auto it = mappings_.begin(); it != mappings_.end();) {
+            for (auto it = as_->mappings.begin(); it != as_->mappings.end();) {
                 const Mapping &mapping = it->second;
                 const u64 begin = mapping.begin, finish = u64{mapping.begin} + mapping.size;
                 if (finish <= address || begin >= end) { ++it; continue; }
@@ -711,24 +835,27 @@ public:
                 if (finish > end)
                     remainders.push_back(Mapping{static_cast<u32>(end),
                         finish - end, mapping.host + (end - begin), mapping.owned});
-                it = mappings_.erase(it);
+                it = as_->mappings.erase(it);
             }
             for (Mapping &remainder : remainders)
-                mappings_.emplace(remainder.begin, std::move(remainder));
+                as_->mappings.emplace(remainder.begin, std::move(remainder));
         } catch (const std::bad_alloc &) {
             return KIKI_CPU_NO_MEMORY;
         }
         const u32 first = page_of(address), count = pages_in(size);
         bool bumped = adjust_guest_spans(first, count, -1, -1);
-        bool folded_hit = bumped;
+        bool folded_hit = bumped || any_folded_ro_in_range(first, count);
         for (u32 page = first; page < first + count; ++page) {
-            if (flags_[page] & kFoldedRo) folded_hit = true;
-            flags_[page] &= kWatched;
-            backing_[page] = nullptr;
-            fast_[page] = nullptr;
+            as_->flags[page] &= kWatched;
+            as_->backing[page] = nullptr;
+            as_->fast[page] = nullptr;
         }
-        if (folded_hit) flush_folded_ro();
-        else invalidate_topology(address, size);
+        if (folded_hit) {
+            if (shared_address_space_ && !bumped) domain_->bump_folded_ro_epoch();
+            flush_folded_ro();
+        } else {
+            invalidate_topology(address, size);
+        }
         return KIKI_CPU_OK;
     }
 
@@ -739,14 +866,26 @@ public:
         bool bumped = adjust_guest_spans(first, count, 0,
             (permissions & KIKI_CPU_WRITE) ? 1 : 0);
         bool folded_hit = bumped;
+        if (!folded_hit && any_folded_ro_in_range(first, count)) {
+            for (u32 page = first; page < first + count; ++page) {
+                const u8 next = static_cast<u8>((as_->flags[page] & ~kPermissionMask) | permissions);
+                if (!page_ro_foldable(next)) {
+                    folded_hit = true;
+                    break;
+                }
+            }
+        }
         for (u32 page = first; page < first + count; ++page) {
-            const u8 next = static_cast<u8>((flags_[page] & ~kPermissionMask) | permissions);
-            if ((flags_[page] & kFoldedRo) && !page_ro_foldable(next)) folded_hit = true;
-            flags_[page] = next;
+            const u8 next = static_cast<u8>((as_->flags[page] & ~kPermissionMask) | permissions);
+            as_->flags[page] = next;
             refresh(page);
         }
-        if (folded_hit) flush_folded_ro();
-        else invalidate_topology(address, size);
+        if (folded_hit) {
+            if (shared_address_space_ && !bumped) domain_->bump_folded_ro_epoch();
+            flush_folded_ro();
+        } else {
+            invalidate_topology(address, size);
+        }
         return KIKI_CPU_OK;
     }
 
@@ -754,13 +893,13 @@ public:
     {
         std::vector<kiki_cpu_region_t> runs;
         try {
-            for (const auto &entry : mappings_) {
+            for (const auto &entry : as_->mappings) {
                 const Mapping &mapping = entry.second;
                 const u32 first = page_of(mapping.begin), pages = pages_in(mapping.size);
                 for (u32 i = 0; i < pages;) {
-                    const u8 permissions = flags_[first + i] & kPermissionMask;
+                    const u8 permissions = as_->flags[first + i] & kPermissionMask;
                     u32 j = i + 1;
-                    while (j < pages && (flags_[first + j] & kPermissionMask) == permissions) ++j;
+                    while (j < pages && (as_->flags[first + j] & kPermissionMask) == permissions) ++j;
                     kiki_cpu_region_t region{};
                     region.begin = u64{mapping.begin} + u64{i} * kPageSize;
                     region.end = u64{mapping.begin} + u64{j} * kPageSize - 1;
@@ -781,7 +920,7 @@ public:
         return KIKI_CPU_OK;
     }
 
-    u32 mapping_count() const { return static_cast<u32>(mappings_.size()); }
+    u32 mapping_count() const { return static_cast<u32>(as_->mappings.size()); }
 
     /* Privileged host copies ignore guest permissions but need mappings. */
     kiki_cpu_status_t host_memory(u64 address, void *bytes, size_t size, bool write)
@@ -804,7 +943,7 @@ public:
     {
         const u64 end = address + size;
         for (u64 at = address; at < end; at = (at | kPageMask) + 1) {
-            const u8 flags = flags_[page_of(at)];
+            const u8 flags = as_->flags[page_of(at)];
             if (!(flags & kMapped))
                 return access == KIKI_CPU_READ ? KIKI_CPU_READ_UNMAPPED
                     : access == KIKI_CPU_WRITE ? KIKI_CPU_WRITE_UNMAPPED : KIKI_CPU_FETCH_UNMAPPED;
@@ -817,7 +956,7 @@ public:
 
     kiki_cpu_status_t cmpxchg32(u64 address, u32 expected, u32 desired, bool *stored)
     {
-        if (!(flags_[page_of(address)] & kMapped)) return KIKI_CPU_WRITE_UNMAPPED;
+        if (!(as_->flags[page_of(address)] & kMapped)) return KIKI_CPU_WRITE_UNMAPPED;
         {
             HostMemoryGuard guard(*domain_);
             u32 *word = reinterpret_cast<u32 *>(host_pointer(static_cast<u32>(address)));
@@ -1132,23 +1271,24 @@ public:
     {
         if (!watch_ranges_.empty()) return false;
         const u32 page = page_of(address);
-        if (!page_ro_foldable(flags_[page])) return false;
+        if ((as_->flags[page] & kWatched) || !page_ro_foldable(as_->flags[page])) return false;
         const u32 offset = address & kPageMask;
         const bool spans_next = offset > kPageSize - 8;
         if (spans_next) {
-            if (page + 1 >= kPageCount || !page_ro_foldable(flags_[page + 1])) return false;
+            if (page + 1 >= kPageCount || (as_->flags[page + 1] & kWatched) ||
+                !page_ro_foldable(as_->flags[page + 1])) return false;
         }
         try {
-            if (!domain_->try_fold_ro(reinterpret_cast<uintptr_t>(backing_[page]), kPageSize))
+            if (!domain_->try_fold_ro(reinterpret_cast<uintptr_t>(as_->backing[page]), kPageSize))
                 return false;
             if (spans_next &&
-                !domain_->try_fold_ro(reinterpret_cast<uintptr_t>(backing_[page + 1]), kPageSize))
+                !domain_->try_fold_ro(reinterpret_cast<uintptr_t>(as_->backing[page + 1]), kPageSize))
                 return false;
         } catch (const std::bad_alloc &) {
             return false;
         }
-        flags_[page] |= kFoldedRo;
-        if (spans_next) flags_[page + 1] |= kFoldedRo;
+        if (!folded_ro_bits_.set(page)) return false;
+        if (spans_next && !folded_ro_bits_.set(page + 1)) return false;
         has_folded_ro_ = true;
         if (domain_->boot_profile_enabled)
             domain_->profile_folded_ro_marks.fetch_add(spans_next ? 2u : 1u, std::memory_order_relaxed);
@@ -1187,7 +1327,7 @@ public:
              * page fails on the next page; report that page instead. */
             u64 at = pc;
             if (fetchable(pc)) at = (u64{pc} | kPageMask) + 1;
-            const bool mapped = at < kAddressSpace && (flags_[page_of(at)] & kMapped);
+            const bool mapped = at < kAddressSpace && (as_->flags[page_of(at)] & kMapped);
             const u32 size = (running_ && (running_->Cpsr() & kCpsrThumb)) ? 2 : 4;
             fault_ = Fault{static_cast<u32>(at), size, KIKI_CPU_EXEC,
                 mapped ? KIKI_CPU_FETCH_PROTECTED : KIKI_CPU_FETCH_UNMAPPED, 0};
@@ -1222,7 +1362,7 @@ private:
 
     bool fetchable(u32 address) const
     {
-        const u8 flags = flags_[page_of(address)];
+        const u8 flags = as_->flags[page_of(address)];
         return (flags & kMapped) && (flags & KIKI_CPU_EXEC);
     }
 
@@ -1231,7 +1371,27 @@ private:
     void invalidate_topology(u64 address, u64 size)
     {
         const u64 lead = std::min<u64>(address, 2);
-        invalidate(address - lead, size + lead);
+        const u64 begin = address - lead;
+        const u64 span = size + lead;
+        if (shared_address_space_) {
+            for (kiki_cpu_t *member = owner_->domain->cpus; member; member = member->domain_next)
+                static_cast<Cpu *>(member->implementation)->invalidate(begin, span);
+            return;
+        }
+        invalidate(begin, span);
+    }
+
+    bool any_folded_ro_in_range(u32 first, u32 count) const
+    {
+        if (shared_address_space_) {
+            for (kiki_cpu_t *member = owner_->domain->cpus; member; member = member->domain_next) {
+                const Cpu *peer = static_cast<const Cpu *>(member->implementation);
+                if (peer->has_folded_ro_ && peer->folded_ro_bits_.any_in_range(first, count))
+                    return true;
+            }
+            return false;
+        }
+        return has_folded_ro_ && folded_ro_bits_.any_in_range(first, count);
     }
 
     template<typename T> static void store(void *out, T value) { std::memcpy(out, &value, sizeof(value)); }
@@ -1330,7 +1490,7 @@ private:
         config.arch_version = owner_->model == KIKI_CPU_ARMV5TE
             ? A32::ArchVersion::v5TE : A32::ArchVersion::v7;
         config.page_table = reinterpret_cast<
-            std::array<std::uint8_t *, A32::UserConfig::NUM_PAGE_TABLE_ENTRIES> *>(fast_);
+            std::array<std::uint8_t *, A32::UserConfig::NUM_PAGE_TABLE_ENTRIES> *>(as_->fast);
         /* Accesses that straddle two pages take the callback path: adjacent
          * guest pages need not be adjacent host memory. */
         config.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
@@ -1407,20 +1567,49 @@ private:
         };
         for (const kiki_cpu_hook_t *hook = owner_->hooks; hook; hook = hook->next) add(hook);
         if (extra) add(extra);
+        if (shared_address_space_ && !ranges.empty() && !as_->watch_counts)
+            as_->watch_counts = std::make_unique<u16[]>(kPageCount);
         for (const auto &range : watch_ranges_) mark_watched(range, false);
         watch_ranges_ = std::move(ranges);
         for (const auto &range : watch_ranges_) mark_watched(range, true);
         /* A MEMORY_WRITE hook can modify folded data via kiki_cpu_write_memory
          * mid-block; drop previously folded blocks while any write hook lives. */
-        if (!watch_ranges_.empty() && has_folded_ro_) flush_folded_ro();
+        if (!watch_ranges_.empty()) {
+            if (shared_address_space_) {
+                bool any_folded = has_folded_ro_;
+                for (kiki_cpu_t *member = owner_->domain->cpus; member && !any_folded; member = member->domain_next)
+                    any_folded = static_cast<const Cpu *>(member->implementation)->has_folded_ro_;
+                if (any_folded) {
+                    domain_->bump_folded_ro_epoch();
+                    flush_folded_ro();
+                }
+            } else if (has_folded_ro_) {
+                flush_folded_ro();
+            }
+        }
     }
 
     void mark_watched(const std::pair<u64, u64> &range, bool watched)
     {
         const u32 first = page_of(range.first);
         const u32 last = page_of(range.second - 1);
+        if (shared_address_space_) {
+            if (!as_->watch_counts) return;
+            for (u32 page = first;; ++page) {
+                if (watched) {
+                    if (as_->watch_counts[page] < UINT16_MAX) as_->watch_counts[page]++;
+                } else if (as_->watch_counts[page] > 0) {
+                    as_->watch_counts[page]--;
+                }
+                as_->flags[page] = as_->watch_counts[page]
+                    ? (as_->flags[page] | kWatched) : (as_->flags[page] & ~kWatched);
+                refresh(page);
+                if (page == last) break;
+            }
+            return;
+        }
         for (u32 page = first;; ++page) {
-            flags_[page] = watched ? (flags_[page] | kWatched) : (flags_[page] & ~kWatched);
+            as_->flags[page] = watched ? (as_->flags[page] | kWatched) : (as_->flags[page] & ~kWatched);
             refresh(page);
             if (page == last) break;
         }
@@ -1434,11 +1623,11 @@ private:
      * glibc maps every thread stack readable, writable and executable. */
     void refresh(u32 page)
     {
-        const u8 flags = flags_[page];
+        const u8 flags = as_->flags[page];
         const bool fast = (flags & kMapped) && (flags & KIKI_CPU_READ)
             && (flags & KIKI_CPU_WRITE) && !(flags & kWatched)
             && (announced_code_writes_ || !(flags & KIKI_CPU_EXEC));
-        fast_[page] = fast ? backing_[page] : nullptr;
+        as_->fast[page] = fast ? as_->backing[page] : nullptr;
     }
 
     bool all_mapped(u64 address, size_t size) const
@@ -1446,11 +1635,11 @@ private:
         const u64 end = address + size;
         if (end > kAddressSpace) return false;
         for (u64 at = address & ~u64{kPageMask}; at < end; at += kPageSize)
-            if (!(flags_[page_of(at)] & kMapped)) return false;
+            if (!(as_->flags[page_of(at)] & kMapped)) return false;
         return true;
     }
 
-    u8 *host_pointer(u32 address) const { return backing_[page_of(address)] + (address & kPageMask); }
+    u8 *host_pointer(u32 address) const { return as_->backing[page_of(address)] + (address & kPageMask); }
 
     void copy_out(u32 address, void *bytes, size_t size) const
     {
@@ -1485,16 +1674,16 @@ private:
         bool bumped = false;
         for (u32 i = 0; i < count;) {
             const u32 page = first + i;
-            const u8 f = flags_[page];
-            if (!(f & kMapped) || !backing_[page]) { ++i; continue; }
+            const u8 f = as_->flags[page];
+            if (!(f & kMapped) || !as_->backing[page]) { ++i; continue; }
             const int old_w = (f & KIKI_CPU_WRITE) ? 1 : 0;
             const int w_delta = total_delta < 0 ? -old_w : (new_writable - old_w);
-            u8 *run_host = backing_[page];
+            u8 *run_host = as_->backing[page];
             u32 j = i + 1;
             while (j < count) {
                 const u32 p2 = first + j;
-                const u8 f2 = flags_[p2];
-                if (!(f2 & kMapped) || backing_[p2] != run_host + size_t{j - i} * kPageSize) break;
+                const u8 f2 = as_->flags[p2];
+                if (!(f2 & kMapped) || as_->backing[p2] != run_host + size_t{j - i} * kPageSize) break;
                 const int w2 = (f2 & KIKI_CPU_WRITE) ? 1 : 0;
                 if (w2 != old_w) break;
                 ++j;
@@ -1521,11 +1710,11 @@ private:
         for (u64 at = address; at < end; at = (at | kPageMask) + 1) {
             if (at >= kAddressSpace) break;
             const u32 page = page_of(at);
-            if ((flags_[page] & (kMapped | KIKI_CPU_EXEC | kFetchedExec)) == (kMapped | KIKI_CPU_EXEC)
-                && backing_[page]) {
-                domain_->mark_fetched_exec(reinterpret_cast<uintptr_t>(backing_[page]), kPageSize);
-                flags_[page] |= kFetchedExec;
-                has_fetched_exec_ = true;
+            if ((as_->flags[page] & (kMapped | KIKI_CPU_EXEC)) == (kMapped | KIKI_CPU_EXEC)
+                && !fetched_exec_bits_.test(page) && as_->backing[page]) {
+                domain_->mark_fetched_exec(reinterpret_cast<uintptr_t>(as_->backing[page]), kPageSize);
+                if (fetched_exec_bits_.set(page))
+                    has_fetched_exec_ = true;
             }
         }
     }
@@ -1541,12 +1730,12 @@ private:
     void flush_folded_ro()
     {
         const u64 epoch = domain_->folded_ro_epoch.load(std::memory_order_acquire);
-        if (has_folded_ro_ || has_fetched_exec_) {
-            for (const auto &entry : mappings_) {
-                const u32 first = page_of(entry.second.begin), count = pages_in(entry.second.size);
-                for (u32 i = 0; i < count; ++i) flags_[first + i] &= static_cast<u8>(~(kFoldedRo | kFetchedExec));
-            }
+        if (has_folded_ro_) {
+            folded_ro_bits_.clear_all();
             has_folded_ro_ = false;
+        }
+        if (has_fetched_exec_) {
+            fetched_exec_bits_.clear_all();
             has_fetched_exec_ = false;
         }
         flush();
@@ -1557,9 +1746,9 @@ private:
     {
         if (!has_folded_ro_ || !size || address >= kAddressSpace) return false;
         const u64 end = std::min<u64>(address + size, kAddressSpace);
-        for (u64 at = address & ~u64{kPageMask}; at < end; at += kPageSize)
-            if (flags_[page_of(at)] & kFoldedRo) return true;
-        return false;
+        const u32 first = page_of(address);
+        const u32 last = page_of(end - 1);
+        return folded_ro_bits_.any_in_range(first, last - first + 1);
     }
 
     /* Host writes may change code or folded read-only data (on this CPU or any
@@ -1574,16 +1763,17 @@ private:
                 const u32 page = page_of(at);
                 const size_t offset = static_cast<size_t>(at & kPageMask);
                 const size_t chunk = std::min<size_t>(static_cast<size_t>(end - at), kPageSize - offset);
-                if ((flags_[page] & kMapped) && backing_[page]) {
+                if ((as_->flags[page] & kMapped) && as_->backing[page]) {
                     if (domain_->invalidate_host_range(
-                            reinterpret_cast<uintptr_t>(backing_[page] + offset), chunk, false))
+                            reinterpret_cast<uintptr_t>(as_->backing[page] + offset), chunk,
+                            shared_address_space_))
                         domain_bumped = true;
                 }
                 at += chunk;
             }
         }
         if (domain_bumped || touches_folded_ro(address, size)) flush_folded_ro();
-        else if (touches_code(address, size)) invalidate(address, size);
+        else if (!shared_address_space_ && touches_code(address, size)) invalidate(address, size);
         domain_->monitor.Clear();
     }
 
@@ -1591,7 +1781,7 @@ private:
     {
         const u64 end = address + size;
         for (u64 at = address & ~u64{kPageMask}; at < end; at += kPageSize)
-            if (flags_[page_of(at)] & KIKI_CPU_EXEC) return true;
+            if (as_->flags[page_of(at)] & KIKI_CPU_EXEC) return true;
         return false;
     }
 
@@ -1604,7 +1794,7 @@ private:
                 *status = access == KIKI_CPU_READ ? KIKI_CPU_READ_UNMAPPED : KIKI_CPU_WRITE_UNMAPPED;
                 return false;
             }
-            const u8 flags = flags_[page_of(at)];
+            const u8 flags = as_->flags[page_of(at)];
             if (!(flags & kMapped)) {
                 *status = access == KIKI_CPU_READ ? KIKI_CPU_READ_UNMAPPED : KIKI_CPU_WRITE_UNMAPPED;
                 return false;
@@ -1622,15 +1812,15 @@ private:
         const u32 offset = address & kPageMask;
         if (offset <= kPageSize - size) {
             const u32 page = page_of(address);
-            if ((flags_[page] & (kMapped | KIKI_CPU_EXEC)) != (kMapped | KIKI_CPU_EXEC))
+            if ((as_->flags[page] & (kMapped | KIKI_CPU_EXEC)) != (kMapped | KIKI_CPU_EXEC))
                 return false;
-            std::memcpy(out, backing_[page] + offset, size);
+            std::memcpy(out, as_->backing[page] + offset, size);
             return true;
         }
         const u64 end = u64{address} + size;
         for (u64 at = address; at < end; at = (at | kPageMask) + 1) {
             if (at >= kAddressSpace) return false;
-            const u8 flags = flags_[page_of(at)];
+            const u8 flags = as_->flags[page_of(at)];
             if (!(flags & kMapped) || !(flags & KIKI_CPU_EXEC)) return false;
         }
         copy_out(address, out, size);
@@ -1673,9 +1863,9 @@ private:
         if constexpr (sizeof(T) > 1) single_page = offset <= kPageSize - sizeof(T);
         if (single_page) {
             const u32 page = page_of(address);
-            if ((flags_[page] & (kMapped | KIKI_CPU_READ)) == (kMapped | KIKI_CPU_READ)) {
+            if ((as_->flags[page] & (kMapped | KIKI_CPU_READ)) == (kMapped | KIKI_CPU_READ)) {
                 T value;
-                std::memcpy(&value, backing_[page] + offset, sizeof(T));
+                std::memcpy(&value, as_->backing[page] + offset, sizeof(T));
                 return value;
             }
         }
@@ -1701,9 +1891,9 @@ private:
         if constexpr (sizeof(T) > 1) single_page = offset <= kPageSize - sizeof(T);
         if (single_page) {
             const u32 page = page_of(address);
-            if ((flags_[page] & (kMapped | KIKI_CPU_WRITE | kWatched | KIKI_CPU_EXEC))
+            if ((as_->flags[page] & (kMapped | KIKI_CPU_WRITE | kWatched | KIKI_CPU_EXEC))
                     == (kMapped | KIKI_CPU_WRITE)) {
-                std::memcpy(backing_[page] + offset, &value, sizeof(T));
+                std::memcpy(as_->backing[page] + offset, &value, sizeof(T));
                 return;
             }
         }
@@ -1738,9 +1928,9 @@ private:
          * shrinking the critical section held under ExclusiveMonitor::SpinLock. */
         if ((address & (sizeof(T) - 1)) == 0) {
             const u32 page = page_of(address);
-            if ((flags_[page] & (kMapped | KIKI_CPU_WRITE | kWatched | KIKI_CPU_EXEC))
+            if ((as_->flags[page] & (kMapped | KIKI_CPU_WRITE | kWatched | KIKI_CPU_EXEC))
                     == (kMapped | KIKI_CPU_WRITE)) {
-                T *slot = reinterpret_cast<T *>(backing_[page] + (address & kPageMask));
+                T *slot = reinterpret_cast<T *>(as_->backing[page] + (address & kPageMask));
                 return compare_exchange_guest(slot, expected, value);
             }
         }
@@ -1755,7 +1945,7 @@ private:
         const u64 end = u64{address} + size;
         bool watched = false;
         for (u64 at = address; at < end && !watched; at = (at | kPageMask) + 1)
-            watched = (flags_[page_of(at)] & kWatched) != 0;
+            watched = (as_->flags[page_of(at)] & kWatched) != 0;
         if (!watched) return;
         const kiki_cpu_event_t event{KIKI_CPU_EVENT_MEMORY_WRITE, 0, address, size,
             KIKI_CPU_WRITE, KIKI_CPU_OK, static_cast<int64_t>(value)};
@@ -1800,6 +1990,7 @@ private:
     Domain *domain_;
     size_t processor_ = 0;
     bool slot_ = false;
+    bool shared_address_space_ = false;
     bool announced_code_writes_ = false;
     bool fast_dispatch_ = false;
     bool has_folded_ro_ = false;
@@ -1807,10 +1998,10 @@ private:
     u64 seen_folded_ro_epoch_ = 0;
     size_t code_cache_bytes_ = size_t{64} << 20;
 
-    u8 **fast_ = nullptr;    /* dynarmic page table: host page or null */
-    u8 **backing_ = nullptr; /* host page of every mapped guest page */
-    u8 *flags_ = nullptr;    /* permissions, kMapped, kWatched */
-    std::map<u32, Mapping> mappings_;
+    AddressSpace owned_as_;
+    AddressSpace *as_ = nullptr;
+    SparsePageBitset folded_ro_bits_;
+    SparsePageBitset fetched_exec_bits_;
 
     ArchState arch_;
     std::shared_ptr<Coprocessor> cp15_;
@@ -1840,8 +2031,15 @@ Domain *state(kiki_cpu_domain_t *domain) { return static_cast<Domain *>(domain->
 
 kiki_cpu_status_t domain_open(kiki_cpu_domain_t *domain)
 {
-    domain->implementation = new (std::nothrow) Domain;
-    return domain->implementation ? KIKI_CPU_OK : KIKI_CPU_NO_MEMORY;
+    auto *impl = new (std::nothrow) Domain;
+    if (!impl) return KIKI_CPU_NO_MEMORY;
+    impl->shared_address_space = (domain->flags & KIKI_CPU_DOMAIN_SHARED_ADDRESS_SPACE) != 0;
+    if (impl->shared_address_space && !impl->shared_as.init()) {
+        delete impl;
+        return KIKI_CPU_NO_MEMORY;
+    }
+    domain->implementation = impl;
+    return KIKI_CPU_OK;
 }
 
 void domain_close(kiki_cpu_domain_t *domain) { delete state(domain); }

@@ -89,7 +89,7 @@ static int domain_flags(void)
 {
     int result = 0;
     kiki_cpu_domain_t *domain = NULL;
-    CHECK(kiki_cpu_domain_create_ex(kiki_cpu_dynarmic_backend(), KIKI_CPU_ARMV7, 4u, &domain) ==
+    CHECK(kiki_cpu_domain_create_ex(kiki_cpu_dynarmic_backend(), KIKI_CPU_ARMV7, 8u, &domain) ==
         KIKI_CPU_INVALID_ARGUMENT);
     OK(kiki_cpu_domain_create_ex(kiki_cpu_dynarmic_backend(), KIKI_CPU_ARMV7,
         KIKI_CPU_DOMAIN_ANNOUNCED_CODE_WRITES | KIKI_CPU_DOMAIN_SHARED_EXCLUSIVES, &domain));
@@ -354,12 +354,95 @@ cleanup:
     return result;
 }
 
+static bool count_writes_cb(kiki_cpu_t *cpu, const kiki_cpu_event_t *event, void *user)
+{
+    (void)cpu;
+    (void)event;
+    (*(int *)user)++;
+    return false;
+}
+
+static int shared_address_space_coherence(void)
+{
+    int result = 0;
+    kiki_cpu_domain_t *domain = NULL;
+    kiki_cpu_t *cpu = NULL;
+    kiki_cpu_t *peer = NULL;
+    kiki_cpu_hook_t *watch = NULL;
+
+    OK(kiki_cpu_domain_create_ex(kiki_cpu_dynarmic_backend(), KIKI_CPU_ARMV7,
+        KIKI_CPU_DOMAIN_ANNOUNCED_CODE_WRITES | KIKI_CPU_DOMAIN_SHARED_ADDRESS_SPACE,
+        &domain));
+    OK(kiki_cpu_create(domain, &cpu));
+    OK(kiki_cpu_create(domain, &peer));
+
+    /* Mapping on cpu is immediately visible to peer; duplicate map rejects. */
+    OK(kiki_cpu_map_anonymous(cpu, 0x10000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_EXEC));
+    CHECK(kiki_cpu_map_anonymous(peer, 0x10000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_EXEC) ==
+        KIKI_CPU_MAP_ERROR);
+    OK(kiki_cpu_map_anonymous(cpu, 0x20000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_WRITE));
+
+    /* 0x10000: ldr r0, [pc, #0] -> reads literal 0x10008 */
+    uint32_t prog[3] = { UINT32_C(0xe59f0000), UINT32_C(0xe1a00000), UINT32_C(0x12345678) };
+    OK(kiki_cpu_write_memory(cpu, 0x10000, prog, sizeof(prog)));
+    OK(run_one(cpu, 0x10000));
+    OK(run_one(peer, 0x10000));
+    CHECK(gpr(cpu, 0) == UINT32_C(0x12345678));
+    CHECK(gpr(peer, 0) == UINT32_C(0x12345678));
+
+    /* Host write invalidates folded RO constant on BOTH cpu and peer. */
+    uint32_t updated = UINT32_C(0x87654321);
+    OK(kiki_cpu_write_memory(cpu, 0x10008, &updated, sizeof(updated)));
+    OK(run_one(cpu, 0x10000));
+    OK(run_one(peer, 0x10000));
+    CHECK(gpr(cpu, 0) == updated);
+    CHECK(gpr(peer, 0) == updated);
+
+    /* Per-CPU MEMORY_WRITE watch fires ONLY for the hooked CPU while keeping
+     * shared memory coherent for both. */
+    uint32_t st = STR_R1_AT_R2;
+    OK(kiki_cpu_map_anonymous(cpu, 0x30000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_EXEC));
+    OK(kiki_cpu_write_memory(cpu, 0x30000, &st, sizeof(st)));
+    int watch_hits = 0;
+    OK(kiki_cpu_hook_add(cpu, KIKI_CPU_EVENT_MEMORY_WRITE, 0x20000, 0x21000,
+        count_writes_cb, &watch_hits, &watch));
+    OK(set_gpr(cpu, 1, 0xaaaa1111u));
+    OK(set_gpr(cpu, 2, 0x20000));
+    OK(run_one(cpu, 0x30000));
+    CHECK(watch_hits == 1);
+    OK(set_gpr(peer, 1, 0xbbbb2222u));
+    OK(set_gpr(peer, 2, 0x20000));
+    OK(run_one(peer, 0x30000));
+    CHECK(watch_hits == 1);
+    uint32_t observed = 0;
+    OK(kiki_cpu_read_memory(cpu, 0x20000, &observed, sizeof(observed)));
+    CHECK(observed == 0xbbbb2222u);
+
+    /* Destroying peer keeps shared mappings alive for cpu. */
+    kiki_cpu_destroy(peer);
+    peer = NULL;
+    OK(run_one(cpu, 0x10000));
+    CHECK(gpr(cpu, 0) == updated);
+
+    /* Unmap drops mapping cleanly. */
+    OK(kiki_cpu_unmap(cpu, 0x10000, PAGE_BYTES));
+    CHECK(run_one(cpu, 0x10000) == KIKI_CPU_FETCH_UNMAPPED);
+
+cleanup:
+    if (watch) kiki_cpu_hook_remove(watch);
+    kiki_cpu_destroy(peer);
+    kiki_cpu_destroy(cpu);
+    if (domain) (void)kiki_cpu_domain_destroy(domain);
+    return result;
+}
+
 int main(void)
 {
     int failures = domain_flags();
     failures |= store_over_translated_code(false);
     failures |= store_over_translated_code(true);
     failures |= readonly_constant_folding_coherence();
+    failures |= shared_address_space_coherence();
     if (failures) {
         fprintf(stderr, "ANNOUNCED CODE WRITES FAIL\n");
         return 1;

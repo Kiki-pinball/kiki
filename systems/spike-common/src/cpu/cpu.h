@@ -159,13 +159,20 @@ enum {
      * cacheflush does for user code. A backend may then let guest stores to
      * writable executable pages skip its own translation invalidation. It
      * never relaxes permissions; host writes keep their existing obligations. */
-    KIKI_CPU_DOMAIN_ANNOUNCED_CODE_WRITES = 2u
+    KIKI_CPU_DOMAIN_ANNOUNCED_CODE_WRITES = 2u,
+    /* All CPUs in the domain share one canonical guest address space. Topology
+     * edits applied through any member update the domain-wide mappings and
+     * invalidate translations on every member; callers must quiesce all members
+     * before editing topology or adding/removing MEMORY_WRITE hooks. Per-CPU
+     * code/write hook delivery stays per-CPU. */
+    KIKI_CPU_DOMAIN_SHARED_ADDRESS_SPACE = 4u
 };
 /* create() defaults to shared exclusives. flags=0 preserves kernels whose
  * scheduler clears local reservations instead of installing a shared monitor. */
 kiki_cpu_status_t kiki_cpu_domain_create_ex(const kiki_cpu_backend_t *backend,
     kiki_cpu_model_t model, uint32_t flags, kiki_cpu_domain_t **out);
 kiki_cpu_domain_t *kiki_cpu_get_domain(const kiki_cpu_t *cpu);
+uint32_t kiki_cpu_domain_flags(const kiki_cpu_domain_t *domain);
 /* Only profiles of the same architecture may share a domain. */
 kiki_cpu_status_t kiki_cpu_create_model(kiki_cpu_domain_t *domain,
     kiki_cpu_model_t model, kiki_cpu_t **out);

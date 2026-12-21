@@ -174,17 +174,6 @@ int kiki_display_frame_init(
 		store->slots[index].presented_us = 0;
 		store->slots[index].pixels = NULL;
 	}
-
-	for (size_t index = 0; index < KIKI_DISPLAY_FRAME_SLOT_COUNT; ++index) {
-		store->slots[index].pixels = malloc(store->info.frame_bytes);
-		if (!store->slots[index].pixels) {
-			for (size_t release = 0; release < index; ++release) {
-				free(store->slots[release].pixels);
-				store->slots[release].pixels = NULL;
-			}
-			return 0;
-		}
-	}
 	store->initialized = 1;
 	return 1;
 }
@@ -277,6 +266,20 @@ int kiki_display_frame_begin_write(
 			&store->write_in_progress, 0, memory_order_release);
 		end_operation(&store->active_producers);
 		return 0;
+	}
+	if (!slot->pixels) {
+		slot->pixels = malloc(store->info.frame_bytes);
+		if (!slot->pixels) {
+			atomic_store_explicit(
+				&slot->state, KIKI_DISPLAY_SLOT_FREE,
+				memory_order_release);
+			atomic_fetch_add_explicit(
+				&store->dropped_frames, 1, memory_order_relaxed);
+			atomic_store_explicit(
+				&store->write_in_progress, 0, memory_order_release);
+			end_operation(&store->active_producers);
+			return 0;
+		}
 	}
 
 	out_write->store = store;

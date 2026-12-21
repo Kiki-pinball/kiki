@@ -413,6 +413,7 @@ typedef struct {
 	uint8_t *page_present;
 	uint32_t present_page_count;
 	uint32_t protection_edits_since_compaction;
+	uint8_t is_stack;
 	/* This is a non-owning guest-address view. Only backing->origin owns the
 	 * host allocation or file view. Topology-changing syscalls are exclusive,
 	 * so the backing reference count does not need to be atomic. */
@@ -762,6 +763,8 @@ typedef struct {
 	uint64_t mmap_file_view_bytes;
 	uint64_t stack_mapping_count;
 	uint64_t stack_mapping_bytes;
+	uint64_t worker_stack_peak_bytes;
+	uint64_t worker_stack_sampled_count;
 	uint64_t agent_defer_count;
 	uint64_t agent_defer_park;
 	uint64_t agent_defer_timeout;
@@ -778,6 +781,7 @@ struct arm32_linux_impl {
 	uint32_t brk_base;
 	uint32_t brk_current;
 	uint32_t brk_limit;
+	size_t heap_committed_size;
 	uint32_t mmap_cursor;
 	uint32_t mmap_base;
 	uint32_t mmap_limit;
@@ -808,6 +812,7 @@ struct arm32_linux_impl {
 	int concurrent_execution;
 	kiki_cpu_domain_t *cpu_domain;
 	int owns_cpu_domain;
+	int shared_address_space;
 	int kuser_helpers;
 	uint32_t frame_timer_callback_address;
 	uint32_t frame_timer_callback_argument;
@@ -1166,6 +1171,7 @@ typedef struct {
 	const void *backing;
 	uint32_t backing_retained;
 	uint32_t page_count;
+	uint32_t committed_pages;
 	uint8_t *page_protections;
 	uint8_t *page_present;
 } arm32_checkpoint_region_t;
@@ -1957,6 +1963,33 @@ static void boot_profile_freeze(arm32_linux_impl_t *impl)
 	host_mutex_unlock(&impl->state_lock);
 }
 
+static uint64_t measure_stack_depth_bytes(
+	const uint8_t *host, uint32_t size, const uint8_t *protections,
+	const uint8_t *present)
+{
+	if (!host || !size)
+		return 0u;
+	uint32_t page_count = size / ARM32_PAGE_SIZE;
+	for (uint32_t page = 0; page < page_count; page++) {
+		if (present && !present[page])
+			continue;
+		if (protections && protections[page] == 0u)
+			continue;
+		const uint64_t *words =
+			(const uint64_t *)(host + (size_t)page * ARM32_PAGE_SIZE);
+		size_t word_count = ARM32_PAGE_SIZE / sizeof(uint64_t);
+		for (size_t w = 0; w < word_count; w++) {
+			if (words[w] != 0u) {
+				uint64_t lowest =
+					(uint64_t)page * ARM32_PAGE_SIZE +
+					(uint64_t)w * sizeof(uint64_t);
+				return (uint64_t)size - lowest;
+			}
+		}
+	}
+	return 0u;
+}
+
 static void boot_profile_dump(arm32_linux_impl_t *impl)
 {
 	arm32_boot_profile_t *bp = impl->boot_profile;
@@ -2045,10 +2078,36 @@ static void boot_profile_dump(arm32_linux_impl_t *impl)
 	        (unsigned long long)bp->read_calls,
 	        (double)bp->read_bytes / (1024.0 * 1024.0),
 	        (double)bp->read_ns / 1e6);
+	uint64_t main_stack_peak_bytes = 0u;
+	uint64_t worker_stack_peak_bytes = bp->worker_stack_peak_bytes;
+	uint64_t worker_stack_sampled = bp->worker_stack_sampled_count;
+	for (size_t i = 0; i < impl->fixed_region_count; i++) {
+		const arm32_fixed_region_t *fixed = &impl->fixed_regions[i];
+		if (fixed->region.memory && fixed->region.memory->host &&
+		    fixed->region.memory->base == ARM32_PROCESS_STACK_BASE) {
+			main_stack_peak_bytes = measure_stack_depth_bytes(
+				(const uint8_t *)fixed->region.memory->host,
+				(uint32_t)fixed->region.memory->size,
+				fixed->page_protections, NULL);
+			break;
+		}
+	}
+	for (int i = 0; i < ARM32_LINUX_MAP_MAX; i++) {
+		const arm32_mapping_t *m = &impl->mappings[i];
+		if (!m->active || !m->is_stack || !m->memory.host)
+			continue;
+		uint64_t depth = measure_stack_depth_bytes(
+			(const uint8_t *)m->memory.host, m->size,
+			m->page_protections, m->page_present);
+		worker_stack_sampled++;
+		if (depth > worker_stack_peak_bytes)
+			worker_stack_peak_bytes = depth;
+	}
 	(void)kiki_run_log_printf("boot_profile.log",
 	        "[boot-profile-mem] brk_calls=%llu brk_peak_mb=%.2f "
 	        "mmap_anon=%llu(%.2fMB) mmap_file=%llu(%.2fMB) mmap_view=%llu(%.2fMB) "
-	        "stacks=%llu(%.2fMB) spi_handoffs=%llu(%.2fms) "
+	        "stacks=%llu(%.2fMB) main_stk_kb=%.1f worker_stk_max_kb=%.1f(n=%llu) "
+	        "spi_handoffs=%llu(%.2fms) "
 	        "agent_defers=%llu(park=%llu,to=%llu) startup_hooks=%llu\n",
 	        (unsigned long long)bp->brk_calls,
 	        (double)brk_peak_bytes / (1024.0 * 1024.0),
@@ -2060,6 +2119,9 @@ static void boot_profile_dump(arm32_linux_impl_t *impl)
 	        (double)bp->mmap_file_view_bytes / (1024.0 * 1024.0),
 	        (unsigned long long)bp->stack_mapping_count,
 	        (double)bp->stack_mapping_bytes / (1024.0 * 1024.0),
+	        (double)main_stack_peak_bytes / 1024.0,
+	        (double)worker_stack_peak_bytes / 1024.0,
+	        (unsigned long long)worker_stack_sampled,
 	        (unsigned long long)spi_count,
 	        (double)spi_ns / 1e6,
 	        (unsigned long long)bp->agent_defer_count,
@@ -3932,6 +3994,14 @@ static void zero_backing_mutation(void *backing, size_t size, void *user)
 	memset(backing, 0, size);
 }
 
+static int process_has_region_headroom(
+	arm32_linux_impl_t *impl, uint32_t additional);
+static kiki_cpu_status_t map_process_memory(
+	kiki_cpu_t *cpu, uint64_t address, size_t size, uint32_t protection,
+	void *host, int host_ram);
+static int attach_memory_with_page_protections(
+	kiki_cpu_t *cpu, const guest_mem_t *memory, const uint8_t *pages);
+
 static int32_t sys_brk(arm32_linux_impl_t *impl, uint32_t requested)
 {
 	if (!requested)
@@ -3945,20 +4015,91 @@ static int32_t sys_brk(arm32_linux_impl_t *impl, uint32_t requested)
 		host_mutex_unlock(&impl->state_lock);
 		return (int32_t)impl->brk_current;
 	}
-	if (requested < impl->brk_current) {
-		uint64_t released_base =
-			((uint64_t)requested + ARM32_PAGE_SIZE - 1u) &
-			~((uint64_t)ARM32_PAGE_SIZE - 1u);
-		uint64_t released_end =
-			((uint64_t)impl->brk_current + ARM32_PAGE_SIZE - 1u) &
-			~((uint64_t)ARM32_PAGE_SIZE - 1u);
-		if (released_base < released_end) {
-			void *released = guest_to_host(&impl->heap, released_base);
-			if (released && mutate_process_backing(impl, released,
-			        (size_t)(released_end - released_base), zero_backing_mutation,
-			        NULL) != KIKI_CPU_OK)
+	uint64_t new_committed64 =
+		((uint64_t)(requested - impl->brk_base) + ARM32_PAGE_SIZE - 1u) &
+		~((uint64_t)ARM32_PAGE_SIZE - 1u);
+	size_t new_committed = (size_t)new_committed64;
+	size_t old_committed = impl->heap_committed_size;
+	if (new_committed > old_committed) {
+		uint32_t delta_base = impl->brk_base + (uint32_t)old_committed;
+		size_t delta_size = new_committed - old_committed;
+		if (!process_has_region_headroom(impl, 1u) ||
+		    guest_mem_set_committed(&impl->heap, new_committed) != 0)
+			return (int32_t)impl->brk_current;
+		kiki_cpu_t *mapped[ARM32_LINUX_THREAD_MAX];
+		size_t mapped_count = 0;
+		for (arm32_linux_thread_t *thread = impl->threads; thread;
+		     thread = thread->next) {
+			if (map_process_memory(
+			        thread->cpu, delta_base, delta_size,
+			        KIKI_CPU_READ | KIKI_CPU_WRITE,
+			        (uint8_t *)impl->heap.host + old_committed,
+			        impl->heap.host_ram) != KIKI_CPU_OK) {
+				while (mapped_count)
+					(void)kiki_cpu_unmap(
+						mapped[--mapped_count], delta_base, delta_size);
+				(void)guest_mem_set_committed(&impl->heap, old_committed);
 				return (int32_t)impl->brk_current;
+			}
+			mapped[mapped_count++] = thread->cpu;
+			if (impl->shared_address_space)
+				break;
 		}
+		memset(impl->heap_page_protections + (old_committed / ARM32_PAGE_SIZE),
+		       KIKI_CPU_READ | KIKI_CPU_WRITE,
+		       delta_size / ARM32_PAGE_SIZE);
+		impl->heap_committed_size = new_committed;
+	} else if (new_committed < old_committed) {
+		uint32_t delta_base = impl->brk_base + (uint32_t)new_committed;
+		size_t delta_size = old_committed - new_committed;
+		if (!process_has_region_headroom(impl, 2u))
+			return (int32_t)impl->brk_current;
+		kiki_cpu_t *unmapped[ARM32_LINUX_THREAD_MAX];
+		size_t unmapped_count = 0;
+		int shrink_failed = 0;
+		for (arm32_linux_thread_t *thread = impl->threads; thread;
+		     thread = thread->next) {
+			if (kiki_cpu_unmap(thread->cpu, delta_base, delta_size) != KIKI_CPU_OK) {
+				shrink_failed = 1;
+				break;
+			}
+			unmapped[unmapped_count++] = thread->cpu;
+			if (impl->shared_address_space)
+				break;
+		}
+		if (!shrink_failed &&
+		    guest_mem_set_committed(&impl->heap, new_committed) != 0)
+			shrink_failed = 1;
+		if (shrink_failed) {
+			uint8_t *delta_prots =
+				impl->heap_page_protections + (new_committed / ARM32_PAGE_SIZE);
+			guest_mem_t delta_view = impl->heap;
+			delta_view.base = delta_base;
+			delta_view.size = delta_size;
+			delta_view.host = (uint8_t *)impl->heap.host + new_committed;
+			int rollback_failed = 0;
+			while (unmapped_count) {
+				kiki_cpu_t *cpu = unmapped[--unmapped_count];
+				if (attach_memory_with_page_protections(
+				        cpu, &delta_view, delta_prots) != 0)
+					rollback_failed = 1;
+			}
+			if (rollback_failed) {
+				host_mutex_lock(&impl->state_lock);
+				if (impl->fault_error == KIKI_CPU_OK) {
+					impl->fault_tid = impl->dispatch_thread
+						? impl->dispatch_thread->tid : 0;
+					impl->fault_pc = impl->dispatch_thread
+						? impl->dispatch_thread->current_pc : 0;
+					impl->fault_error = KIKI_CPU_BACKEND_ERROR;
+				}
+				request_process_stop_locked(impl);
+				host_mutex_unlock(&impl->state_lock);
+				wake_device_waiters_for_stop(impl, 1);
+			}
+			return (int32_t)impl->brk_current;
+		}
+		impl->heap_committed_size = new_committed;
 	}
 	impl->brk_current = requested;
 	if (impl->boot_profile) {
@@ -7839,9 +7980,11 @@ static void track_page_protections(
 			fixed->page_protections, fixed->region.memory->base,
 			(uint32_t)fixed->region.memory->size, address, size, protection);
 	}
-	update_page_protections(
-		impl->heap_page_protections, impl->heap.base, (uint32_t)impl->heap.size,
-		address, size, protection);
+	if (impl->heap_committed_size)
+		update_page_protections(
+			impl->heap_page_protections, impl->heap.base,
+			(uint32_t)impl->heap_committed_size,
+			address, size, protection);
 	for (int index = 0; index < ARM32_LINUX_MAP_MAX; index++) {
 		arm32_mapping_t *mapping = &impl->mappings[index];
 		if (!mapping->active) continue;
@@ -8205,6 +8348,8 @@ static int attach_mapping_to_process(
 			return -1;
 		}
 		attached[count++] = thread->cpu;
+		if (impl->shared_address_space)
+			break;
 	}
 	return 0;
 }
@@ -8212,11 +8357,14 @@ static int attach_mapping_to_process(
 static int apply_mapping_protections_to_process(
 	arm32_linux_impl_t *impl, const arm32_mapping_t *mapping)
 {
-	for (arm32_linux_thread_t *thread = impl->threads; thread; thread = thread->next)
+	for (arm32_linux_thread_t *thread = impl->threads; thread; thread = thread->next) {
 		if (apply_page_protections(
 		        thread->cpu, mapping->base, mapping->size,
 		        mapping->page_protections) != 0)
 			return -1;
+		if (impl->shared_address_space)
+			break;
+	}
 	return 0;
 }
 
@@ -8224,9 +8372,12 @@ static int process_has_region_headroom(
 	arm32_linux_impl_t *impl, uint32_t additional)
 {
 	for (arm32_linux_thread_t *thread = impl->threads; thread;
-	     thread = thread->next)
+	     thread = thread->next) {
 		if (!guest_cpu_has_region_headroom(thread->cpu, additional))
 			return 0;
+		if (impl->shared_address_space)
+			break;
+	}
 	return 1;
 }
 
@@ -8292,10 +8443,13 @@ static arm32_mapping_compaction_result_t compact_mapping_in_process(
 	uint32_t protection_runs = page_protection_run_count(
 		mapping->size, mapping->page_protections);
 	for (arm32_linux_thread_t *thread = impl->threads; thread;
-	     thread = thread->next)
+	     thread = thread->next) {
 		if (!mapping_can_be_compacted(
 		        thread->cpu, mapping, protection_runs))
 			return ARM32_MAPPING_COMPACTION_UNAVAILABLE;
+		if (impl->shared_address_space)
+			break;
+	}
 	for (arm32_linux_thread_t *thread = impl->threads; thread;
 	     thread = thread->next) {
 		if (kiki_cpu_unmap(thread->cpu, mapping->base, mapping->size) != KIKI_CPU_OK ||
@@ -8323,6 +8477,8 @@ static arm32_mapping_compaction_result_t compact_mapping_in_process(
 			}
 			return ARM32_MAPPING_COMPACTION_UNAVAILABLE;
 		}
+		if (impl->shared_address_space)
+			break;
 	}
 	mapping->protection_edits_since_compaction = 0;
 	return ARM32_MAPPING_COMPACTED;
@@ -8331,8 +8487,11 @@ static arm32_mapping_compaction_result_t compact_mapping_in_process(
 static void detach_mapping_from_process(
 	arm32_linux_impl_t *impl, const arm32_mapping_t *mapping)
 {
-	for (arm32_linux_thread_t *thread = impl->threads; thread; thread = thread->next)
+	for (arm32_linux_thread_t *thread = impl->threads; thread; thread = thread->next) {
 		(void)kiki_cpu_unmap(thread->cpu, mapping->base, mapping->size);
+		if (impl->shared_address_space)
+			break;
+	}
 }
 
 static int unmap_mapping_from_process(
@@ -8352,6 +8511,8 @@ static int unmap_mapping_from_process(
 			return -1;
 		}
 		unmapped[count++] = thread->cpu;
+		if (impl->shared_address_space)
+			break;
 	}
 	return 0;
 }
@@ -8360,12 +8521,18 @@ static int protect_process_raw(
 	arm32_linux_impl_t *impl, uint32_t address, uint32_t size,
 	uint32_t protection)
 {
-	for (arm32_linux_thread_t *thread = impl->threads; thread; thread = thread->next)
+	for (arm32_linux_thread_t *thread = impl->threads; thread; thread = thread->next) {
 		if (!guest_cpu_has_region_headroom(thread->cpu, 2u))
 			return -1;
-	for (arm32_linux_thread_t *thread = impl->threads; thread; thread = thread->next)
+		if (impl->shared_address_space)
+			break;
+	}
+	for (arm32_linux_thread_t *thread = impl->threads; thread; thread = thread->next) {
 		if (kiki_cpu_protect(thread->cpu, address, size, protection) != KIKI_CPU_OK)
 			return -1;
+		if (impl->shared_address_space)
+			break;
+	}
 	return 0;
 }
 
@@ -8379,14 +8546,16 @@ static uint32_t tracked_page_protection(
 			(uint32_t)fixed->region.memory->size, address);
 		if (protection) return protection;
 	}
-	uint32_t protection = page_protection_at(
-		impl->heap_page_protections, impl->heap.base,
-		(uint32_t)impl->heap.size, address);
-	if (protection) return protection;
+	if (impl->heap_committed_size) {
+		uint32_t protection = page_protection_at(
+			impl->heap_page_protections, impl->heap.base,
+			(uint32_t)impl->heap_committed_size, address);
+		if (protection) return protection;
+	}
 	for (int index = 0; index < ARM32_LINUX_MAP_MAX; index++) {
 		arm32_mapping_t *mapping = &impl->mappings[index];
 		if (!mapping->active) continue;
-		protection = page_protection_at(
+		uint32_t protection = page_protection_at(
 			mapping->page_protections, mapping->base, mapping->size, address);
 		if (protection || mapping_containing(impl, address, ARM32_PAGE_SIZE) == mapping)
 			return protection;
@@ -8401,6 +8570,8 @@ static void restore_process_protections(
 		uint64_t end = (uint64_t)address + size;
 		for (uint64_t page = address; page < end; page += ARM32_PAGE_SIZE)
 			(void)kiki_cpu_protect(thread->cpu, page, ARM32_PAGE_SIZE, tracked_page_protection(impl, (uint32_t)page));
+		if (impl->shared_address_space)
+			break;
 	}
 }
 
@@ -8684,6 +8855,7 @@ static int32_t sys_mmap2(arm32_linux_impl_t *impl, const uint32_t arguments[7])
 		}
 	}
 	mapping->active = 1;
+	mapping->is_stack = stack_mapping ? 1u : 0u;
 	mapping->page_protections = create_page_protections(
 		size, guest_cpu_protection(protection));
 	mapping->page_present = create_page_presence(size);
@@ -9184,6 +9356,8 @@ static int32_t sys_munmap(arm32_linux_impl_t *impl, uint32_t address, uint32_t l
 			return -L_ENOMEM;
 		}
 		thread_count++;
+		if (impl->shared_address_space)
+			break;
 	}
 	if (!thread_count ||
 	    operation_count > SIZE_MAX / thread_count ||
@@ -9220,6 +9394,8 @@ static int32_t sys_munmap(arm32_linux_impl_t *impl, uint32_t address, uint32_t l
 			undo[undo_count].mapping = entry->source;
 			undo_count++;
 		}
+		if (impl->shared_address_space)
+			break;
 	}
 	free(undo);
 
@@ -12457,13 +12633,13 @@ static void recorded_mapping(
 			return;
 		}
 	}
-	if (address >= impl->heap.base &&
-	    address < (uint64_t)impl->heap.base + impl->heap.size) {
+	if (impl->heap_committed_size && address >= impl->heap.base &&
+	    address < (uint64_t)impl->heap.base + impl->heap_committed_size) {
 		*base = impl->heap.base;
-		*size = (uint32_t)impl->heap.size;
+		*size = (uint32_t)impl->heap_committed_size;
 		*protection = page_protection_at(
 			impl->heap_page_protections, impl->heap.base,
-			(uint32_t)impl->heap.size, address);
+			(uint32_t)impl->heap_committed_size, address);
 		return;
 	}
 	arm32_mapping_t *mapping = mapping_containing(impl, address, 1u);
@@ -13769,23 +13945,26 @@ static bool on_kuser_helper(
 static int map_kuser_page(arm32_linux_thread_t *thread, const char **error)
 {
 	kiki_cpu_t *cpu = thread->cpu;
-	if (kiki_cpu_map_anonymous(
-	        cpu, ARM32_KUSER_PAGE_BASE, ARM32_KUSER_PAGE_SIZE,
-	        KIKI_CPU_READ | KIKI_CPU_EXEC) != KIKI_CPU_OK) {
-		if (error) *error = "cannot map the ARM kuser helper page";
-		return -1;
+	if (!thread->process->shared_address_space ||
+	    thread == thread->process->main_thread) {
+		if (kiki_cpu_map_anonymous(
+		        cpu, ARM32_KUSER_PAGE_BASE, ARM32_KUSER_PAGE_SIZE,
+		        KIKI_CPU_READ | KIKI_CPU_EXEC) != KIKI_CPU_OK) {
+			if (error) *error = "cannot map the ARM kuser helper page";
+			return -1;
+		}
+		const uint32_t ret = ARM32_ARM_MOV_PC_LR;
+		const uint32_t version = ARM32_KUSER_HELPER_VERSION_VALUE;
+		if (kiki_cpu_write_memory(thread->cpu, ARM32_KUSER_MEMORY_BARRIER, &ret, sizeof(ret)) != KIKI_CPU_OK ||
+		    kiki_cpu_write_memory(thread->cpu, ARM32_KUSER_CMPXCHG, &ret, sizeof(ret)) != KIKI_CPU_OK ||
+		    kiki_cpu_write_memory(thread->cpu, ARM32_KUSER_GET_TLS, &ret, sizeof(ret)) != KIKI_CPU_OK ||
+		    kiki_cpu_write_memory(
+		        thread->cpu, ARM32_KUSER_HELPER_VERSION_ADDR, &version, sizeof(version)) != KIKI_CPU_OK) {
+			if (error) *error = "cannot populate the ARM kuser helper page";
+			return -1;
+		}
 	}
 	thread->kuser_page_mapped = 1;
-	const uint32_t ret = ARM32_ARM_MOV_PC_LR;
-	const uint32_t version = ARM32_KUSER_HELPER_VERSION_VALUE;
-	if (kiki_cpu_write_memory(thread->cpu, ARM32_KUSER_MEMORY_BARRIER, &ret, sizeof(ret)) != KIKI_CPU_OK ||
-	    kiki_cpu_write_memory(thread->cpu, ARM32_KUSER_CMPXCHG, &ret, sizeof(ret)) != KIKI_CPU_OK ||
-	    kiki_cpu_write_memory(thread->cpu, ARM32_KUSER_GET_TLS, &ret, sizeof(ret)) != KIKI_CPU_OK ||
-	    kiki_cpu_write_memory(
-	        thread->cpu, ARM32_KUSER_HELPER_VERSION_ADDR, &version, sizeof(version)) != KIKI_CPU_OK) {
-		if (error) *error = "cannot populate the ARM kuser helper page";
-		return -1;
-	}
 	if (kiki_cpu_hook_add_quiescent(
 	        cpu, KIKI_CPU_EVENT_INSTRUCTION, ARM32_KUSER_MEMORY_BARRIER,
 	        (uint64_t)(ARM32_KUSER_GET_TLS) + 1u, on_kuser_helper, thread,
@@ -14083,11 +14262,13 @@ static int reserve_process_memory_region_headroom(
 			return -1;
 		required += runs;
 	}
-	uint32_t heap_runs = page_protection_run_count(
-		(uint32_t)impl->heap.size, impl->heap_page_protections);
-	if (!heap_runs)
-		return -1;
-	required += heap_runs;
+	if (impl->heap_committed_size) {
+		uint32_t heap_runs = page_protection_run_count(
+			(uint32_t)impl->heap_committed_size, impl->heap_page_protections);
+		if (!heap_runs)
+			return -1;
+		required += heap_runs;
+	}
 	for (int index = 0; index < ARM32_LINUX_MAP_MAX; index++) {
 		const arm32_mapping_t *mapping = &impl->mappings[index];
 		if (!mapping->active) continue;
@@ -14128,6 +14309,8 @@ static int collect_initial_maps(
 static int attach_process_memory(arm32_linux_thread_t *thread)
 {
 	arm32_linux_impl_t *impl = thread->process;
+	if (impl->shared_address_space)
+		return 0;
 	if (reserve_process_memory_region_headroom(impl, thread->cpu) != 0)
 		return -1;
 	kiki_cpu_mapping_t *entries = (kiki_cpu_mapping_t *)calloc(
@@ -14151,9 +14334,13 @@ static int attach_process_memory(arm32_linux_thread_t *thread)
 		KIKI_CPU_READ | KIKI_CPU_EXEC, impl->return_trampoline.host,
 		impl->return_trampoline.host_ram ? KIKI_CPU_MAPPING_HOST_RAM : 0,
 	};
-	if (collect_initial_maps(
-	        entries, &count, &impl->heap, impl->heap_page_protections) != 0)
-		goto finished;
+	if (impl->heap_committed_size) {
+		guest_mem_t heap_view = impl->heap;
+		heap_view.size = impl->heap_committed_size;
+		if (collect_initial_maps(
+		        entries, &count, &heap_view, impl->heap_page_protections) != 0)
+			goto finished;
+	}
 	for (int index = 0; index < ARM32_LINUX_MAP_MAX; index++) {
 		arm32_mapping_t *mapping = &impl->mappings[index];
 		if (!mapping->active) continue;
@@ -14994,6 +15181,8 @@ static int checkpoint_capture_regions(
 		checkpoint_error(error, "cannot copy checkpoint heap topology");
 		return -1;
 	}
+	checkpoint->regions[region - 1u].committed_pages =
+		(uint32_t)(impl->heap_committed_size / ARM32_PAGE_SIZE);
 	for (uint32_t index = 0; index < ARM32_LINUX_MAP_MAX; index++) {
 		const arm32_mapping_t *mapping = &impl->mappings[index];
 		if (!mapping->active)
@@ -15022,8 +15211,11 @@ static int checkpoint_capture_regions(
 				? (const arm32_mapping_backing_t *)source->backing
 				: NULL;
 		int capture_readonly =
-			mapping_backing && !mapping_backing->file_backed;
-		for (uint32_t page = 0; page < source->page_count; page++)
+			(mapping_backing && !mapping_backing->file_backed) ||
+			source->kind == ARM32_CHECKPOINT_REGION_HEAP;
+		uint32_t limit_pages = source->kind == ARM32_CHECKPOINT_REGION_HEAP
+			? source->committed_pages : source->page_count;
+		for (uint32_t page = 0; page < limit_pages; page++)
 			if (((source->page_protections[page] & KIKI_CPU_WRITE) ||
 			     capture_readonly) &&
 			    (!source->page_present ||
@@ -15060,8 +15252,11 @@ static int checkpoint_capture_regions(
 				? (const arm32_mapping_backing_t *)source->backing
 				: NULL;
 		int capture_readonly =
-			mapping_backing && !mapping_backing->file_backed;
-		for (uint32_t page = 0; page < source->page_count; page++) {
+			(mapping_backing && !mapping_backing->file_backed) ||
+			source->kind == ARM32_CHECKPOINT_REGION_HEAP;
+		uint32_t limit_pages = source->kind == ARM32_CHECKPOINT_REGION_HEAP
+			? source->committed_pages : source->page_count;
+		for (uint32_t page = 0; page < limit_pages; page++) {
 			if ((!(source->page_protections[page] & KIKI_CPU_WRITE) &&
 			     !capture_readonly) ||
 			    (source->page_present && !source->page_present[page]))
@@ -15672,7 +15867,7 @@ static int checkpoint_stable_region_matches(
 		protections = fixed->page_protections;
 		backing = memory;
 	} else if (saved->kind == ARM32_CHECKPOINT_REGION_HEAP) {
-		if (saved->index != 0)
+		if (saved->index != 0 || saved->committed_pages > saved->page_count)
 			return 0;
 		memory = &impl->heap;
 		protections = impl->heap_page_protections;
@@ -15784,10 +15979,14 @@ static int checkpoint_attach_restored_memory(
 		        fixed->page_protections) != 0)
 			return -1;
 	}
-	if (attach_memory_with_page_protections(
-	        thread->cpu, &impl->heap,
-	        impl->heap_page_protections) != 0)
-		return -1;
+	if (impl->heap_committed_size) {
+		guest_mem_t heap_view = impl->heap;
+		heap_view.size = impl->heap_committed_size;
+		if (attach_memory_with_page_protections(
+		        thread->cpu, &heap_view,
+		        impl->heap_page_protections) != 0)
+			return -1;
+	}
 	for (uint32_t index = 0; index < ARM32_LINUX_MAP_MAX; index++) {
 		const arm32_mapping_t *mapping = &impl->mappings[index];
 		if (!mapping->active)
@@ -15826,10 +16025,13 @@ static int checkpoint_restore_region_topology(
 			        (uint32_t)memory->size) != 0)
 				return -1;
 		}
-		if (clear_mapping_view_from_engine(
+		if (impl->heap_committed_size &&
+		    clear_mapping_view_from_engine(
 		        thread->cpu, impl->heap.base,
-		        (uint32_t)impl->heap.size) != 0)
+		        (uint32_t)impl->heap_committed_size) != 0)
 			return -1;
+		if (impl->shared_address_space)
+			break;
 	}
 	for (uint32_t index = 0; index < ARM32_LINUX_MAP_MAX; index++) {
 		arm32_mapping_t *mapping = &impl->mappings[index];
@@ -15851,6 +16053,11 @@ static int checkpoint_restore_region_topology(
 				saved->page_count);
 		} else if (saved->kind ==
 		           ARM32_CHECKPOINT_REGION_HEAP) {
+			size_t target_committed =
+				(size_t)saved->committed_pages * ARM32_PAGE_SIZE;
+			if (guest_mem_set_committed(&impl->heap, target_committed) != 0)
+				return -1;
+			impl->heap_committed_size = target_committed;
 			memcpy(
 				impl->heap_page_protections,
 				saved->page_protections,
@@ -15864,9 +16071,12 @@ static int checkpoint_restore_region_topology(
 		memset(&prepared[index], 0, sizeof(prepared[index]));
 	}
 	for (arm32_linux_thread_t *thread = impl->threads; thread;
-	     thread = thread->next)
+	     thread = thread->next) {
 		if (checkpoint_attach_restored_memory(impl, thread) != 0)
 			return -1;
+		if (impl->shared_address_space)
+			break;
+	}
 	return 0;
 }
 
@@ -18651,6 +18861,9 @@ int arm32_linux_init_internal(
 	               &impl->owns_cpu_domain, error) != 0) {
 		goto failure;
 	}
+	impl->shared_address_space =
+		(kiki_cpu_domain_flags(impl->cpu_domain) &
+		 KIKI_CPU_DOMAIN_SHARED_ADDRESS_SPACE) != 0;
 
 	size_t configured_page_size = 0;
 	if (kiki_cpu_page_size(impl->main_thread->cpu, &configured_page_size) != KIKI_CPU_OK ||
@@ -19097,12 +19310,9 @@ int arm32_linux_init_internal(
 	    (uint64_t)impl->brk_base + heap_size > UINT32_MAX)
 		FAIL("invalid ARM32 heap range");
 	impl->brk_limit = impl->brk_base + heap_size;
-	if (guest_mem_create_cpu(&impl->heap, impl->main_thread->cpu, impl->brk_base, heap_size) != KIKI_CPU_OK)
-		FAIL("cannot map ARM32 heap");
-	if (kiki_cpu_protect(
-	        impl->main_thread->cpu, impl->brk_base, heap_size,
-	        KIKI_CPU_READ | KIKI_CPU_WRITE) != KIKI_CPU_OK)
-		FAIL("cannot protect ARM32 heap");
+	impl->heap_committed_size = 0;
+	if (guest_mem_reserve_lazy_cpu(&impl->heap, impl->brk_base, heap_size) != KIKI_CPU_OK)
+		FAIL("cannot reserve ARM32 heap");
 	impl->heap_page_protections = create_page_protections(
 		heap_size, KIKI_CPU_READ | KIKI_CPU_WRITE);
 	if (!impl->heap_page_protections)
@@ -19564,8 +19774,10 @@ void arm32_linux_destroy(arm32_linux_t *linux)
 		free(mapping->page_present);
 	}
 	if (impl->heap.host) {
-		if (main_cpu) (void)kiki_cpu_unmap(main_cpu, impl->heap.base, impl->heap.size);
+		if (main_cpu && impl->heap_committed_size)
+			(void)kiki_cpu_unmap(main_cpu, impl->heap.base, impl->heap_committed_size);
 		guest_mem_destroy(&impl->heap);
+		impl->heap_committed_size = 0;
 	}
 	if (impl->return_trampoline.host) {
 		if (main_cpu)

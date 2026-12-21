@@ -37,7 +37,9 @@ kiki_cpu_status_t kiki_cpu_domain_create_ex(const kiki_cpu_backend_t *backend,
     if (!out) return KIKI_CPU_INVALID_ARGUMENT;
     *out = NULL;
     if (!backend || model < KIKI_CPU_ARMV5TE || model > KIKI_CPU_MODEL_LAST ||
-        (flags & ~(KIKI_CPU_DOMAIN_SHARED_EXCLUSIVES | KIKI_CPU_DOMAIN_ANNOUNCED_CODE_WRITES)))
+        (flags & ~(KIKI_CPU_DOMAIN_SHARED_EXCLUSIVES |
+                   KIKI_CPU_DOMAIN_ANNOUNCED_CODE_WRITES |
+                   KIKI_CPU_DOMAIN_SHARED_ADDRESS_SPACE)))
         return KIKI_CPU_INVALID_ARGUMENT;
     if (!(backend->limits.models & KIKI_CPU_MODEL_BIT(model)))
         return KIKI_CPU_NOT_SUPPORTED;
@@ -123,6 +125,11 @@ uint64_t kiki_cpu_features(const kiki_cpu_t *cpu)
 kiki_cpu_domain_t *kiki_cpu_get_domain(const kiki_cpu_t *cpu)
 {
     return cpu ? cpu->domain : NULL;
+}
+
+uint32_t kiki_cpu_domain_flags(const kiki_cpu_domain_t *domain)
+{
+    return domain ? domain->flags : 0u;
 }
 
 kiki_cpu_status_t kiki_cpu_domain_set_shared_exclusives(kiki_cpu_domain_t *domain,
@@ -448,7 +455,14 @@ static kiki_cpu_status_t hook_add(kiki_cpu_t *cpu, uint32_t events,
     if (!cpu || !callback || !events || (events & ~KIKI_CPU_EVENT_ALL) ||
         ((begin || end) && end <= begin))
         return KIKI_CPU_INVALID_ARGUMENT;
-    if (cpu->executing && !quiescent) return KIKI_CPU_BUSY;
+    if (!quiescent) {
+        if (cpu->executing) return KIKI_CPU_BUSY;
+        if ((cpu->domain->flags & KIKI_CPU_DOMAIN_SHARED_ADDRESS_SPACE) &&
+            (events & KIKI_CPU_EVENT_MEMORY_WRITE)) {
+            for (kiki_cpu_t *member = cpu->domain->cpus; member; member = member->domain_next)
+                if (member->executing) return KIKI_CPU_BUSY;
+        }
+    }
     kiki_cpu_hook_t *hook = calloc(1, sizeof(*hook));
     if (!hook) return KIKI_CPU_NO_MEMORY;
     hook->cpu = cpu;
@@ -487,6 +501,11 @@ kiki_cpu_status_t kiki_cpu_hook_add_quiescent(kiki_cpu_t *cpu, uint32_t events,
 void kiki_cpu_hook_remove(kiki_cpu_hook_t *hook)
 {
     if (!hook || hook->cpu->executing) return;
+    if ((hook->cpu->domain->flags & KIKI_CPU_DOMAIN_SHARED_ADDRESS_SPACE) &&
+        (hook->events & KIKI_CPU_EVENT_MEMORY_WRITE)) {
+        for (kiki_cpu_t *member = hook->cpu->domain->cpus; member; member = member->domain_next)
+            if (member->executing) return;
+    }
     kiki_cpu_hook_remove_quiescent(hook);
 }
 
