@@ -336,7 +336,7 @@ def release_notes(summary, record):
         product = (f"Gadget {record['gadget_version']} (build {record['gadget_build']}), "
                    f"{product}\n\nWindows x64 downloads\n\n"
                    f"- **[Gadget for Windows]({asset_url(tag, full)})** - Run the EXE directly for Guided Setup.\n"
-                   f"- [Legacy Gadget Lite for Windows]({asset_url(tag, lite)}) - For existing users only. Switch to Gadget for Windows above.\n"
+                   f"- [Windows Lite retirement notice]({asset_url(tag, lite)}) - This update only shows how to switch to Gadget. It cannot run games.\n"
                    f"- [VPX plugin and runtime]({asset_url(tag, plugin)}) - For manual setup in Gadget, save "
                    f"[{FEED}]({asset_url(tag, FEED)}) beside the ZIP and choose Install plugin from ZIP.")
     else:

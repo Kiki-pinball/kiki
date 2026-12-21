@@ -447,6 +447,8 @@ class Publish(unittest.TestCase):
         for name in extra:
             self.assertIn(f"/releases/download/{TAG}/{name}", final["body"])
 
+        self.assertIn(f"[Gadget for Windows]({release.asset_url(TAG, release.APP)})", final["body"])
+        self.assertIn(f"[Windows Lite retirement notice]({release.asset_url(TAG, release.LITE_APP)})", final["body"])
         self.assertIn("matching VPX plugin and runtime", final["body"])
         self.assertIn("macOS (experimental)", final["body"])
         self.assertIn("not notarized", final["body"])
