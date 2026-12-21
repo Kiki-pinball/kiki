@@ -905,6 +905,38 @@ class LaunchInputTests(unittest.TestCase):
             write(achievements, json_bytes(data))
             self.assertTrue(check_launch.check_gadget_resources(base))
 
+    def test_topper_only_folder_does_not_extend_the_playfield_inventory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            resources = base / "src/app/resources"
+            fields = resources / "playfield_defaults"
+            games = [{"game_id": "GAME", "achievements": [{"image": {"file": "badge.png"}}]}]
+            write(resources / "achievement_library/catalog.json",
+                  json_bytes({"games": games, "badges": {"GAME/badge.png": ""}}))
+            write(resources / "game_logos/catalog.json", json_bytes(games))
+            source = fields / "GAME" / "source.json"
+            write(source, json_bytes({"game_id": "GAME"}))
+            scene = fields / "DUNGEONS_AND_DRAGONS_LE/topper-presentation/topper-layout.json"
+            layout = b'{"version": 2}\n'
+            with patch.multiple(check_launch, GADGET_FAMILIES={"GAME"}, PLAYFIELD_GAMES={"GAME"},
+                                DND_TOPPER_SHA256=sha(layout)):
+                self.assertEqual([], check_launch.check_gadget_resources(base))
+                write(scene, layout.replace(b"\n", b"\r\n"))
+                self.assertEqual([], check_launch.check_gadget_resources(base))
+                for extra in (scene.with_suffix(".jpg"), scene.parent.parent / "source.json",
+                              fields / "OTHER/topper-presentation/topper-layout.json"):
+                    write(extra, layout)
+                    self.assertTrue(check_launch.check_gadget_resources(base))
+                    if extra.is_relative_to(fields / "OTHER"):
+                        shutil.rmtree(fields / "OTHER")
+                    else:
+                        extra.unlink()
+                write(scene, b"{}")
+                self.assertTrue(check_launch.check_gadget_resources(base))
+                write(scene, layout)
+                source.unlink()
+                self.assertTrue(check_launch.check_gadget_resources(base))
+
     def test_delivery_needs_matching_graph_platform_and_tests(self):
         with tempfile.TemporaryDirectory() as folder:
             build = Path(folder)

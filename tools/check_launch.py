@@ -3,6 +3,7 @@
 Without arguments it checks the original one-commit publication snapshot.
 Use --reviewed with one full pin per checkout for later reviewed revisions.
 """
+import hashlib
 import json
 from struct import error as struct_error
 from pathlib import Path
@@ -183,6 +184,9 @@ def check_gadget_catalog(gadget):
     return []
 
 
+DND_TOPPER_SHA256 = "cf69ef0f75c9cc6f30e2001fde39ee4ccb2c7314575daa96314760922add9bd4"
+
+
 def check_gadget_resources(gadget):
     """Validate the reviewed offline families independently of the download inventory."""
     resources = gadget / "src/app/resources"
@@ -200,6 +204,17 @@ def check_gadget_resources(gadget):
         playfields = resources / "playfield_defaults"
         if playfields.is_dir():
             folders = {p.name for p in playfields.iterdir() if p.is_dir()}
+            # D&D ships only its reviewed topper layout. The photos stay external.
+            topper = playfields / "DUNGEONS_AND_DRAGONS_LE"
+            layout = topper / "topper-presentation/topper-layout.json"
+            if topper.name in folders:
+                if (topper.is_symlink() or layout.parent.is_symlink()
+                        or set(topper.iterdir()) != {layout.parent} or set(layout.parent.iterdir()) != {layout}
+                        or layout.is_symlink() or not layout.is_file()
+                        or hashlib.sha256(layout.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+                        != DND_TOPPER_SHA256):
+                    return ["Unexpected D&D topper resources"]
+                folders.remove(topper.name)
             ids = {json.loads((playfields / name / "source.json").read_bytes()).get("game_id") for name in folders}
             if folders != PLAYFIELD_GAMES or ids != PLAYFIELD_GAMES:
                 return ["Unexpected Gadget playfield layouts"]

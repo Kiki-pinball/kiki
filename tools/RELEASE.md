@@ -394,10 +394,16 @@ passed on that architecture. All three are currently off by default.
 | `KIKI_LITE_MACOS_X64` | `kiki-gadget-lite-macos-x64.zip` |
 | `KIKI_LITE_MACOS_ARM64` | `kiki-gadget-lite-macos-arm64.zip` |
 
-While private, dispatch the **Public Lite kit rehearsal** workflow on main
+On public main, dispatch **Public Lite kit rehearsal** from GitHub Actions
 (`mac-test.yml`, target `all`). This builds Linux x64 and both Macs in
-sequence without a tag, release switches or publication. The same
-`tools/build_lite_kit.sh` runs in the optional release jobs. Each job
+sequence using read-only public checkouts without deployment keys. The test
+archives are available to signed-in GitHub users from the run for 14 days.
+They carry the locked Gadget version and are separate from published releases.
+Check each archive's BUILD.txt against the tested revisions before sharing it.
+This workflow leaves tags, release switches and the update feed untouched.
+The release workflow waits for all enabled targets before publishing the
+Windows and Lite downloads together. A failed enabled job blocks publication.
+Both workflows use `tools/build_lite_kit.sh`. Each job
 reads both host pins from the selected home commit, builds against one SDK,
 tests the archived app and checks the extracted plugin folder with Lite.
 Each manual download contains Lite, the matching plugin and runtime,

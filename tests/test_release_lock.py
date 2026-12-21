@@ -29,14 +29,23 @@ class ReleaseLockTests(unittest.TestCase):
         rehearsal = (workflows / "mac-test.yml").read_text(encoding="utf-8")
         release = (workflows / "release.yml").read_text(encoding="utf-8")
         self.assertIn("max-parallel: 1", rehearsal)
-        self.assertIn("github.event.repository.private", rehearsal)
+        self.assertIn("    if: github.ref == 'refs/heads/main' && github.repository == 'Kiki-pinball/kiki' "
+                      "&& !github.event.repository.private", rehearsal)
+        self.assertIn("on:\n  workflow_dispatch:", rehearsal)
+        self.assertIn("permissions:\n  contents: read", rehearsal)
+        self.assertIn("options: [all, linux-x64, both, macos-arm64, macos-x64]", rehearsal)
+        self.assertEqual(rehearsal.count("persist-credentials: false"), 3)
         self.assertNotIn("write", rehearsal.replace("overwrite", ""))
         self.assertNotIn("release.py", rehearsal)
-        self.assertEqual(set(re.findall(r"secrets\.\w+", rehearsal)),
-                         {"secrets.KIKI_GADGET_READ_KEY", "secrets.KIKI_VPX_PLUGIN_READ_KEY"})
+        self.assertNotIn("secrets.", rehearsal)
+        self.assertNotIn("ssh-key:", rehearsal)
         def steps(text):
             return text.split("      - uses: actions/setup-python@", 1)[1].split("      - uses: actions/upload-artifact@", 1)[0]
-        self.assertEqual(steps(rehearsal), steps(release.split("  lite_linux:", 1)[1]))
+        # The release workflow also supports optional private checkout keys.
+        native = steps(release.split("  lite_linux:", 1)[1])
+        public = re.sub(r"^          ssh-key: \$\{\{ secrets\.KIKI_(?:GADGET|VPX_PLUGIN)_READ_KEY \}\}\n",
+                        "", native, flags=re.M)
+        self.assertEqual(steps(rehearsal), public)
         for workflow in (rehearsal, release):
             self.assertIn('bash kiki/tools/build_lite_kit.sh "$TARGET"', workflow)
             self.assertIn("path: current/kiki/build/native-lite/output/", workflow)
