@@ -28,7 +28,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Check supplied dependency trees before evaluating any of their CMake code.
 set(verified_export FALSE)
 if(FETCHCONTENT_SOURCE_DIR_DYNARMIC AND NOT EXISTS "${FETCHCONTENT_SOURCE_DIR_DYNARMIC}/.git")
-  if(NOT KIKI_DYNARMIC_EXPECTED_LOCAL_COMMIT STREQUAL "5bd3520dd244deb48ce9f7cc9cb865893c215772")
+  if(NOT KIKI_DYNARMIC_EXPECTED_LOCAL_COMMIT STREQUAL "a5566d60f5f71982cf2d4b7a265f2d62bc2429fa")
     message(FATAL_ERROR "No matching exported CPU source pin")
   endif()
   execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/verify_tree.py"

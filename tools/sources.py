@@ -127,7 +127,7 @@ def check_sdk(archive, sdk=None):
             raise ValueError("Packaged VPX headers differ from the staged SDK")
 
 
-DYNARMIC_PIN = "5bd3520dd244deb48ce9f7cc9cb865893c215772"
+DYNARMIC_PIN = "a5566d60f5f71982cf2d4b7a265f2d62bc2429fa"
 DYNARMIC_RECIPES = ("KikiDynarmic.cmake", "KikiDynarmicDependency.cmake")
 DYNARMIC_MODULES = {
     "externals/fmt": "7b273fbb541c7c9058800bc613f4291274b2d26e",

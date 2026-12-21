@@ -14,7 +14,7 @@ sys.path.insert(0, str(HOME / "tools"))
 import stage_sdk
 
 VERSION = "8.0.1"
-DYNARMIC = "5bd3520dd244deb48ce9f7cc9cb865893c215772"
+DYNARMIC = "a5566d60f5f71982cf2d4b7a265f2d62bc2429fa"
 BUILD_ID = "ab" * 32
 EXPECTED = {
     "generated/identity.txt", "generated/kiki_host_catalog.h", "generated/kiki_profile_manifest_ids.inc",
