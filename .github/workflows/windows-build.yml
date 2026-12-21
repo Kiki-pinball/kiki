@@ -136,8 +136,9 @@ jobs:
       # The pinned package files of an earlier run. The install step checks the signature
       # of every one of them, restored or downloaded, so a restored file is trusted no more
       # than a download.
+      # Rehearsals can read main's packages, compiler cache and pinned archives.
+      # All saves remain release-only. Always build and test the rehearsal SDK.
       - name: Restore the toolchain packages
-        if: ${{ !inputs.rehearsal }}
         id: toolchain-packages
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -168,7 +169,6 @@ jobs:
           "CMAKE_C_COMPILER_LAUNCHER=ccache" >> $env:GITHUB_ENV
           "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> $env:GITHUB_ENV
       - name: Restore the compiler cache
-        if: ${{ !inputs.rehearsal }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
@@ -178,7 +178,6 @@ jobs:
       # archive exactly as a download, and the runtime build takes its ANGLE pair from
       # the same CEF archive, under the same digest.
       - name: Restore the plugin's dependency archives
-        if: ${{ !inputs.rehearsal }}
         id: archives
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

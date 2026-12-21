@@ -202,10 +202,17 @@ becomes the latest one, which is where installed Gadgets read the feed.
 ## Windows signing rehearsal without publication
 
 `signing-rehearsal.yml` is a separate, manually dispatched workflow on public
-`Kiki-pinball/kiki` main. It issues **real Azure signatures**. Use it only
-with release-owner authorization. It accepts no dispatch inputs, creates no tag
-or release, never builds the feed publisher and has no path to the feed key or
-a repository write token. A real release still requires the existing tag gates.
+`Kiki-pinball/kiki` main. The default run issues **real Azure signatures**.
+Use it only with release-owner authorization. It creates no tag or release,
+never builds the feed publisher and has no path to the feed key or a
+repository write token. A real release still requires the existing tag gates.
+
+To check artifact replacement and readback in isolation, select `report_only`
+when starting the workflow. After the same operator and main checks, this
+uploads a small placeholder and replaces it through the normal report job.
+It skips all Windows builds, signing and package verification. A green report
+check confirms only the artifact round trip. Its JSON records
+`report_only: true` and `verified: false`.
 
 The repository variable `KIKI_SIGNING_REHEARSAL_ACTOR_ID` must contain the
 authorized operator's positive decimal GitHub account ID. The initial gate
@@ -218,8 +225,11 @@ depend on trusted main and repository settings. They add no independent
 reviewer or Azure authorization boundary.
 
 1. The shared `windows-build.yml` uses the same locked sources, toolchain,
-   SDK, Windows builds, tests and unsigned package checks. Rehearsals bypass
-   remote caches and use their own workflow run number. The recorded build
+   SDK, Windows builds, tests and unsigned package checks. Rehearsals read
+   the release build's main-branch compiler cache, signature-checked toolchain
+   packages and digest-checked dependency archives. They never save caches
+   or restore a staged SDK. They build and test the runtime each time and
+   can still take a full build on a cache miss. Their separate workflow run
    number can overlap a production number. The inventory and dependency
    archive carry `rehearsal: true`, which production `prepare` rejects.
    Gadget Full runs in standalone mode with the optional Shared Library host
@@ -240,6 +250,8 @@ reviewer or Azure authorization boundary.
 4. After an accepted gate, the report job runs even on failure. It overwrites
    the handoff with `report.json` under the same artifact name, downloads the
    remaining run artifacts and requires exactly that file with identical bytes.
+   The pinned download action extracts one artifact directly into `retained/`.
+   Multiple artifacts produce subdirectories and fail the check.
    The report lasts 14 days. A failed verification records failure and fails the
    job. If cancellation, runner loss or a service failure prevents replacement,
    the original handoff has a one-day retention setting. Check the run for

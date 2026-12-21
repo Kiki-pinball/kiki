@@ -23,7 +23,10 @@ def shared_workflow(name):
 class ReleaseLockTests(unittest.TestCase):
     def test_signing_rehearsal_has_no_release_path(self):
         text = (HOME / ".github/workflows/signing-rehearsal.yml").read_text(encoding="utf-8")
-        self.assertIn("\non:\n  workflow_dispatch:\n\npermissions: {}\n", text)
+        self.assertIn("\non:\n  workflow_dispatch:\n    inputs:\n      report_only:", text)
+        self.assertIn("type: boolean\n        default: false\n\npermissions: {}", text)
+        self.assertIn("candidate:\n    needs: gate\n    if: github.run_attempt == '1' && !inputs.report_only", text)
+        self.assertIn("!inputs.report_only && github.actor_id == vars.KIKI_SIGNING_REHEARSAL_ACTOR_ID", text)
         self.assertEqual(re.findall(r"^  (\w+):$", text.split("\njobs:\n")[1], re.M),
                          ["gate", "candidate", "qualify", "sign_windows", "finalize", "report"])
         self.assertEqual(re.findall(r"^      ([\w-]+): write$", text, re.M), ["id-token"])
@@ -41,10 +44,11 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertIn("main changed during the build", text)
         self.assertEqual(text.count("github.run_attempt == '1'"), 6)
         self.assertIn("if: always() &&", text)
-        self.assertEqual(text.count("actions/upload-artifact@"), 1)
+        self.assertEqual(text.count("actions/upload-artifact@"), 2)
+        self.assertIn("if: inputs.report_only\n        with:\n          name: signing-rehearsal\n          path: handoff.txt", text)
         self.assertIn("name: signing-rehearsal\n          path: report.json", text)
         self.assertIn("overwrite: true", text)
-        self.assertIn("steps.status.outputs.verified != 'true'", text)
+        self.assertIn("!inputs.report_only && steps.status.outputs.verified != 'true'", text)
         self.assertIn("python -B tools/signing_rehearsal.py verify", text)
         for item in ("windows-build", "windows-sign"):
             self.assertIn(f"uses: ./.github/workflows/{item}.yml", text)
@@ -73,8 +77,9 @@ class ReleaseLockTests(unittest.TestCase):
             self.skipTest("requires Bash")
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            retained = root / "retained/signing-rehearsal"
-            retained.mkdir(parents=True)
+            # With one artifact v8 writes directly into the requested path.
+            retained = root / "retained"
+            retained.mkdir()
             original = root / "report.json"
             copy = retained / "report.json"
 
@@ -82,9 +87,15 @@ class ReleaseLockTests(unittest.TestCase):
                 return subprocess.run([bash, "-c", "export PATH=/usr/bin:$PATH\n" + script], cwd=root,
                                       env=dict(os.environ, GITHUB_OUTPUT="outputs", **env), capture_output=True)
 
+            self.assertIn("REPORT_ONLY: ${{ inputs.report_only }}", report)
+            quick = run_script(status, REPORT_ONLY="true", VERIFIED="skipped", REPORT="")
+            self.assertEqual(quick.returncode, 0, quick.stderr)
+            self.assertEqual(json.loads(original.read_bytes()), {"rehearsal": True, "report_only": True, "verified": False})
+            self.assertFalse((root / "outputs").exists())
+            self.assertNotEqual(run_script(check).returncode, 0)
             for result in ("failure", "cancelled", "skipped", "success"):
                 data = '{"rehearsal":true,"verified":true}'
-                result_script = run_script(status, VERIFIED=result, REPORT=data)
+                result_script = run_script(status, REPORT_ONLY="false", VERIFIED=result, REPORT=data)
                 self.assertEqual(result_script.returncode, 0, result_script.stderr)
                 self.assertEqual(json.loads(original.read_bytes()), {"rehearsal": True, "verified": result == "success"})
                 self.assertEqual((root / "outputs").exists(), result == "success")
@@ -93,10 +104,16 @@ class ReleaseLockTests(unittest.TestCase):
             copy.write_bytes(b"changed")
             self.assertNotEqual(run_script(check).returncode, 0)
             shutil.copyfile(original, copy)
-            for extra in (retained / "unsigned", retained.parent / "other-artifact"):
+            for extra in (retained / "unsigned", retained / ".hidden"):
                 extra.mkdir()
                 self.assertNotEqual(run_script(check).returncode, 0)
                 extra.rmdir()
+            # Multiple artifacts are unpacked into separate directories.
+            nested = retained / "signing-rehearsal"
+            nested.mkdir()
+            copy.rename(nested / "report.json")
+            (retained / "other-artifact").mkdir()
+            self.assertNotEqual(run_script(check).returncode, 0)
 
     def test_shared_windows_workflows_bind_caller_and_mode(self):
         for text in (shared_workflow("build"), shared_workflow("sign")):
@@ -111,12 +128,20 @@ class ReleaseLockTests(unittest.TestCase):
             self.assertIn("github.actor_id == vars.KIKI_SIGNING_REHEARSAL_ACTOR_ID", guard)
             self.assertIn("github.run_attempt == '1'", guard)
             for step in text.split("\n      - ")[1:]:
-                if any(token in step for token in ("actions/cache/", "release.py check-tag", "release.py check-signing",
+                if any(token in step for token in ("actions/cache/save@", "release.py check-tag", "release.py check-signing",
                                                     "name: windows-signed", "name: windows-to-sign", "name: windows-unsigned")):
                     self.assertIn("!inputs.rehearsal", step)
                 if "name: signing-rehearsal" in step or "id: proof" in step:
                     self.assertIn("if: inputs.rehearsal", step)
-        self.assertIn("cache: ${{ !inputs.rehearsal }}", shared_workflow("build"))
+        build = shared_workflow("build")
+        restores = [step for step in build.split("\n      - ") if "actions/cache/restore@" in step]
+        self.assertEqual([step.splitlines()[0] for step in restores if "if:" not in step], [
+            "name: Restore the toolchain packages",
+            "name: Restore the compiler cache",
+            "name: Restore the plugin's dependency archives",
+        ])
+        self.assertNotIn("actions/cache/", shared_workflow("sign"))
+        self.assertIn("cache: ${{ !inputs.rehearsal }}", build)
         self.assertIn("retention-days: 1", shared_workflow("build"))
         self.assertEqual(shared_workflow("sign").count("actions/upload-artifact@"), 1)
 
