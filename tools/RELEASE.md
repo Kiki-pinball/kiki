@@ -1,7 +1,7 @@
 # Windows release procedure
 
 A public release includes Authenticode-signed Windows copies of the VPX plugin,
-SPIKE 2 runtime, Gadget and Gadget Lite, plus a separately signed update feed.
+SPIKE 2 runtime, Gadget and the legacy Windows Lite download, plus a separately signed update feed.
 Pushing a tag `v<VERSION>` releases the tagged
 commit: `.github/workflows/tag.yml` starts the release workflow on `main` with
 the tag as its input, which builds, tests, signs and publishes with no manual step.
@@ -232,7 +232,7 @@ reviewer or Azure authorization boundary.
    can still take a full build on a cache miss. Their separate workflow run
    number can overlap a production number. The inventory and dependency
    archive carry `rehearsal: true`, which production `prepare` rejects.
-   Gadget Full runs in standalone mode with the optional Shared Library host
+   Gadget runs in standalone mode with the optional Shared Library host
    disabled. The caller passes no secrets, including Google registration
    and private checkout keys. The locked hosts must be publicly readable.
 2. The only temporary Actions artifact, `signing-rehearsal`, contains
@@ -311,12 +311,11 @@ foreach ($name in $assets) {
 ```
 
 Map only the verified folder read-only. Keep GitHub credentials on the host.
-Copy the files into a writable guest folder. Run Full alone first and check
+Copy the files into a writable guest folder. Run Gadget alone first and check
 **Open Library** with no runtime. Select a compatible VPX 10.9 installation.
 In **Installations**, choose **Install plugin from ZIP** with the signed feed
 beside the ZIP. Check that a mismatched ZIP fails before any installation,
-then install the matching pair and verify Ready. Launch Lite
-separately. A private repository cannot exercise anonymous GitHub downloads.
+then install the matching pair and verify Ready. For the transition release, launch the legacy Windows Lite EXE separately and verify that it shows the retirement notice. A private repository cannot exercise anonymous GitHub downloads.
 Repeat Guided Setup with just the EXE and test both updaters after publication.
 
 Before the repositories become public: let every rehearsal run finish or cancel
@@ -362,7 +361,7 @@ test summary) and prints it; the candidate record (`runtime_run`) and the releas
 notes say which run built and tested the runtime.
 
 After the gate, the Windows build and feed signer run independently. Optional
-native Lite jobs still depend on a successful Windows build.
+Linux and macOS jobs still depend on a successful Windows build.
 
 **candidate** (`contents: read`, no signing key). It reads `release.lock.json`,
 checks out the locked plugin and Gadget, and runs `tools/release.py check-tag`: the
@@ -370,7 +369,7 @@ tag must point at the checked-out commit, that commit must be on `main`, and the
 must equal `v<VERSION>`. It then builds and stages the SDK from this commit, or
 takes the one kept for its runtime revision, configures both hosts with that
 runtime revision as `expected_sdk_revision`, builds and tests the plugin, and
-builds Full and Lite side by side. `tools/candidate.py` verifies the unsigned
+builds Gadget and the legacy Windows Lite EXE side by side. `tools/candidate.py` verifies the unsigned
 build including both relocated relink kits and the reproducibly stripped
 runtime. Its intermediate `unsigned/build.json` inventory and validation ZIPs travel in
 `windows-unsigned`. After the tests and a remote tag and version check,
@@ -486,7 +485,7 @@ Keep player data, private review files and optional third-party artwork
 out of the candidate. Check embedded resources as well as ZIP entries.
 
 For a coordinated Table Guidance update, [compare the generated copies](../guidance/README.md#prepare-an-edition)
-before delivery. Verify that Full can use its offline copy and that Lite's
+before delivery. Verify that Gadget on Windows can use its offline copy and that the Linux and macOS
 `#convert/startup` link opens the website's configured start topic.
 Newer website editions can ship independently of the desktop apps.
 
@@ -499,10 +498,10 @@ through alpha6 expect two older ZIPs and cannot update to this format. Leave pub
 pin the new Gadget revision in `release.lock.json` and verify the tag matches
 the new Gadget version. A build with the old Lite filename fails packaging.
 
-- `kiki-gadget.exe` is Full. Run it directly. This same file is the update payload.
-- `kiki-gadget-lite.exe` is Lite. Run it directly from a writable folder.
+- `kiki-gadget.exe` is Gadget for Windows. Run it directly. This same file is the update payload.
+- `kiki-gadget-lite.exe` is for existing Windows Lite clients. Before shipping the retirement notice, pin and verify a Gadget revision that includes it.
 - `kiki-vpx-plugin-<tag>-windows-x64.zip` contains the matched plugin and runtime.
-- `kiki-stable-feed.json` signs the Full and plugin download information.
+- `kiki-stable-feed.json` signs the Gadget and plugin download information.
 - `THIRD_PARTY_COMPONENTS-kiki-gadget.md` and `Kiki-Dependencies.zip` provide
   notices, sources and relinking materials.
 
@@ -511,7 +510,7 @@ Here `<tag>` includes the leading `v`. Website links can use
 updaters use the exact tag shown to the user and check the corresponding EXE
 against its GitHub asset digest. Both use the signed feed for runtime updates.
 
-### Optional Lite downloads
+### Optional Linux and macOS downloads
 
 Each repository variable enables one additional build job and download.
 Leave it unset until the locked Gadget sources include the platform code,
@@ -532,11 +531,11 @@ They carry the locked Gadget version and are separate from published releases.
 Check each archive's BUILD.txt against the tested revisions before sharing it.
 This workflow leaves tags, release switches and the update feed untouched.
 The release workflow waits for all enabled targets before publishing the
-Windows and Lite downloads together. A failed enabled job blocks publication.
+Windows and enabled Linux and macOS downloads together. A failed enabled job blocks publication.
 Both workflows use `tools/build_lite_kit.sh`. Each job
 reads both host pins from the selected home commit, builds against one SDK,
-tests the archived app and checks the extracted plugin folder with Lite.
-Each manual download contains Lite, the matching plugin and runtime,
+tests the archived app and checks the extracted plugin folder with Gadget.
+Each manual download contains Gadget, the matching plugin and runtime,
 notices, build revisions and setup instructions. The publisher checks the
 exact archive digest before attaching it. Windows updates remain separate.
 

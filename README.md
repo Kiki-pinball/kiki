@@ -12,12 +12,11 @@ and choose a Windows x64 download. Replace `<tag>` with the release tag, includi
 
 | I want to | Download | First step |
 | --- | --- | --- |
-| Manage games or test a table | [`kiki-gadget.exe`](https://github.com/Kiki-pinball/kiki/releases/latest/download/kiki-gadget.exe) | Run Full directly and choose Guided Setup. |
-| Set up one table at a time | [`kiki-gadget-lite.exe`](https://github.com/Kiki-pinball/kiki/releases/latest/download/kiki-gadget-lite.exe) | Save Lite in a writable folder and run it directly. |
+| Manage games or test a table | [`kiki-gadget.exe`](https://github.com/Kiki-pinball/kiki/releases/latest/download/kiki-gadget.exe) | Run Gadget directly and choose Guided Setup. |
 | Play a prepared table directly in VPX | `kiki-vpx-plugin-<tag>-windows-x64.zip` | [Install the complete plugin folder](GETTING_STARTED.md#2-install-the-plugin-and-runtime-together). |
 
 Guided Setup downloads the matching plugin and runtime. To install them manually
-through Full, save `kiki-stable-feed.json` beside the plugin ZIP from the same
+through Gadget, save `kiki-stable-feed.json` beside the plugin ZIP from the same
 release and choose **Install plugin from ZIP** in **Installations**.
 
 ## Play a table
@@ -45,7 +44,7 @@ For setup, porting and troubleshooting examples, browse the
 | [Kiki runtime](runtime) | Host API and composition tools |
 | [SPIKE Common](systems/spike-common) | Shared devices and media |
 | [SPIKE 2](systems/spike2) | Runs SPIKE 2 game software |
-| [Gadget and Gadget Lite](https://github.com/Kiki-pinball/kiki-gadget) | Prepare games, manage a library and test tables |
+| [Gadget](https://github.com/Kiki-pinball/kiki-gadget) | Prepare games, manage a library and test tables |
 
 ## Build locally
 
@@ -62,7 +61,7 @@ Run `bash build.sh --local` from a checkout of this repository. It builds the ru
   sudo apt install build-essential cmake ninja-build git ca-certificates python3 pkg-config bzip2 curl nasm libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri
   ```
 
-Each host builds against the staged SDK. On Windows, build Gadget Full and Lite from the same parent folder with `bash kiki-gadget/build.sh --local --sdk "$PWD/kiki/build/local/sdk"` after staging Kiki. To build the plugin too, place `kiki` and `kiki-vpx-plugin` side by side and run these commands from their parent. The plugin output lives in `kiki-vpx-plugin/build/local/stage/`.
+Each host builds against the staged SDK. On Windows, build Gadget and the legacy Windows retirement notice from the same parent folder with `bash kiki-gadget/build.sh --local --sdk "$PWD/kiki/build/local/sdk"` after staging Kiki. To build the plugin too, place `kiki` and `kiki-vpx-plugin` side by side and run these commands from their parent. The plugin output lives in `kiki-vpx-plugin/build/local/stage/`.
 
 ```bash
 bash kiki/build.sh --local

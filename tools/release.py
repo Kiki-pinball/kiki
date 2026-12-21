@@ -333,11 +333,11 @@ def release_notes(summary, record):
         full, lite = asset_names(record)
         tag = tag_for(record["gadget_version"])
         plugin = package_name(record)
-        product = (f"Gadget and Gadget Lite {record['gadget_version']} (build {record['gadget_build']}), "
+        product = (f"Gadget {record['gadget_version']} (build {record['gadget_build']}), "
                    f"{product}\n\nWindows x64 downloads\n\n"
-                   f"- **[Gadget Full]({asset_url(tag, full)})** - Run the EXE directly for Guided Setup.\n"
-                   f"- [Gadget Lite]({asset_url(tag, lite)}) - Run the EXE directly from a writable folder.\n"
-                   f"- [VPX plugin and runtime]({asset_url(tag, plugin)}) - For manual setup in Full, save "
+                   f"- **[Gadget for Windows]({asset_url(tag, full)})** - Run the EXE directly for Guided Setup.\n"
+                   f"- [Legacy Gadget Lite for Windows]({asset_url(tag, lite)}) - For existing users only. Switch to Gadget for Windows above.\n"
+                   f"- [VPX plugin and runtime]({asset_url(tag, plugin)}) - For manual setup in Gadget, save "
                    f"[{FEED}]({asset_url(tag, FEED)}) beside the ZIP and choose Install plugin from ZIP.")
     else:
         product += (" Install the complete kiki folder from the Windows plugin ZIP. "

@@ -84,7 +84,7 @@ Reviewers should ask for missing details before triage or merge.
 | Table Guidance correction or new example | [Guidance contribution guide](guidance/CONTRIBUTING.md) |
 | Table scripts, devices or the VPX interface | [Kiki plugin](https://github.com/Kiki-pinball/kiki-vpx-plugin) |
 | Runtime, game profiles or emulation | [Runtime](runtime), [SPIKE Common](systems/spike-common) and [SPIKE 2](systems/spike2) in Kiki |
-| Game setup, library, launch tools or either desktop app | [Gadget and Gadget Lite](https://github.com/Kiki-pinball/kiki-gadget) |
+| Game setup, library or launch tools | [Gadget](https://github.com/Kiki-pinball/kiki-gadget) |
 
 ## Submit a change
 

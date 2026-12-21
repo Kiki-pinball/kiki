@@ -51,12 +51,12 @@ def downloads():
 def notes(repo, tag, files):
     if not files:
         return ""
-    lines = ["", "", "### Experimental Gadget Lite downloads", "",
-             "Each kit includes Lite, its matching VPX plugin and runtime, and setup instructions.", ""]
+    lines = ["", "", "### Experimental Gadget downloads", "",
+             "Each kit includes Gadget, its matching VPX plugin and runtime, and setup instructions.", ""]
     for label, path in files.items():
         lines.append(f"- [{label}](https://github.com/{repo}/releases/download/{tag}/{path.name})")
     if any(label.startswith("macOS") for label in files):
         lines += ["", "**macOS (experimental)** — Apple has not notarized these builds. "
-                  "macOS may warn you or block Lite or the VPX plugin. "
+                  "macOS may warn you or block Gadget or the VPX plugin. "
                   "Download only from the official Kiki GitHub release."]
     return "\n".join(lines)

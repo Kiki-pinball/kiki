@@ -12,8 +12,7 @@ Check the edition and version in the [SPIKE 2 catalog](https://github.com/Kiki-p
 
 You need a compatible table and your own **prepared game and matching
 system files**. Use [Gadget](https://github.com/Kiki-pinball/kiki-gadget#first-run)
-to manage your library or [Lite](https://github.com/Kiki-pinball/kiki-gadget/blob/main/lite/README.md)
-to set up one table. Keep any keys private. The plugin does not convert card images. If you only have a raw
+to manage your library and set up tables. Keep any keys private. The plugin does not convert card images. If you only have a raw
 card download, you still need a prepared installation before you can play.
 
 ## 2. Install the plugin and runtime together
