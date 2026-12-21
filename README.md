@@ -1,35 +1,64 @@
 # Kiki
 
-Kiki runs SPIKE 2 game software inside Visual Pinball X.
-VPX simulates the table and ball. Kiki runs the rules, scoring, displays and sound.
+Kiki is a SPIKE 2 pinball emulator for Visual Pinball X (VPX).
+VPX simulates the table and the ball. Kiki runs the original game code,
+which handles the rules, scoring, displays and sound.
+
+When a ball hits a target, the table script reports the switch through
+the Kiki plugin. The game decides how many points to award and which
+lamps to light. The plugin passes lamp and coil commands back to the table.
+
+Playing a table currently requires VPX. We plan to add support for
+[Visual Pinball Engine (VPE)](https://github.com/freezy/VisualPinball.Engine).
 
 [Get started on Windows](GETTING_STARTED.md) · [Downloads](https://github.com/Kiki-pinball/kiki/releases/latest) · [Get help](#get-help)[\*](https://www.youtube.com/watch?v=l60MnDJklnM "Seriously.") · [Contribute](CONTRIBUTING.md)
 
 ## Choose a Windows download
 
-Open the [latest release](https://github.com/Kiki-pinball/kiki/releases/latest)
-and choose a Windows x64 download. Replace `<tag>` with the release tag, including its leading `v`.
+On Windows x64, you can use Gadget to set up VPX or install the plugin yourself.
+Both use the same emulator.
 
-| I want to | Download | First step |
+| Setup | Download | First step |
 | --- | --- | --- |
-| Manage games or test a table | [`kiki-gadget.exe`](https://github.com/Kiki-pinball/kiki/releases/latest/download/kiki-gadget.exe) | Run Gadget directly and choose Guided Setup. |
-| Play a prepared table directly in VPX | `kiki-vpx-plugin-<tag>-windows-x64.zip` | [Install the complete plugin folder](GETTING_STARTED.md#2-install-the-plugin-and-runtime-together). |
+| Gadget | [`kiki-gadget.exe`](https://github.com/Kiki-pinball/kiki/releases/latest/download/kiki-gadget.exe) | Run the EXE and choose **Guided Setup** to install VPX or select an existing copy. |
+| Manual | `kiki-vpx-plugin-<tag>-windows-x64.zip` from the [latest release](https://github.com/Kiki-pinball/kiki/releases/latest) | [Copy the complete plugin folder](GETTING_STARTED.md#2-install-the-plugin-and-runtime-together) into your VPX installation. |
 
-Guided Setup downloads the matching plugin and runtime. To install them manually
-through Gadget, save `kiki-stable-feed.json` beside the plugin ZIP from the same
-release and choose **Install plugin from ZIP** in **Installations**.
+In the ZIP filename, `<tag>` is the release version including the leading `v`.
+Guided Setup downloads the matching plugin and runtime. If you already have
+the ZIP and want Gadget to install it, save `kiki-stable-feed.json` from the
+same release beside the ZIP. In **Installations**, choose **Install plugin from ZIP**.
+
+If you used Gadget Lite on Windows, run `kiki-gadget.exe` and select your
+existing VPX installation. Keep your game and save folders. The final
+Windows Lite update only displays a retirement notice.
+
+## Linux and macOS (experimental)
+
+The [latest release](https://github.com/Kiki-pinball/kiki/releases/latest)
+includes separate kits for Linux x64, Intel Macs and Apple Silicon Macs.
+Each kit contains Gadget, the matching VPX plugin and runtime, and a setup
+guide. The [Linux and macOS instructions](https://kiki-pinball.com/#setup/lite)
+show which files to open on each system.
+
+Apple has not notarized the Mac builds. macOS may warn you or block
+Gadget or the VPX plugin.
 
 ## Play a table
 
-Use Visual Pinball X 10.9 BGFX for Windows x64, a compatible table and your
-own prepared game and system files for the edition and version it requests.
-The Windows plugin ZIP includes the matching emulator and supporting files.
-It does not include games, keys, tables or a card-image converter.
+You need VPX 10.9 BGFX, a compatible table and your own prepared game and
+system files. Check the table author's instructions for the exact edition
+and firmware version. Some games in the [profile list](https://kiki-pinball.com/#profiles)
+have no playable VPX table yet.
 
-Follow the [manual setup guide](GETTING_STARTED.md#3-prepare-the-game) for
-an extracted installation or a self-contained ZIP. Then open the `.vpx`
-file directly in VPX or your usual front end. Playback works offline without
-an account or a separate application.
+The downloads don't include games, keys or tables. The VPX plugin can't
+convert a raw card image. The [Windows setup guide](GETTING_STARTED.md#3-prepare-the-game)
+shows where to put an extracted game or a self-contained ZIP.
+
+In Gadget, **Run ROM** starts the game without opening the table. If the
+game reaches its idle display, you know it can start with those files.
+Open the `.vpx` file in VPX to check the switches, lamps and coils.
+Once the table is set up, you can play offline through VPX or your usual
+front end. You don't need an account or a running copy of Gadget.
 
 For table scripts and device integration, see the
 [table author guide](https://github.com/Kiki-pinball/kiki-vpx-plugin/blob/main/docs/table-script.md).
@@ -48,7 +77,9 @@ For setup, porting and troubleshooting examples, browse the
 
 ## Build locally
 
-Run `bash build.sh --local` from a checkout of this repository. It builds the runtime from this checkout, runs its tests and stages the host SDK in `build/local/sdk/`. It does not install anything.
+Run `bash build.sh --local` from the root of this repository. It builds
+the runtime, runs its tests and stages the host SDK in `build/local/sdk/`.
+It does not install anything.
 
 - **Windows x64** — In MSYS2 UCRT64, install the tools below, then run
   `bash build.sh --local` in the same shell.
@@ -61,18 +92,33 @@ Run `bash build.sh --local` from a checkout of this repository. It builds the ru
   sudo apt install build-essential cmake ninja-build git ca-certificates python3 pkg-config bzip2 curl nasm libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri
   ```
 
-Each host builds against the staged SDK. On Windows, build Gadget and the legacy Windows retirement notice from the same parent folder with `bash kiki-gadget/build.sh --local --sdk "$PWD/kiki/build/local/sdk"` after staging Kiki. To build the plugin too, place `kiki` and `kiki-vpx-plugin` side by side and run these commands from their parent. The plugin output lives in `kiki-vpx-plugin/build/local/stage/`.
+The VPX plugin and Gadget both build against the staged SDK. To build
+the plugin, put `kiki` and `kiki-vpx-plugin` side by side and run these
+commands from their parent folder. The first command stages the SDK.
+You can skip it if you just built the runtime above.
 
 ```bash
 bash kiki/build.sh --local
 bash kiki-vpx-plugin/build.sh --local --sdk "$PWD/kiki/build/local/sdk"
 ```
 
-Without `--local`, `build.sh` requires a clean official checkout and builds a candidate into `build/runtime/` and `build/sdk/`. A plugin candidate requires `PROJECT_HOME` set to the approved `kiki` commit and an SDK staged from it; `release.lock.json` names the plugin and Gadget commits of a public release.
+The plugin output is in `kiki-vpx-plugin/build/local/stage/`. On Windows,
+put `kiki-gadget` alongside `kiki` and run the following command from the
+same parent folder to build Gadget and the Windows Lite retirement notice.
 
-The runtime uses Dynarmic A32 on x86-64. Linux
-x64 still needs host qualification. Native ARM64 hosts, including Apple
-Silicon, have no supported runtime or VPX package.
+```bash
+bash kiki-gadget/build.sh --local --sdk "$PWD/kiki/build/local/sdk"
+```
+
+Without `--local`, `build.sh` requires a clean official checkout and writes
+the release candidate to `build/runtime/` and `build/sdk/`. For a plugin
+candidate, set `PROJECT_HOME` to the [runtime revision](tools/RELEASE.md#check-an-existing-windows-build-locally)
+of the approved checkout. The plugin checks that the SDK matches that
+revision. A documentation change alone doesn't change the runtime revision.
+[`release.lock.json`](release.lock.json) lists the plugin and Gadget commits
+for the release.
+
+On x86-64, the runtime uses Dynarmic to execute the game's 32-bit ARM code.
 
 ## FFmpeg and matching source
 
@@ -92,12 +138,17 @@ pin. A system FFmpeg command may generate test inputs but is never shipped.
 
 ## Get help
 
-[Search existing issues](https://github.com/Kiki-pinball/kiki/issues) across all
-three projects. If you cannot find a match, choose the closest report.
+We use [one issue tracker](https://github.com/Kiki-pinball/kiki/issues)
+for the emulator, VPX plugin and Gadget. If someone has reported the
+same problem, add your findings there. Otherwise, choose a form below.
 
 - [Report a problem](https://github.com/Kiki-pinball/kiki/issues/new?template=01-problem.yml) with setup, playback or an update.
 - [Correct a guide](https://github.com/Kiki-pinball/kiki/issues/new?template=02-guidance.yml) if a step is unclear or a link is broken.
 - [Suggest an improvement](https://github.com/Kiki-pinball/kiki/issues/new?template=03-idea.yml) for players or table authors.
+
+For a table problem, include your Kiki and VPX versions, the table,
+the game profile and the steps that reproduce it. If the game won't
+start, tell us whether it starts with **Run ROM** in Gadget.
 
 Before posting, remove personal details and local paths from logs and
 screenshots. Keep game files, keys and account information out of reports.
