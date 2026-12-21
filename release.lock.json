@@ -2,7 +2,7 @@
   "edition": "public",
   "minimum_gadget_version": "0.294",
   "repositories": {
-    "kiki-vpx-plugin": "97d077714553624d411a971c28b58689efa59589",
-    "kiki-gadget": "13301e9e71f87f1f00f7c54d341c217e72deb1c6"
+    "kiki-vpx-plugin": "17567bbb758828b4adb7e26f74c67162bcec7dd0",
+    "kiki-gadget": "14378c6fc47e089e63bbad32c0d6cc954ca90895"
   }
 }
