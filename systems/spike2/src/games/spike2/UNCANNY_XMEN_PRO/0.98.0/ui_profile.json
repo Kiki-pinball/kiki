@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "UNCANNY_XMEN_PRO",
+    "version": "0.98.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/TestMode/xmen_pro_playfield_scaled.png"
+    ]
+  }
+}

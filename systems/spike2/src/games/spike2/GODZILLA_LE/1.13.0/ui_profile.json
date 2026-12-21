@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "GODZILLA_LE",
+    "version": "1.13.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/lcd/GameLogo.png"
+    ]
+  }
+}

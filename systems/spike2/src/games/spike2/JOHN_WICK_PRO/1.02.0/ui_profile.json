@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "JOHN_WICK_PRO",
+    "version": "1.02.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/Test/john_wick_pro_playfield.png"
+    ]
+  }
+}

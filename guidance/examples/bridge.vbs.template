@@ -1,0 +1,53 @@
+' Physical trough component v1. Geometry and integration.json accompany this file.
+' Existing balls travel through physical cups. No lifetime/position manipulation.
+Dim KikiTroughDrainReady
+
+Sub KikiTroughInit
+    KikiTroughDrainReady = 0
+    KikiTroughReadOccupancy
+End Sub
+
+Sub KikiTroughReadOccupancy
+{{occupancy_reads}}
+    Controller.Switch({{jam_switch}}) = ({{jam}}.BallCntOver > 0)
+End Sub
+
+Sub KikiTroughSchedule
+    {{advance_timer}}.Interval = 100
+    {{advance_timer}}.Enabled = True
+End Sub
+
+Sub {{advance_timer}}_Timer
+    ' Disable first: physical departure/arrival events may schedule another pass.
+    {{advance_timer}}.Enabled = False
+{{advance_steps}}
+    If {{drain}}.BallCntOver > 0 Then
+        If {{rear_cup}}.BallCntOver = 0 And GameTime >= KikiTroughDrainReady Then
+            {{drain}}.Kick 57, 10
+        Else
+            KikiTroughSchedule
+        End If
+    End If
+End Sub
+
+Sub KikiTroughServe(ByVal enabled)
+    If enabled And {{front_cup}}.BallCntOver > 0 Then {{front_cup}}.Kick 57, 20
+End Sub
+
+{{cup_handlers}}
+Sub {{drain}}_Hit
+    KikiTroughDrainReady = GameTime + 400
+    KikiTroughSchedule
+End Sub
+
+Sub {{drain}}_UnHit
+    KikiTroughSchedule
+End Sub
+
+Sub {{jam}}_Hit
+    Controller.Switch({{jam_switch}}) = ({{jam}}.BallCntOver > 0)
+End Sub
+
+Sub {{jam}}_UnHit
+    Controller.Switch({{jam_switch}}) = ({{jam}}.BallCntOver > 0)
+End Sub

@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "DEADPOOL_LE",
+    "version": "1.16.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/Test/deadpool_le_playfield.png"
+    ]
+  }
+}

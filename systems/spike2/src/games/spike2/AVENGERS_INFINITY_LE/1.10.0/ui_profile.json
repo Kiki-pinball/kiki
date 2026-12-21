@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "AVENGERS_INFINITY_LE",
+    "version": "1.10.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/Test/avengers_le_playfield.png"
+    ]
+  }
+}

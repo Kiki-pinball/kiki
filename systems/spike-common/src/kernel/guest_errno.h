@@ -1,0 +1,27 @@
+/*
+ * Guest-facing Linux errno values shared by the per-architecture kernels.
+ *
+ * ARM EABI returns these generic Linux values directly to its guests.
+ */
+
+#ifndef KIKI_KERNEL_GUEST_ERRNO_H
+#define KIKI_KERNEL_GUEST_ERRNO_H
+
+enum {
+	L_EPERM = 1, L_ENOENT = 2, L_ESRCH = 3, L_EINTR = 4, L_EIO = 5, L_EBADF = 9,
+	L_EAGAIN = 11, L_ENOMEM = 12, L_EACCES = 13, L_EFAULT = 14,
+	L_EBUSY = 16, L_EEXIST = 17, L_EXDEV = 18, L_ENODEV = 19,
+	L_ENOTDIR = 20,
+	L_EISDIR = 21, L_EINVAL = 22,
+	L_ENFILE = 23, L_EMFILE = 24, L_ENOTTY = 25, L_EFBIG = 27,
+	L_ENOSPC = 28, L_ESPIPE = 29, L_EROFS = 30, L_EPIPE = 32, L_ERANGE = 34,
+	L_ENAMETOOLONG = 36,
+	L_ENOSYS = 38, L_ELOOP = 40, L_EOVERFLOW = 75,
+	L_ENOTSOCK = 88, L_EMSGSIZE = 90, L_ENOPROTOOPT = 92,
+	L_EPROTONOSUPPORT = 93, L_EOPNOTSUPP = 95,
+	L_ESOCKTNOSUPPORT = 94, L_EAFNOSUPPORT = 97,
+	L_ECHILD = 10, L_EISCONN = 106, L_ENOTCONN = 107,
+	L_ENETUNREACH = 101, L_ETIMEDOUT = 110, L_ECONNREFUSED = 111,
+};
+
+#endif

@@ -1,0 +1,419 @@
+# Windows release procedure
+
+A public release includes the VPX plugin, the SPIKE 2 runtime, Gadget, Gadget
+Lite and a signed update feed. Pushing a tag `v<VERSION>` releases the tagged
+commit: `.github/workflows/tag.yml` starts the release workflow on `main` with
+the tag as its input, which builds, tests, signs and publishes with no manual step.
+Whoever may push such a tag can therefore publish an update that every
+installed Gadget accepts, so tag creation is restricted (see the one-time setup).
+
+## Before the first public release
+
+- Review the [emulator's dependency register](../runtime/THIRD_PARTY_COMPONENTS.md).
+  Confirm that the x86-64 runtime includes only the Dynarmic A32 frontend and no
+  retired engine in its link inputs. Review notices, corresponding source
+  and remaining distribution rights for the exact candidate.
+- Review the public trees, all reachable history, other refs, Actions artifacts,
+  releases and repository settings for excluded content. Preserve development
+  history privately. Review a single starting commit for each project, then
+  record the final plugin and Gadget commits in `release.lock.json` and repeat
+  qualification.
+- With the reviewed `kiki`, `kiki-vpx-plugin` and `kiki-gadget` checkouts side by side, run
+  `python -B tools/check_launch.py` from this project. It checks the initial
+  roots, project identities, origins, advertised refs, exact pin, catalog,
+  known private paths and shared module headers without
+  changing them. This one-commit check applies only to the original
+  publication snapshot. It cannot audit file contents, hosting metadata or
+  rights.
+- For each later reviewed revision, run `python -B tools/check_launch.py --reviewed home=SHA plugin=SHA gadget=SHA` with the full reviewed commit of each checkout. It requires each HEAD to equal its pin, exact origins, clean checkouts, complete history descending from the single reviewed root, a `release.lock.json` in `kiki` naming the `plugin` and `gadget` pins and the same catalog and SDK checks. It reads no remote refs. Never infer pins from default branches.
+- Compare the generated website with the configured launch build before
+  publishing the site. Run
+  `python -B tools/check_launch.py --website build/runtime build/sdk ../kiki-vpx-plugin/build ../kiki-website/index.html`
+  from this project after the local build check below. It checks the embedded profile IDs, versions, platform
+  filters and scripting example. Review visible copy, guidance and downloads
+  separately. This read-only check uses local files and requires no web access.
+- Confirm that public source checkouts and pinned dependencies are accessible
+  without credentials. Verify a clean build, installation and upgrade on
+  Windows with the supported VPX host. Test SPIKE 2 offline, including
+  saves, input, video, audio and clean exit.
+
+## Two layers of checks
+
+The checks in this repository compare what a release contains with an approved
+public inventory: the launch profiles and their pairs in the SDK, the runtime's
+CPU frontend, library name and exported host API, the public cache keys (through
+`cmake/PublicCacheGuard.cmake`), the structure of the source tree, and the game
+families, libraries and interfaces a Gadget executable may name
+(`tools/public_inventory.py`). They accept only what is listed and need no
+private input, so public CI runs them on every release.
+
+A separate pre-publication review, kept outside this repository, scans the
+proposed sources, their complete history and the built artifacts before anything
+is made public.
+
+## Changing the SDK check
+
+Every SDK carries `cmake/KikiSdk.cmake`, but no host or tool lets an SDK decide its own validity: each compares that file, with CRs removed, against a trusted copy before it runs it. Kiki's tools and the release workflow use `runtime/cmake/KikiSdk.cmake` of this checkout (the workflow passes it to both hosts as `KIKI_TRUSTED_SDK_CHECK`), the members build uses the locked Kiki checkout, and a public host built alone uses the SHA-256 it pins: `cmake/KikiSdk.sha256` in `kiki-vpx-plugin` and `src/modules/runtime/engine/KikiSdk.sha256` in `kiki-gadget`. `check_launch.py` and the release and members tests refuse pins that differ from the checker. A change to the checker therefore lands in this order:
+
+1. the checker in `kiki`;
+2. the new digest in both hosts (`sha256` of the file with CRs removed), each pointing at that `kiki` commit's checker;
+3. `release.lock.json` here and the `kiki`, `kiki-vpx-plugin` and `kiki-gadget` pins of the members lock, naming those commits.
+
+## Check an existing Windows build locally
+
+Use clean official `kiki` and `kiki-vpx-plugin` checkouts side by side. The plugin does not pin `kiki`; `PROJECT_HOME` passes the runtime revision of the `kiki` HEAD (the newest commit that changed a runtime input, printed by `tools/runtime_revision.py`; the SDK and the runtime's embedded identity name it) to the plugin build as the approved engine revision, and configure rejects an SDK staged from any other with the check the SDK carries (`cmake/KikiSdk.cmake`, described in `runtime/README.md`). `tools/compose_bundle.py` and the release tools run the same file. In MinGW UCRT64 with Ninja, build the candidate SDK, build the plugin against it and compose the payload the check reads. Run these commands from the parent of both checkouts.
+
+```bash
+bash kiki/build.sh
+PROJECT_HOME=$(python -B kiki/tools/runtime_revision.py --repo kiki) bash kiki-vpx-plugin/build.sh --sdk "$PWD/kiki/build/sdk"
+(cd kiki-vpx-plugin && python -B tools/compose_bundle.py build ../kiki/build/sdk build/payload windows-mingw-x64)
+```
+
+From `kiki`, with Python 3.11 or later and the compiler on PATH, run
+
+```powershell
+python -B -m unittest discover -s tests -p "test_*.py"
+python -B tools/candidate.py --check-local
+```
+
+The second command packages the existing builds in a temporary directory,
+verifies both DLLs, relinks them with the staged FFmpeg libraries, loads
+the relinked pair and removes the temporary packages. It does not install
+anything or use a release service.
+
+## One-time setup before the first tag
+
+The owner does these steps by hand. Nothing here is automated, and no key is
+ever committed or generated by CI.
+
+On the organisation's current free plan the GitHub API refuses rulesets for a
+private repository ("Upgrade to GitHub Pro or make this repository public"). Do
+steps 3 to 5 right after `kiki` is made public and before the first public tag;
+no release tag may be pushed to the public repository until all five are in
+place. A rehearsal in the private repository is described further down.
+
+1. **Signing key pair.** On a trusted Windows machine, build
+   `KikiUpdatePublisher.exe` from Gadget (`cmake -S tools/publisher -B signer-build -DKIKI_HOST_ABI=N`
+   with `N` from `python -B tools/release.py host-abi` in `kiki`, then `cmake --build signer-build`)
+   and run `KikiUpdatePublisher.exe keygen PUBLIC.bcrypt PRIVATE.bcrypt` outside any
+   repository. Write the public key as hexadecimal into
+   `kiki-gadget/src/modules/updates/security/PublisherPublicKey.txt`, for example
+   `-join ([IO.File]::ReadAllBytes("PUBLIC.bcrypt") | ForEach-Object { $_.ToString("x2") })`
+   in PowerShell, commit it
+   and update `kiki-gadget` in `release.lock.json` before the first tag: every
+   installed Gadget trusts only the key it was built with, so a key change after
+   the first release needs an update signed with the old key.
+2. **Offline backup.** Keep `PRIVATE.bcrypt` on offline media. Write down where,
+   and how to replace the key: a leaked key cannot be revoked in installed copies
+   except by an update signed with it.
+3. **Environment.** In the `kiki` repository settings, create the environment
+   `release`. Under deployment branches and tags choose selected branches and
+   tags and add exactly one rule: the branch `main`. No tag and no other branch
+   may deploy: the release runs on `main` (started by the tag push), and a run of
+   another branch, whose workflow file anyone with write access could change,
+   never reaches the key. Add no required reviewers (decision D12).
+4. **Secret.** Add the environment secret `KIKI_UPDATE_SIGNING_KEY` to `release`,
+   holding the base64 encoding of `PRIVATE.bcrypt`, for example
+   `[Convert]::ToBase64String([IO.File]::ReadAllBytes("PRIVATE.bcrypt"))` in
+   PowerShell. Do not store it as a repository secret of the public repository. Then delete any
+   plaintext copy outside the offline backup.
+5. **Tag ruleset.** Add a repository ruleset with target tags, enforcement status
+   **Active**, target pattern `v*`, and the rules *Restrict creations*, *Restrict
+   updates* and *Restrict deletions*. The bypass list holds only the owner, or a
+   team whose only member is the owner. Keep `main` protected as well: the workflow
+   refuses tags whose commit is not on `main`.
+
+## Release a version
+
+Keep the same SemVer ordering as installed clients. After `1.0.0-alpha8`,
+`1.0.0-alpha9` sorts correctly. Use a dotted sequence such as `1.0.0-beta.1`
+for the next series. For additional alphas after alpha9, use `alpha9.1`,
+`alpha9.2` and so on. Both `alpha10` and `alpha.10` sort below `alpha9`
+and would strand existing clients.
+
+1. In `kiki-gadget`, set `VERSION` and the `gadget` section of
+   `release-notes/latest.json` for the new version. The `gadget.version` field must
+   equal `VERSION`; the `gadget.plain` lines, joined by spaces, become the signed
+   feed summary and the first paragraph of the release notes (at most 2000 bytes).
+2. In `kiki`, update `release.lock.json`: the reviewed `kiki-vpx-plugin` and
+   `kiki-gadget` commits, and `minimum_gadget_version`, the oldest installed
+   Gadget that may apply this release's plugin and runtime package. It may not be
+   newer than `VERSION`. Merge to `main`.
+3. Check the commit you are about to tag, and the release workflow on `main`: the
+   run uses `main`'s `.github/workflows/release.yml` as it is when the tag is pushed,
+   and the tagged commit supplies every tool and build script it runs, so whatever
+   they contain runs with the signing key. Then tag that commit of `main` with `v`
+   followed by the Gadget version, for example `git tag -a v1.0.0 -m "Kiki 1.0.0"`,
+   and push the tag.
+
+The release run reads and writes the caches of `main`: the toolchain packages, the
+compiler cache (with FFmpeg's kept configure result, installed libraries and
+assembled objects), the plugin's dependency archives and the staged runtime SDK. The
+SDK is kept per runtime revision, under a key made of that revision, the trees of the
+runtime inputs, the build settings of the environment, every installed MSYS2 package,
+the build folders and the digest of `release.yml` as `main` has it
+(`tools/runtime_revision.py --key`). A release whose runtime inputs did not change
+since an earlier release takes that SDK and its build tree instead of building and
+testing the runtime again; the plugin, Gadget and candidate checks run on it as on a
+fresh one. These caches are an input of the release build that every release run on
+`main` can write. The signer job restores none. To build a release without them,
+delete the repository's caches before tagging (`gh cache delete --all`).
+
+The tag name is `v<VERSION>` exactly, where `VERSION` is `kiki-gadget/VERSION` at
+the locked Gadget commit. Any other tag fails in the first minutes, before
+anything is built.
+
+`VERSION` follows Semantic Versioning without build metadata: numbers separated
+by dots, then optionally `-` and a pre-release such as `alpha1` or `rc.1`, at
+most 32 characters in all. A pre-release is older than its release
+(`1.0.0-alpha1` < `1.0.0-alpha2` < `1.0.0`). Two to four numbers are allowed, so
+`0.294` stays valid; no number exceeds 65535. A pre-release is published like any other release and
+becomes the latest one, which is where installed Gadgets read the feed.
+
+## Rehearse while the repositories are private
+
+A tag pushed while `Kiki-pinball/kiki` is private runs the same workflow and
+publishes a release that only people with access to the repository can read.
+Two things differ:
+
+- The plugin and Gadget checkouts need read access. Add a read-only deploy key
+  to `kiki-gadget` and to `kiki-vpx-plugin` and store the private halves as the
+  repository secrets `KIKI_GADGET_READ_KEY` and `KIKI_VPX_PLUGIN_READ_KEY` of
+  `kiki`. Only the checkout steps read them.
+- `tools/release.py` asks GitHub whether `kiki` is private, in `prepare` and
+  again in `finish` immediately before publishing. While it is, the check that
+  every source revision can be read without credentials is skipped.
+
+The `release` environment of a private repository cannot hold secrets or rules
+on every GitHub plan. The publish job then reads `KIKI_UPDATE_SIGNING_KEY` from
+a repository secret of the same name. Everyone with write access to the
+repository can read a repository secret through a workflow, and a copied key
+cannot be revoked in installed Gadgets. Rehearse with a disposable key pair
+whose public half is committed in the rehearsal Gadget, or keep write access to
+the owner alone for as long as the real key is stored this way.
+
+### Smoke-test a private release in Windows Sandbox
+
+Use a fresh folder for each tag. On the signed-in host, set `$tag` to the
+approved rehearsal tag and download just the four test files with PowerShell.
+
+```powershell
+$folder = Join-Path $env:TEMP ("kiki-smoke-" + [guid]::NewGuid())
+$assets = @("kiki-gadget.exe", "kiki-gadget-lite.exe",
+            "kiki-vpx-plugin-$tag-windows-x64.zip", "kiki-stable-feed.json")
+$repo = "Kiki-pinball/kiki"
+$release = gh api "repos/$repo/releases/tags/$tag" | ConvertFrom-Json
+if ($LASTEXITCODE -or $release.tag_name -cne $tag) { throw "Cannot read tag" }
+New-Item -ItemType Directory -Path $folder -ErrorAction Stop
+foreach ($name in $assets) {
+    $item = @($release.assets | Where-Object { $_.name -ceq $name })
+    if ($item.Count -ne 1) { throw "Expected one $name" }
+    gh release download $tag --repo $repo --dir $folder --pattern $name
+    if ($LASTEXITCODE) { throw "Download failed for $name" }
+    $hash = Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $folder $name)
+    if ("sha256:$($hash.Hash)" -ne $item[0].digest) { throw "Digest mismatch for $name" }
+}
+```
+
+Map only the verified folder read-only. Keep GitHub credentials on the host.
+Copy the files into a writable guest folder. Run Full alone first and check
+**Open Library** with no runtime. Select a compatible VPX 10.9 installation.
+In **Installations**, choose **Install plugin from ZIP** with the signed feed
+beside the ZIP. Check that a mismatched ZIP fails before any installation,
+then install the matching pair and verify Ready. Launch Lite
+separately. A private repository cannot exercise anonymous GitHub downloads.
+Repeat Guided Setup with just the EXE and test both updaters after publication.
+
+Before the repositories become public: let every rehearsal run finish or cancel
+it, then delete the rehearsal releases, tags and workflow runs, both read keys
+with their deploy keys, and the repository copy of the signing key. Then set up
+the environment as described under one-time setup. From then on the checkouts
+read the public repositories and the source check runs.
+
+## What the workflow does
+
+`.github/workflows/tag.yml` answers the tag push with one job on Linux that holds
+only `actions: write`: it checks the forms of the tag and of the commit the push
+made it name (`github.sha`, the commit also for an annotated tag) and starts
+`.github/workflows/release.yml` on `main` with both as inputs (`gh workflow run`,
+with the run's own token; `workflow_dispatch` is one of the two events such a token
+may start). A run of the tag itself could save caches only for that tag, where no
+later release finds them.
+
+`release.yml` can also be started by hand on `main` with an existing tag, for
+example to retry a release whose run failed: name the tag and the commit the original
+push named (the `commit` input is required, so a tag moved meanwhile is refused). Only
+tags on commits that contain `tools/runtime_revision.py`, the first commit of this
+workflow, can be released by it; the gate refuses older tags.
+It releases only what the push of that tag would have released. Its first job,
+**gate** (Linux, `contents: read`, no secret), runs only git in the workflow's own
+lines on a checkout of `main`: it peels the tag to its commit, refuses it when it
+names another commit than the `commit` input, requires the commit to be an ancestor
+of `main`, and uploads the tag and commit as the artifact `release-gate`. Every
+later job checks out that commit, never the tag name, so no code of the tag runs
+before this check. The tagged tree's `check-tag` repeats it and compares the tag
+with `v<VERSION>`, and the publish job refuses a tag that moved and a published
+release. Runs of the same tag queue one behind the other; the earlier one fails at
+publication if the tag was moved meanwhile. A tag on a commit that is not on `main`
+fails in the gate, before anything is built.
+
+The input `rebuild` builds and tests the runtime even when an SDK of its runtime
+revision is stored, and stores nothing. A run that reuses a stored SDK checks it
+against the record its building run wrote (`build/runtime-record.json`: run, commit,
+key inputs, the SHA-256 of `kiki_runtime.dll` and of the SDK inventory, the runtime
+test summary) and prints it; the candidate record (`runtime_run`) and the release
+notes say which run built and tested the runtime.
+
+After the gate, the workflow runs in three jobs.
+
+**candidate** (`contents: read`, no signing key). It reads `release.lock.json`,
+checks out the locked plugin and Gadget, and runs `tools/release.py check-tag`: the
+tag must point at the checked-out commit, that commit must be on `main`, and the tag
+must equal `v<VERSION>`. It then builds and stages the SDK from this commit, or
+takes the one kept for its runtime revision, configures both hosts with that
+runtime revision as `expected_sdk_revision`, builds and tests the plugin, and
+builds Full and Lite side by side. `tools/candidate.py` verifies and packages the candidate,
+which is uploaded as a workflow artifact; its digest passes on as a job output.
+This job also uses the repository secret `KIKI_GOOGLE_CLIENT_JSON` for Gadget's
+Desktop registration, never the signing key.
+
+**signer** (`contents: read`, no signing key; its only secret is the Gadget read
+key of a rehearsal, used by the checkout step alone). It runs the release tools'
+own tests (`tests/`), then checks out the locked Gadget at
+the exact commit, installs the pinned toolchain and builds only
+`kiki-gadget/tools/publisher` (the same sources as Gadget's `kiki_update_publisher`
+target; the job runs the Gadget test that keeps the two lists equal). It restores
+no cache and uses no artifact, so nothing from the candidate build reaches it. It signs and verifies feeds with a disposable key pair (with and without
+a predecessor, and rejects a feed under another key), deletes the keys, and uploads
+`KikiUpdatePublisher.exe` with its digest as a job output.
+
+**publish** (environment `release`, `contents: write`, Windows for CNG, one
+repository-wide concurrency group so an older tag cannot overtake a newer one). The
+group uses `queue: max`, so every waiting release stays queued instead of GitHub
+cancelling all but the newest waiter. GitHub does not guarantee the order of
+waiters: an older tag that runs after a newer one fails the version-order check and
+leaves at most a draft. A waiter cancelled for any other reason also leaves at most a
+draft; rerunning that run completes it. (actionlint 1.7.12 does not know the
+documented `queue` key yet and reports it; that report is expected.) It
+downloads both artifacts and checks them against the digests reported by the jobs
+that built them, and checks out the locked Gadget at the exact commit for the public
+key. Then, in separate steps:
+
+1. **prepare** (GitHub token, no key): rechecks the candidate, the lock and the
+   tag-to-version rule; checks on GitHub that the tag, peeled through an annotated
+   tag, still names the built commit and that the commit is still on `main`; reads the
+   earlier releases (inside the concurrency group) to check that the Gadget
+   version is newer than every stable public release and to collect the accepted
+   hashes; checks that the source revisions are publicly readable; refuses if a
+   published release for the tag exists, otherwise creates a draft for the existing
+   tag (`gh release create TAG --verify-tag --draft`) or reuses the draft of an
+   earlier attempt and deletes assets that do not belong to it; uploads the binaries
+   and checks the tag and `main` once more, so a tag moved during the upload fails
+   before anything is signed.
+2. **sign** (key, no GitHub token): writes `KIKI_UPDATE_SIGNING_KEY` to a temporary
+   file under the runner's temp folder, runs the signer from the signer job with an
+   empty environment to sign `kiki-stable-feed.json` pointing at the uploaded files,
+   verifies the feed with the same signer and the public key from the Gadget source,
+   and checks its contents. The key file is deleted when the step ends and again by an
+   `always()` step.
+3. **finish** (GitHub token, no key): uploads the feed, verifies every draft asset
+   against the candidate, checks the tag and `main` on GitHub again, then publishes
+   the draft by its release ID and marks it latest, and verifies `releases/latest`.
+
+Where the inputs come from:
+
+- plugin and Gadget commits: `release.lock.json` at the tagged commit;
+- feed version and revision: `kiki-gadget/VERSION` and the locked Gadget commit;
+- summary: `gadget.plain` in `kiki-gadget/release-notes/latest.json`;
+- minimum Gadget version: `minimum_gadget_version` in `release.lock.json`;
+- accepted installed Gadgets (`from_sha256`): GitHub's SHA-256 digest of the bytes
+  currently attached as `kiki-gadget.exe` to every earlier published,
+  non-prerelease release. A published release with Lite or older Gadget ZIPs but no
+  `kiki-gadget.exe` stops the release; plugin-only releases are skipped. The first
+  release has none; its feed carries an empty list, which the publisher and Gadget
+  accept. Installed Gadgets do not consult this list.
+
+## Reruns and failures
+
+- A failure before publishing leaves a draft. Fix the cause and rerun the failed
+  jobs; the rerun reuses the draft and replaces its assets. A release never becomes
+  latest without its verified feed.
+- A published release for a tag is final. A rerun, or a moved tag, is refused. Fix
+  forward with a new version and tag.
+- If the tag itself was wrong, delete the draft and the tag (owner only), correct
+  `main` and tag again.
+
+The earlier manual path (`release.py --draft` and `--publish` with an offline key)
+is removed. To inspect a finished run's candidate without uploading, run
+`python -B tools/release.py verify --run RUN` with an authenticated `gh`. For a run on `main` it takes the commit from that run's `release-gate` artifact (the runs API returns no inputs); for a tag-push run of the earlier workflow, from the run's `head_sha`.
+
+## Review before tagging
+
+Review the content at the selected Gadget revision. Check the notices and
+credits for both editions, including the shared achievement catalog. Run
+`python -B tools/tests/test_insider_catalog.py` from the Gadget checkout.
+Keep player data, private review files and optional third-party artwork
+out of the candidate. Check embedded resources as well as ZIP entries.
+
+For a coordinated Table Guidance update, [compare the generated copies](../guidance/README.md#prepare-an-edition)
+before delivery. Verify that Full can use its offline copy and that Lite's
+`#convert/startup` link opens the website's configured start topic.
+Newer website editions can ship independently of the desktop apps.
+
+The product version comes from Gadget's `VERSION` file and never increments during packaging. Installed Gadgets order public releases by this version: they read the tag `v<VERSION>` of each stable release and take the newest one that carries both Windows applications below. The publish step rejects a version that is not above every stable public release. Pre-release identifiers follow Semantic Versioning, so one that contains a letter is ordered as text: `alpha10` sorts below `alpha2`, while `alpha.10` sorts above `alpha.2`.
+
+The public build number is the fixed floor 14 plus the release workflow run number. The floor is a code constant in `tools/desktop.py` and reads no repository setting. A rerun keeps its number. It is compiled into both applications and shown in the release notes; it no longer appears in a file name.
+
+Install the first Windows x64 release in this format manually once. Builds
+through alpha6 expect two older ZIPs and cannot update to this format. Leave published assets intact. Before tagging,
+pin the new Gadget revision in `release.lock.json` and verify the tag matches
+the new Gadget version. A build with the old Lite filename fails packaging.
+
+- `kiki-gadget.exe` is Full. Run it directly. This same file is the update payload.
+- `kiki-gadget-lite.exe` is Lite. Run it directly from a writable folder.
+- `kiki-vpx-plugin-<tag>-windows-x64.zip` contains the matched plugin and runtime.
+- `kiki-stable-feed.json` signs the Full and plugin download information.
+- `THIRD_PARTY_COMPONENTS-kiki-gadget.md` and `Kiki-Dependencies.zip` provide
+  notices, sources and relinking materials.
+
+Here `<tag>` includes the leading `v`. Website links can use
+`releases/latest/download/<filename>` for either Windows EXE. Both Windows
+updaters use the exact tag shown to the user and check the corresponding EXE
+against its GitHub asset digest. Both use the signed feed for runtime updates.
+
+### Optional Lite downloads
+
+Each repository variable enables one additional build job and download.
+Leave it unset until the locked Gadget sources include the platform code,
+a compatible SDK and runtime are available, and a clean installation has
+passed on that architecture. All three are currently off by default.
+
+| Variable set to `true` | Asset |
+| --- | --- |
+| `KIKI_LITE_LINUX_X64` | `kiki-gadget-lite-linux-x64.tar.gz` |
+| `KIKI_LITE_MACOS_X64` | `kiki-gadget-lite-macos-x64.zip` |
+| `KIKI_LITE_MACOS_ARM64` | `kiki-gadget-lite-macos-arm64.zip` |
+
+While private, dispatch the **Public Lite kit rehearsal** workflow on main
+(`mac-test.yml`, target `all`). This builds Linux x64 and both Macs in
+sequence without a tag, release switches or publication. The same
+`tools/build_lite_kit.sh` runs in the optional release jobs. Each job
+reads both host pins from the selected home commit, builds against one SDK,
+tests the archived app and checks the extracted plugin folder with Lite.
+Each manual download contains Lite, the matching plugin and runtime,
+notices, build revisions and setup instructions. The publisher checks the
+exact archive digest before attaching it. Windows updates remain separate.
+
+The Mac builds are experimental, ad hoc signed and unnotarized. Keep this
+warning near the Mac links and in the archive. Test the downloaded kit on
+each platform, including a clean VPX setup, Run ROM, a configured table,
+saved settings after restart and an existing installation. Review source
+and license materials for the exact native dependencies before enabling a
+target. Keep an untested target off.
+
+### Post-release checks
+
+After publication, verify from a signed-out machine that installed clients
+find the release, update in place and keep their settings, and that a second
+check reports current. Verify the signed runtime update separately and check a
+direct offline launch.

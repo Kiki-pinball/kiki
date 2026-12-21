@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "STRANGER_THINGS_PRO",
+    "version": "1.13.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/Test/stranger_things_pro_playfield.png"
+    ]
+  }
+}

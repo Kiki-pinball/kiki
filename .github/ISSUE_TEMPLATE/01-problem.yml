@@ -1,0 +1,69 @@
+name: Report a problem
+description: Get help with setup, a game, a crash or an update in any Kiki project.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For the title, name the first thing that goes wrong. Use “Unsure” if you cannot tell which component is responsible.
+
+        **This report is public.** Remove names, paths, account details and private links.
+        Do not attach keys, tokens, game files, tables or saves.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did it happen?
+      options:
+        - Setup or updates
+        - Gadget
+        - Gadget Lite
+        - Playing a table in VPX
+        - Plugin or table script
+        - Emulator or game profile
+        - Unsure
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: System and versions
+      description: Include your operating system, the Kiki build and the VPX version if known.
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game and edition
+      description: For a game-specific issue, include the edition, software version and table revision if known.
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: Start with how you opened the app or table. Include the last step that worked.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened and what did you expect?
+      description: Include any exact error message and whether it happens every time.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Additional evidence
+      description: A short redacted log excerpt or a cropped screenshot can help.
+  - type: textarea
+    id: disclosure
+    attributes:
+      label: AI use, testing and local builds
+      description: |
+        Outside the Kiki-pinball GitHub organization? Name each AI model and its reasoning effort setting, then list your tests and local builds with results.
+        Write "None" for anything you did not use or run. If the tool hid a setting, write "Not shown". Organization members may enter "Member".
+      placeholder: |
+        AI model and effort: None
+        Testing: Reproduced twice in VPX 10.9 on Windows 11
+        Local builds: None
+    validations:
+      required: true

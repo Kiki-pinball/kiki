@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "JURASSIC_PARK_PRO",
+    "version": "1.16.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/test_menu/jp_pro_playfield.png"
+    ]
+  }
+}

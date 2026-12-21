@@ -1,0 +1,223 @@
+{
+  "schema": "gadget-table-guidance/v1",
+  "version": 8,
+  "publishedBy": "Kiki Pinball",
+  "publishedAt": "2026-12-20",
+  "changeSummary": "The automation topic and field notes now link to Authoring principles in this library. The authoring guide links to the plugin API reference.",
+  "start": "connect-kiki",
+  "topics": [
+    {
+      "id": "essentials",
+      "title": "Authoring principles",
+      "category": "Overview",
+      "source": "docs/vpx/authoring-guide.md",
+      "summary": "Shared human and AI instructions: physical balls, evidence, geometry, dependencies and test results.",
+      "file": "topics/authoring-guide.md"
+    },
+    {
+      "id": "connect-kiki",
+      "title": "Connect a table to Kiki",
+      "category": "Scripting",
+      "source": "docs/vpx/connect-kiki.md",
+      "summary": "Connect a new or existing table to an existing machine profile: script bootstrap, mappings, reset and verification.",
+      "exampleSource": "tools/vpx/examples/kiki-bootstrap.vbs",
+      "exampleNote": "Bootstrap template requiring the Kiki plugin, one poll Timer item, an exact supported ProfileId and table-specific physical-state mapping. Merge handlers and verify ball size/mass. The unimplemented state hook deliberately stops; this is not a playable table.",
+      "file": "topics/connect-kiki.md",
+      "exampleFile": "examples/kiki-bootstrap.vbs"
+    },
+    {
+      "id": "fast-flippers",
+      "title": "Fast flippers",
+      "category": "Scripting",
+      "source": "docs/vpx/fast-flippers.md",
+      "summary": "Global preference, table overrides, runtime permission, immediate input and native coil fallback; example integration and acceptance.",
+      "exampleSource": "tools/vpx/examples/kiki-fast-flippers.vbs",
+      "exampleNote": "Integration template requiring the current KikiFastFlipper loader helper and existing calibrated physics callbacks. Merge key, coil, timer and reset hooks; its IDs belong to one game version and are illustrative, not universal. User playtesting remains required.",
+      "file": "topics/fast-flippers.md",
+      "exampleFile": "examples/kiki-fast-flippers.vbs"
+    },
+    {
+      "id": "trough",
+      "title": "Physical trough",
+      "category": "Mechanisms",
+      "source": "docs/vpx/physical-trough-reference.md",
+      "summary": "Physical trough dimensions, placement and scripts. No donor tables required.",
+      "exampleSource": "tools/vpx/templates/physical-trough/bridge.vbs.template",
+      "exampleNote": "Parameterized script requiring the complete geometry and generated integration. Resolve placeholders and merge editor objects/handlers; this is not a table importer. Cup occupancy has no in-flight reservation, so destination transfer and jam tests remain required.",
+      "file": "topics/physical-trough-reference.md",
+      "exampleFile": "examples/bridge.vbs.template"
+    },
+    {
+      "id": "mechanics",
+      "title": "Balls and mechanisms",
+      "category": "Mechanisms",
+      "source": "docs/vpx/table-mechanics.md",
+      "summary": "Ball lifetime, switches, hidden subways, VUKs, lighting and verification.",
+      "file": "topics/table-mechanics.md"
+    },
+    {
+      "id": "dnd-virtual-topper",
+      "title": "Dungeons & Dragons virtual topper",
+      "category": "Mechanisms",
+      "source": "docs/vpx/dnd-virtual-topper.md",
+      "summary": "Built-in photo presentation, table motor/contact feedback for D&D LE 1.11.0, and live acceptance checks.",
+      "file": "topics/dnd-virtual-topper.md"
+    },
+    {
+      "id": "layers",
+      "title": "Editor layers",
+      "category": "Organization",
+      "source": "docs/vpx/table-layers.md",
+      "summary": "Layer assignments, protected VLM content and timer placement.",
+      "file": "topics/table-layers.md"
+    },
+    {
+      "id": "script",
+      "title": "Script integration",
+      "category": "Scripting",
+      "source": "docs/vpx/table-script.md",
+      "summary": "Plugin integration, display replacement, paths and checks.",
+      "file": "topics/table-script.md"
+    },
+    {
+      "id": "sounds",
+      "title": "Mechanical sounds",
+      "category": "Audio",
+      "source": "docs/vpx/vpw-physics-and-sound.md",
+      "section": "Mechanical sounds",
+      "summary": "Mechanical event coverage, positional audio, physical mechanisms and one audio/DOF owner.",
+      "exampleSource": "tools/vpx/examples/vpw-sounds.vbs",
+      "exampleNote": "Original integration adapters requiring a matching Fleep helper/asset set. Merge into existing events; the cup example is only for a simple single-ball kicker. Headless contract-tested, not a complete package or playtested table.",
+      "file": "topics/vpw-physics-and-sound.md",
+      "exampleFile": "examples/vpw-sounds.vbs"
+    },
+    {
+      "id": "physics",
+      "title": "Flipper physics",
+      "category": "Physics",
+      "source": "docs/vpx/vpw-physics-and-sound.md",
+      "section": "Flipper physics",
+      "summary": "Polarity geometry, package dependencies, ROM-owned flippers and collision integration.",
+      "exampleSource": "tools/vpx/examples/vpw-flippers.vbs",
+      "exampleNote": "Original callback adapters. Requires initialized nFozzy/Fleep helpers, flippers, triggers and timers; merge handlers and bind verified ROM outputs. No coil IDs, calibration curves or audio assets are supplied.",
+      "file": "topics/vpw-physics-and-sound.md",
+      "exampleFile": "examples/vpw-flippers.vbs"
+    },
+    {
+      "id": "vpw-integration",
+      "title": "nFozzy and Fleep conversion reference",
+      "category": "Overview",
+      "source": "docs/vpx/vpw-physics-and-sound.md",
+      "summary": "The complete source review, integration contracts, diagnosis and coverage of the supplied 34-step guide. Focused topics provide code adapters.",
+      "file": "topics/vpw-physics-and-sound.md"
+    },
+    {
+      "id": "physics-contacts",
+      "title": "Contacts and slingshots",
+      "category": "Physics",
+      "source": "docs/vpx/vpw-physics-and-sound.md",
+      "section": "Contacts and slingshots",
+      "summary": "Collision geometry, materials, collection delivery, damping and sling correction order.",
+      "exampleSource": "tools/vpx/examples/vpw-contacts.vbs",
+      "exampleNote": "Requires the documented collections, dampeners and initialized sling corrections. Supply verified switch IDs and sound anchors; separate collision and actuation when the ROM drives the mechanism.",
+      "file": "topics/vpw-physics-and-sound.md",
+      "exampleFile": "examples/vpw-contacts.vbs"
+    },
+    {
+      "id": "physics-timers",
+      "title": "Timers and ball tracking",
+      "category": "Physics",
+      "source": "docs/vpx/vpw-physics-and-sound.md",
+      "section": "Timers and ball tracking",
+      "summary": "Tracker/rolling timer order, saved-ball inventory, sparse IDs and ramp occupancy.",
+      "exampleSource": "tools/vpx/examples/vpw-timers.vbs",
+      "exampleNote": "Merge hooks into existing package timers after saved-ball initialization. Requires Cor, RollingUpdate and RampRollUpdate. The read-only inventory check neither creates balls nor sizes package arrays.",
+      "file": "topics/vpw-physics-and-sound.md",
+      "exampleFile": "examples/vpw-timers.vbs"
+    },
+    {
+      "id": "review",
+      "title": "Review and refactor",
+      "category": "Scripting",
+      "source": "docs/vpx/table-script.md",
+      "section": "Review and refactor",
+      "summary": "Review from baseline and event ownership through focused fixes, static checks and recorded regression results.",
+      "file": "topics/table-script.md"
+    },
+    {
+      "id": "workflow",
+      "title": "Mappings and workflow",
+      "category": "Workflow",
+      "source": "docs/vpx/table-workflow.md",
+      "summary": "Manual IDs, evidence, port and upgrade stages, and validation.",
+      "file": "topics/table-workflow.md"
+    },
+    {
+      "id": "vpinball",
+      "title": "Visual Pinball reference",
+      "category": "References",
+      "source": "docs/vpx/vpinball-reference.md",
+      "summary": "Upstream VPX editor and physics authority; current source and binary checks.",
+      "file": "topics/vpinball-reference.md"
+    },
+    {
+      "id": "field-notes",
+      "title": "Lessons from table work",
+      "category": "Evidence",
+      "source": "docs/vpx/table-port-field-notes.md",
+      "summary": "Dated findings and their evidence limits; distinguish confirmed behavior from hypotheses.",
+      "file": "topics/table-port-field-notes.md"
+    },
+    {
+      "id": "automation",
+      "title": "Available automation",
+      "category": "Tools",
+      "source": "tools/vpx/README.md",
+      "summary": "What Gadget's repository tools do and which dependencies they need. These are not in-app actions.",
+      "file": "topics/automation.md"
+    },
+    {
+      "id": "trough-geometry",
+      "title": "Trough geometry and saved balls",
+      "category": "Mechanisms",
+      "source": "docs/vpx/physical-trough-reference.md",
+      "summary": "Complete reusable editor objects, saved ball properties and placement data.",
+      "exampleSource": "tools/vpx/templates/physical-trough/geometry.json",
+      "exampleNote": "Exact construction data used by the trough tool. Pair with the placement and integration contract.",
+      "file": "topics/physical-trough-reference.md",
+      "exampleFile": "examples/geometry.json"
+    },
+    {
+      "id": "port-instructions",
+      "title": "Port workflow instructions",
+      "category": "Tools",
+      "summary": "The complete maintained entry instructions supplied to an AI for a conversion.",
+      "source": ".agents/skills/port-vpx-table-to-kiki/SKILL.md",
+      "file": "topics/port-instructions.md"
+    },
+    {
+      "id": "upgrade-instructions",
+      "title": "Upgrade workflow instructions",
+      "category": "Tools",
+      "summary": "The complete maintained entry instructions supplied to an AI for an upgrade.",
+      "source": ".agents/skills/upgrade-kiki-vpx-table/SKILL.md",
+      "file": "topics/upgrade-instructions.md"
+    },
+    {
+      "id": "getting-started",
+      "title": "Play your first table",
+      "summary": "Use your working Visual Pinball installation or start with a separate folder.",
+      "category": "Playing with Kiki",
+      "file": "topics/getting-started.md",
+      "source": "guidance/topics/getting-started.md"
+    },
+    {
+      "id": "table-setup",
+      "title": "Reuse a working layout",
+      "summary": "Keep your VPX defaults or copy the display settings from a table you already play.",
+      "category": "Playing with Kiki",
+      "file": "topics/table-setup.md",
+      "source": "guidance/topics/table-setup.md"
+    }
+  ]
+}

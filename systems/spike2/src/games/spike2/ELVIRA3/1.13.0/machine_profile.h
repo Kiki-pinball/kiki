@@ -1,0 +1,16 @@
+#ifndef KIKI_GAMES_ELVIRA3_1_13_0_MACHINE_PROFILE_H
+#define KIKI_GAMES_ELVIRA3_1_13_0_MACHINE_PROFILE_H
+
+#include "games/game_profile.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+extern const machine_profile_t elvira3_1_13_0_profile;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "JURASSIC_PARK_LE",
+    "version": "1.16.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/test_menu/jp_le_playfield.png"
+    ]
+  }
+}

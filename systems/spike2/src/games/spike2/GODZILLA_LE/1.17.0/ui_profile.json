@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "GODZILLA_LE",
+    "version": "1.17.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/Test/scaled_godzilla_le_playfield.png"
+    ]
+  }
+}

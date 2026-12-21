@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "BATMAN_66",
+    "version": "1.14.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/Test/batman_playfield.png"
+    ]
+  }
+}

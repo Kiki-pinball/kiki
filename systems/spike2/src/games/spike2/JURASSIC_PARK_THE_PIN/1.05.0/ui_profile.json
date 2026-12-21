@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "JURASSIC_PARK_THE_PIN",
+    "version": "1.05.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/Test/jurassic_park_the_pin_playfield.png"
+    ]
+  }
+}

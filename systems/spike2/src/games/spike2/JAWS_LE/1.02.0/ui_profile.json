@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "JAWS_LE",
+    "version": "1.02.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/Test/jaws_le_playfield_scaled.png"
+    ]
+  }
+}

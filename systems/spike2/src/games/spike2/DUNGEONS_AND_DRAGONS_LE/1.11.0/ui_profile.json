@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "DUNGEONS_AND_DRAGONS_LE",
+    "version": "1.11.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/TestMode/Rope_LE-Premium-X8-X9_TOP_rotated_edit_cropped.png"
+    ]
+  }
+}

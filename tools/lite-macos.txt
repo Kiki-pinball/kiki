@@ -1,0 +1,28 @@
+Kiki Public Lite for macOS (experimental)
+
+Choose Apple Silicon for an M-series Mac or Intel for an Intel Mac.
+Apple has not notarized this build. macOS may warn you or block the app
+or VPX plugin. Download only from the official Kiki GitHub release.
+If blocked, leave security settings in place and report the message.
+
+Keep this folder together. The kiki folder contains the VPX plugin and the
+matching runtime. Use this pair with the copy of Lite in this download.
+Games, keys and tables are separate.
+
+1. Extract the entire archive to a writable folder. Close VPX first.
+2. Open kiki-gadget-lite.app.
+3. In Setup, choose a new installation or select an existing VPX 10.9 BGFX
+   installation. Select VPinballX_BGFX.app.
+4. If prompted for Kiki support, select the extracted kiki folder containing
+   SHA256SUMS. Check for "Kiki support detected".
+5. Choose your Tables folder and import a supported SPIKE 2 game you own.
+   Try Run ROM, then close it. Separately try a correctly configured VPX
+   table for that game. Check controls, audio, display and clean exit.
+6. Reopen Lite and check that your setup and saves are still available.
+
+Keep the extracted kit together in a writable folder. After setup, choose
+Check for updates in Lite. Close VPX and back up your saves before choosing
+Update and restart. Lite downloads the new kit from GitHub and updates the
+selected VPX installation. If offline, you can still use your installed games.
+For support, include your OS and VPX versions and BUILD.txt. Keep game files,
+credentials and personal data out of reports.

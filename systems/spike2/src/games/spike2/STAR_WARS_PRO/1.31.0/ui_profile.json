@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "STAR_WARS_PRO",
+    "version": "1.31.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/Test/star_wars_2017_pro_playfield.png"
+    ]
+  }
+}

@@ -1,0 +1,9 @@
+Kiki Emulator distribution status
+=================================
+Original Kiki code and documentation are licensed under GPL-3.0-or-later.
+This record does not replace the licenses and notices of individual components.
+See LICENSING.md and THIRD_PARTY_COMPONENTS.md for terms and attribution.
+
+Game images, keys and third-party artwork are outside the project license.
+Review import permissions and dependency terms before redistribution.
+Include matching source and rebuild materials with binary releases.

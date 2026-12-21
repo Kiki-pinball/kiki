@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "UNCANNY_XMEN_LE",
+    "version": "0.98.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/TestMode/xmen_pre_playfield_scaled.png"
+    ]
+  }
+}

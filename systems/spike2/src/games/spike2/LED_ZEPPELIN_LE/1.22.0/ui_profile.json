@@ -1,0 +1,9 @@
+{
+  "game": {
+    "title": "LED_ZEPPELIN_LE",
+    "version": "1.22.0"
+  },
+  "playfield": {
+    "images": []
+  }
+}

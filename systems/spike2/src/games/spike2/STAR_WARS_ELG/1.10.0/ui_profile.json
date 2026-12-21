@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "STAR_WARS_ELG",
+    "version": "1.10.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/TestMode/Playfield_AK_SW_PIN_DIAG_GRAPHIC_cropped.png"
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "BEATLES_DIAMOND",
+    "version": "1.29.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/Test/beatles_playfield.png"
+    ]
+  }
+}

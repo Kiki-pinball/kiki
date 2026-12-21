@@ -1,0 +1,27 @@
+{
+  "overlays": [
+    {
+      "image": "assets/nuk/images/System/TestMode/chuck_buttons_cropped.png",
+      "devices": {
+        "switches": {
+          "C9": [
+            0.622,
+            0.4871
+          ],
+          "C10": [
+            0.544,
+            0.4459
+          ],
+          "C11": [
+            0.466,
+            0.4072
+          ],
+          "C12": [
+            0.386,
+            0.366
+          ]
+        }
+      }
+    }
+  ]
+}

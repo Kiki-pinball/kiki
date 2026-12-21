@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "KING_KONG_PRO",
+    "version": "1.01.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/TestMode/Rodeo_PRO_Service_Playfield_Wireframe_300dpi_cropped.png"
+    ]
+  }
+}

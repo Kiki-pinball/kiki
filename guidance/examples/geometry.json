@@ -1,0 +1,1014 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "reference": "Ghostbusters LE (Stern 2016), user-designated pantheon reference",
+    "file_name": "gble_0.028.vpx",
+    "version": "0.028",
+    "sha256": "4e9c8dd7356ff04160c241072ad3259cc62bad1db2ad3ed06e8c2c4fbe4f6da9",
+    "inspected_on": "2026-09-26",
+    "source_objects": [
+      "Drain",
+      "sw15",
+      "sw16",
+      "sw17",
+      "sw18",
+      "sw19",
+      "sw20",
+      "Wall025",
+      "Wall026",
+      "playfield_helper_wall",
+      "UpdateTroughTimer"
+    ],
+    "source_script_sections": {
+      "initialization_lines": [
+        516,
+        530
+      ],
+      "trough_lines": [
+        1256,
+        1293
+      ]
+    },
+    "changes_from_reference": [
+      "Six saved native Ball objects replace startup CreateSizedBallWithMass calls.",
+      "Physical cup occupancy replaces forced startup switch closures.",
+      "A real outlet Trigger replaces PulseSwitch21; its new placement requires commissioning.",
+      "Names use the reusable Kiki prefix; objects are on main; timer is below-left.",
+      "Physics material values are resolved into object fields; all media/material references are removed.",
+      "No geometry scaling, trough relocation, deep subway, or new serve ramp."
+    ],
+    "validation": "Donor was identified by the user as working. Its geometry and code were inspected, not launched by this agent. Adapted native startup and physical jam sensing require actual VPX validation; this file is not proof of a completed play cycle."
+  },
+  "roles": {
+    "cups": [
+      "KikiTroughCup15",
+      "KikiTroughCup16",
+      "KikiTroughCup17",
+      "KikiTroughCup18",
+      "KikiTroughCup19",
+      "KikiTroughEject"
+    ],
+    "drain": "Drain",
+    "jam": "KikiJam",
+    "advance_timer": "KikiTroughAdvance",
+    "balls": [
+      "KikiBall1",
+      "KikiBall2",
+      "KikiBall3",
+      "KikiBall4",
+      "KikiBall5",
+      "KikiBall6"
+    ],
+    "floor": "KikiTroughFloor",
+    "guides": [
+      "KikiTroughUpperGuide",
+      "KikiTroughLowerGuide"
+    ]
+  },
+  "placement": {
+    "units": "VPX table units",
+    "reference_table_bounds": [
+      0.0,
+      0.0,
+      952.0,
+      2115.0
+    ],
+    "reference_slope_degrees": 6.5,
+    "reference_gravity": 1.7629848,
+    "coordinate_convention": "+X right; +Y toward apron; Z=0 is the playfield floor",
+    "transforms": "Translate all center, pos, and drag_points X/Y together. No scaling, rotation or Z translation is validated.",
+    "outlet_aperture": {
+      "x": 864.0779,
+      "y_min": 1782.1082,
+      "y_max": 1847.7177
+    },
+    "downstream_shooter_reference": {
+      "x": 902.8239,
+      "y": 1894.3406
+    },
+    "ball_radius": 25.0,
+    "ball_mass": 1.0,
+    "native_initial_center_z": 26.0,
+    "floor_top": -0.01,
+    "required_clearance": [
+      "Preserve the complete relative positions of both guide polygons, floor, drain, all cups and jam sensor.",
+      "Remove conflicting original apron/drain/feed colliders; keep upper playfield boundary physics separately.",
+      "Keep a continuous floor from drain to all cups and through the outlet into the shooter lane. No mesh hole is needed for this component.",
+      "Keep at least 50 VPX units of usable ball diameter clearance, including at the outlet and shooter lane. The donor outlet is about 65.6 units tall.",
+      "Retain a right shooter-lane boundary and a compatible parked plunger downstream. These table-specific objects are not included.",
+      "The existing donor lower guide includes a shooter cradle at Y1920.5..1930.5; remove duplicate conflicting cradles.",
+      "Legacy kicker mode uses only 0.6 times the serialized radius for its capture circle: radius25 means15 actual units. Align the physical drain cup to the observed resting path when adapting a table; keep the guide geometry and queue spacing unchanged and validate the drain-to-rear-cup transit.",
+      "Keep the six initial balls spaced at the six cups. No second scripted seed is permitted.",
+      "Jam sensor must be inactive with ball held in the front cup and with ball resting in the shooter lane; it must activate during real outlet passage.",
+      "This is a shallow apron-contained kicker chain with same-ball physical transit, not a passive gravity trough."
+    ]
+  },
+  "script_contract": {
+    "cup_switches_rear_to_front": [
+      15,
+      16,
+      17,
+      18,
+      19,
+      20
+    ],
+    "jam_switch": 21,
+    "advance_delay_ms": 100,
+    "drain_delay_ms": 400,
+    "advance_kick": {
+      "angle": 57.0,
+      "speed": 10.0,
+      "inclination": 0.0
+    },
+    "serve_kick": {
+      "angle": 57.0,
+      "speed": 20.0,
+      "inclination": 0.0
+    },
+    "sensors": "Hit and UnHit report actual cup/trigger occupancy; reconcile initial occupancy after native balls settle. Never force a closed switch based on expected count or a coil command.",
+    "advance": "A one-shot event-scheduled timer kicks the immediate predecessor only when the next cup is actually empty. A captured ball remains the same physical ball.",
+    "serve": "On the real trough-coil rising edge, kick only a ball physically held in the front cup. Do not pulse jam from this callback.",
+    "forbidden": [
+      "CreateBall",
+      "DestroyBall",
+      "ball coordinate assignment",
+      "fake jam pulses",
+      "virtual ball counts"
+    ]
+  },
+  "objects": [
+    {
+      "kind": "Wall",
+      "data": {
+        "hit_event": false,
+        "is_droppable": false,
+        "is_flipbook": false,
+        "is_bottom_solid": false,
+        "is_collidable": true,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "threshold": 2.0,
+        "image": "",
+        "side_image": "",
+        "side_material": "",
+        "top_material": "",
+        "slingshot_material": "",
+        "height_bottom": -1.0,
+        "height_top": -0.01,
+        "name": "KikiTroughFloor",
+        "display_texture": false,
+        "slingshot_force": 80.0,
+        "slingshot_threshold": 0.0,
+        "elasticity": 0.25,
+        "elasticity_falloff": 0.0,
+        "friction": 0.2,
+        "scatter": 0.0,
+        "is_top_bottom_visible": false,
+        "slingshot_animation": false,
+        "is_side_visible": false,
+        "disable_lighting_top": 0.0,
+        "disable_lighting_below": 1.0,
+        "is_reflection_enabled": false,
+        "physics_material": "",
+        "overwrite_physics": true,
+        "drag_points": [
+          {
+            "x": 4.3952026,
+            "y": 1654.7106,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 4.3952026,
+            "y": 2110.7104,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 952.3952,
+            "y": 2112.7104,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 952.3952,
+            "y": 1654.7106,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          }
+        ],
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Wall",
+      "data": {
+        "hit_event": false,
+        "is_droppable": false,
+        "is_flipbook": false,
+        "is_bottom_solid": false,
+        "is_collidable": true,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "threshold": 1.0,
+        "image": "",
+        "side_image": "",
+        "side_material": "",
+        "top_material": "",
+        "slingshot_material": "",
+        "height_bottom": 0.0,
+        "height_top": 200.0,
+        "name": "KikiTroughUpperGuide",
+        "display_texture": false,
+        "slingshot_force": 80.0,
+        "slingshot_threshold": 0.0,
+        "elasticity": 0.3,
+        "elasticity_falloff": 0.0,
+        "friction": 0.02,
+        "scatter": 5.0,
+        "is_top_bottom_visible": false,
+        "slingshot_animation": true,
+        "is_side_visible": false,
+        "disable_lighting_top": 0.0,
+        "disable_lighting_below": 0.0,
+        "is_reflection_enabled": false,
+        "physics_material": "",
+        "overwrite_physics": true,
+        "drag_points": [
+          {
+            "x": 817.36176,
+            "y": 1787.2845,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": true,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 829.7899,
+            "y": 1781.0486,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": true,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 864.0779,
+            "y": 1782.1082,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": true,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 864.0779,
+            "y": 1694.7833,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": true,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 855.0,
+            "y": 1695.0116,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": true,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 532.05896,
+            "y": 1917.5583,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 453.95648,
+            "y": 1985.5857,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": true,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 459.23773,
+            "y": 1997.1102,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          }
+        ],
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Wall",
+      "data": {
+        "hit_event": false,
+        "is_droppable": false,
+        "is_flipbook": false,
+        "is_bottom_solid": false,
+        "is_collidable": true,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "threshold": 1.0,
+        "image": "",
+        "side_image": "",
+        "side_material": "",
+        "top_material": "",
+        "slingshot_material": "",
+        "height_bottom": 0.0,
+        "height_top": 200.0,
+        "name": "KikiTroughLowerGuide",
+        "display_texture": false,
+        "slingshot_force": 80.0,
+        "slingshot_threshold": 0.0,
+        "elasticity": 0.45,
+        "elasticity_falloff": 0.05,
+        "friction": 0.2,
+        "scatter": 0.0,
+        "is_top_bottom_visible": false,
+        "slingshot_animation": true,
+        "is_side_visible": false,
+        "disable_lighting_top": 0.0,
+        "disable_lighting_below": 0.0,
+        "is_reflection_enabled": false,
+        "physics_material": "",
+        "overwrite_physics": true,
+        "drag_points": [
+          {
+            "x": 0.0,
+            "y": 1701.7153,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 0.0,
+            "y": 2115.0,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 112.0,
+            "y": 2115.0,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 112.0,
+            "y": 1970.0,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 173.0,
+            "y": 1970.0,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 173.0,
+            "y": 2115.0,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 952.0,
+            "y": 2115.0,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": true,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 952.0,
+            "y": 1920.5444,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 916.8706,
+            "y": 1920.5443,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 909.48096,
+            "y": 1930.5444,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 884.2004,
+            "y": 1930.5444,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 877.19965,
+            "y": 1920.5443,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 867.0,
+            "y": 1920.5444,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 867.0,
+            "y": 1847.7177,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": true,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 843.4525,
+            "y": 1847.489,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": true,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 829.9628,
+            "y": 1851.326,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": true,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 471.31155,
+            "y": 2063.767,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": true,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 430.49136,
+            "y": 2074.5142,
+            "z": 0.0,
+            "smooth": true,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 353.3846,
+            "y": 1923.0477,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 26.157272,
+            "y": 1701.7153,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          }
+        ],
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Kicker",
+      "data": {
+        "center": {
+          "x": 510.46576,
+          "y": 2004.7236
+        },
+        "radius": 25.0,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "material": "",
+        "surface": "",
+        "is_enabled": true,
+        "name": "KikiTroughCup15",
+        "kicker_type": "invisible",
+        "scatter": 0.0,
+        "hit_accuracy": 0.9,
+        "hit_height": 40.0,
+        "orientation": 0.0,
+        "fall_through": false,
+        "legacy_mode": true,
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Kicker",
+      "data": {
+        "center": {
+          "x": 570.9088,
+          "y": 1970.8755
+        },
+        "radius": 25.0,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "material": "",
+        "surface": "",
+        "is_enabled": true,
+        "name": "KikiTroughCup16",
+        "kicker_type": "invisible",
+        "scatter": 0.0,
+        "hit_accuracy": 0.9,
+        "hit_height": 40.0,
+        "orientation": 0.0,
+        "fall_through": false,
+        "legacy_mode": true,
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Kicker",
+      "data": {
+        "center": {
+          "x": 635.38116,
+          "y": 1932.9978
+        },
+        "radius": 25.0,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "material": "",
+        "surface": "",
+        "is_enabled": true,
+        "name": "KikiTroughCup17",
+        "kicker_type": "invisible",
+        "scatter": 0.0,
+        "hit_accuracy": 0.9,
+        "hit_height": 40.0,
+        "orientation": 0.0,
+        "fall_through": false,
+        "legacy_mode": true,
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Kicker",
+      "data": {
+        "center": {
+          "x": 697.0226,
+          "y": 1895.4103
+        },
+        "radius": 25.0,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "material": "",
+        "surface": "",
+        "is_enabled": true,
+        "name": "KikiTroughCup18",
+        "kicker_type": "invisible",
+        "scatter": 0.0,
+        "hit_accuracy": 0.9,
+        "hit_height": 40.0,
+        "orientation": 0.0,
+        "fall_through": false,
+        "legacy_mode": true,
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Kicker",
+      "data": {
+        "center": {
+          "x": 754.63446,
+          "y": 1858.2899
+        },
+        "radius": 25.0,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "material": "",
+        "surface": "",
+        "is_enabled": true,
+        "name": "KikiTroughCup19",
+        "kicker_type": "invisible",
+        "scatter": 0.0,
+        "hit_accuracy": 0.9,
+        "hit_height": 40.0,
+        "orientation": 0.0,
+        "fall_through": false,
+        "legacy_mode": true,
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Kicker",
+      "data": {
+        "center": {
+          "x": 815.625,
+          "y": 1827.875
+        },
+        "radius": 25.0,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "material": "",
+        "surface": "",
+        "is_enabled": true,
+        "name": "KikiTroughEject",
+        "kicker_type": "invisible",
+        "scatter": 0.0,
+        "hit_accuracy": 0.9,
+        "hit_height": 40.0,
+        "orientation": 0.0,
+        "fall_through": false,
+        "legacy_mode": true,
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Kicker",
+      "data": {
+        "center": {
+          "x": 442.98434,
+          "y": 2042.552
+        },
+        "radius": 25.0,
+        "is_timer_enabled": false,
+        "timer_interval": 3000,
+        "material": "",
+        "surface": "",
+        "is_enabled": true,
+        "name": "Drain",
+        "kicker_type": "invisible",
+        "scatter": 0.0,
+        "hit_accuracy": 0.7,
+        "hit_height": 40.0,
+        "orientation": 0.0,
+        "fall_through": false,
+        "legacy_mode": true,
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Ball",
+      "data": {
+        "pos": {
+          "x": 815.625,
+          "y": 1827.875,
+          "z": 26.0
+        },
+        "radius": 25.0,
+        "mass": 1.0,
+        "force_reflection": false,
+        "decal_mode": false,
+        "image": "",
+        "image_decal": "",
+        "bulb_intensity_scale": 1.0,
+        "playfield_reflection_strength": 1.0,
+        "color": "#ffffff",
+        "spherical_mapping": false,
+        "is_reflection_enabled": true,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "name": "KikiBall1",
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Ball",
+      "data": {
+        "pos": {
+          "x": 754.63446,
+          "y": 1858.2899,
+          "z": 26.0
+        },
+        "radius": 25.0,
+        "mass": 1.0,
+        "force_reflection": false,
+        "decal_mode": false,
+        "image": "",
+        "image_decal": "",
+        "bulb_intensity_scale": 1.0,
+        "playfield_reflection_strength": 1.0,
+        "color": "#ffffff",
+        "spherical_mapping": false,
+        "is_reflection_enabled": true,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "name": "KikiBall2",
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Ball",
+      "data": {
+        "pos": {
+          "x": 697.0226,
+          "y": 1895.4103,
+          "z": 26.0
+        },
+        "radius": 25.0,
+        "mass": 1.0,
+        "force_reflection": false,
+        "decal_mode": false,
+        "image": "",
+        "image_decal": "",
+        "bulb_intensity_scale": 1.0,
+        "playfield_reflection_strength": 1.0,
+        "color": "#ffffff",
+        "spherical_mapping": false,
+        "is_reflection_enabled": true,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "name": "KikiBall3",
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Ball",
+      "data": {
+        "pos": {
+          "x": 635.38116,
+          "y": 1932.9978,
+          "z": 26.0
+        },
+        "radius": 25.0,
+        "mass": 1.0,
+        "force_reflection": false,
+        "decal_mode": false,
+        "image": "",
+        "image_decal": "",
+        "bulb_intensity_scale": 1.0,
+        "playfield_reflection_strength": 1.0,
+        "color": "#ffffff",
+        "spherical_mapping": false,
+        "is_reflection_enabled": true,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "name": "KikiBall4",
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Ball",
+      "data": {
+        "pos": {
+          "x": 570.9088,
+          "y": 1970.8755,
+          "z": 26.0
+        },
+        "radius": 25.0,
+        "mass": 1.0,
+        "force_reflection": false,
+        "decal_mode": false,
+        "image": "",
+        "image_decal": "",
+        "bulb_intensity_scale": 1.0,
+        "playfield_reflection_strength": 1.0,
+        "color": "#ffffff",
+        "spherical_mapping": false,
+        "is_reflection_enabled": true,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "name": "KikiBall5",
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Ball",
+      "data": {
+        "pos": {
+          "x": 510.46576,
+          "y": 2004.7236,
+          "z": 26.0
+        },
+        "radius": 25.0,
+        "mass": 1.0,
+        "force_reflection": false,
+        "decal_mode": false,
+        "image": "",
+        "image_decal": "",
+        "bulb_intensity_scale": 1.0,
+        "playfield_reflection_strength": 1.0,
+        "color": "#ffffff",
+        "spherical_mapping": false,
+        "is_reflection_enabled": true,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "name": "KikiBall6",
+        "part_group_name": "main"
+      }
+    },
+    {
+      "kind": "Trigger",
+      "data": {
+        "center": {
+          "x": 854.0,
+          "y": 1817.5
+        },
+        "radius": 3.0,
+        "rotation": 0.0,
+        "wire_thickness": 1.0,
+        "scale_x": 1.0,
+        "scale_y": 1.0,
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "material": "",
+        "surface": "",
+        "is_visible": false,
+        "is_enabled": true,
+        "hit_height": 50.0,
+        "name": "KikiJam",
+        "shape": "none",
+        "anim_speed": 1.0,
+        "is_reflection_enabled": true,
+        "part_group_name": "main",
+        "drag_points": [
+          {
+            "x": 850.0,
+            "y": 1790.0,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 850.0,
+            "y": 1845.0,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 858.0,
+            "y": 1845.0,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          },
+          {
+            "x": 858.0,
+            "y": 1790.0,
+            "z": 0.0,
+            "smooth": false,
+            "is_slingshot": false,
+            "has_auto_texture": true,
+            "tex_coord": 0.0,
+            "is_locked": false,
+            "editor_layer_visibility": true
+          }
+        ]
+      }
+    },
+    {
+      "kind": "Timer",
+      "data": {
+        "center": {
+          "x": -70.0,
+          "y": 2160.0
+        },
+        "is_timer_enabled": false,
+        "timer_interval": 100,
+        "name": "KikiTroughAdvance",
+        "backglass": false,
+        "part_group_name": "main"
+      }
+    }
+  ]
+}

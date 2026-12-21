@@ -1,0 +1,2 @@
+/COPYING -text -whitespace
+*.sh text eol=lf

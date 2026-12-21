@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "AVENGERS_INFINITY_PRO",
+    "version": "1.12.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/Test/avengers_pro_playfield.png"
+    ]
+  }
+}

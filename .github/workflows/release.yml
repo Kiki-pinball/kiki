@@ -1,0 +1,813 @@
+name: Public release
+# Pushing a tag v<VERSION> on a commit of main releases that commit: tag.yml starts
+# this workflow on main with the tag and the commit it names. VERSION is
+# kiki-gadget/VERSION at the Gadget revision that release.lock.json names; the lock
+# also names the plugin revision. Both hosts are configured with this commit's
+# runtime revision (tools/runtime_revision.py) as expected_sdk_revision and reject
+# an SDK staged from any other.
+# The workflow is the one on main. Its gate job, in this file's own lines and before
+# any code of the tag runs, resolves the tag, compares it with the commit the push
+# named and requires that commit on main; every later job checks out that commit.
+# Started by hand, it releases only what the push of that tag would have: the
+# tagged tree's check-tag repeats the checks and compares the tag with the locked
+# Gadget version, and a published release is never replaced.
+# candidate builds and tests everything, read-only. signer builds only the feed
+# signer from the locked Gadget source, read-only and without the signing key or
+# a write token, so nothing from the large build can reach the program that
+# later holds the key. publish, in the release environment, signs the feed in a
+# step without the GitHub token and writes the release in steps without the key.
+# While the plugin and Gadget repositories are private, their checkouts use the
+# read-only deploy keys KIKI_VPX_PLUGIN_READ_KEY and KIKI_GADGET_READ_KEY, and the
+# release of this private repository is a rehearsal. Delete both secrets once the
+# repositories are public.
+# candidate restores and saves the caches of main: the toolchain's package files,
+# the compiler cache, the plugin's dependency archives and the staged runtime SDK
+# of each runtime revision. signer restores no cache of any kind.
+run-name: Release ${{ inputs.tag }}
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The pushed tag to release, v<VERSION>
+        required: true
+        type: string
+      commit:
+        description: The commit the tag must name (40 hex), the one its push named
+        required: true
+        type: string
+      rebuild:
+        description: Build and test the runtime even when an SDK of its runtime revision is stored
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One run per tag. A tag pushed again waits here; the publish step of the earlier
+# run then finds the tag moved and refuses.
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: github.repository == 'Kiki-pinball/kiki' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      commit: ${{ steps.resolve.outputs.commit }}
+      workflow: ${{ steps.resolve.outputs.workflow }}
+    steps:
+      # main as this run started, with every branch and tag as they are now. Nothing of
+      # the checkout runs here; the step below uses only git.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the tag and require its commit on main
+        id: resolve
+        env:
+          TAG: ${{ inputs.tag }}
+          EXPECTED: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9][0-9A-Za-z.-]{0,31}$ ]] || { echo "Not a version tag: $TAG" >&2; exit 1; }
+          [[ "$EXPECTED" =~ ^[0-9a-f]{40}$ ]] || { echo "Not a full commit: $EXPECTED" >&2; exit 1; }
+          # An annotated tag is peeled to its commit.
+          commit=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}") || { echo "No tag $TAG" >&2; exit 1; }
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$commit" != "$EXPECTED" ]]; then
+            echo "Tag $TAG names $commit, not the pushed $EXPECTED" >&2
+            exit 1
+          fi
+          git merge-base --is-ancestor "$commit" refs/remotes/origin/main || { echo "$commit is not on main" >&2; exit 1; }
+          # A commit from before the release ran on main lacks the tools this workflow runs.
+          git cat-file -e "$commit:tools/runtime_revision.py" ||
+            { echo "$TAG ($commit) predates the release on main and cannot be built by this workflow" >&2; exit 1; }
+          workflow=$(sha256sum .github/workflows/release.yml | cut -d' ' -f1)
+          printf 'tag=%s\ncommit=%s\nworkflow=%s\n' "$TAG" "$commit" "$workflow" >> "$GITHUB_OUTPUT"
+          mkdir gate
+          printf '{"tag": "%s", "commit": "%s"}\n' "$TAG" "$commit" > gate/gate.json
+          echo "Release $TAG of $commit on main" >> "$GITHUB_STEP_SUMMARY"
+      # The run's own record of what it built: release.py verify --run reads it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-gate
+          path: gate/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+
+  candidate:
+    needs: gate
+    runs-on: windows-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    outputs:
+      candidate: ${{ steps.seal.outputs.candidate }}
+    env:
+      RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+      RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        env:
+          # Keep the bytes of the commit: no line-ending conversion on Windows.
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ needs.gate.outputs.commit }}
+          # Full history, main and the tags, for check-tag and to name the runtime revision.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read the locked plugin and Gadget revisions
+        shell: pwsh
+        run: python -I -B tools/release_lock.py --github-env "$env:GITHUB_ENV"
+      - name: Check out the locked Gadget
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        env:
+          # Keep the bytes of the commit: no line-ending conversion on Windows.
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          repository: Kiki-pinball/kiki-gadget
+          ref: ${{ env.GADGET }}
+          path: gadget
+          fetch-depth: 0
+          # Set only while that repository is private. Without it the checkout reads the public repository.
+          ssh-key: ${{ secrets.KIKI_GADGET_READ_KEY }}
+          persist-credentials: false
+      - name: Check out the locked plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        env:
+          # Keep the bytes of the commit: no line-ending conversion on Windows.
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          repository: Kiki-pinball/kiki-vpx-plugin
+          ref: ${{ env.PLUGIN }}
+          path: plugin
+          fetch-depth: 0
+          # Set only while that repository is private. Without it the checkout reads the public repository.
+          ssh-key: ${{ secrets.KIKI_VPX_PLUGIN_READ_KEY }}
+          persist-credentials: false
+      - name: Verify the locked plugin and Gadget checkouts
+        shell: bash
+        run: |
+          set -euo pipefail
+          verify() {
+            [[ "$2" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            test "$(git -C "$1" rev-parse HEAD)" = "$2"
+            # Later steps use Git for Windows and the MSYS2 git, whose defaults differ. Both
+            # must see the bytes of the commit: a converted checkout shows as modified here.
+            git -C "$1" config core.autocrlf false
+            changes="$(git -C "$1" status --porcelain --untracked-files=all)"
+            [[ -z "$changes" ]] || { echo "Unexpected changes in $1:"; echo "$changes" | head -n 20; exit 1; }
+          }
+          # The SDK requires a clean kiki tree. The host checkouts are separate repositories.
+          printf '/plugin/\n/gadget/\n/candidate/\n' >> .git/info/exclude
+          verify gadget "$GADGET"
+          verify plugin "$PLUGIN"
+          verify . "$RELEASE_COMMIT"
+      - name: Check the tag against main and the locked Gadget version
+        run: python -B tools/release.py check-tag --tag "$env:RELEASE_TAG" --gadget gadget
+      - name: Verify the launch catalog and shared host SDK before building
+        run: python -B tools/check_launch.py --inputs
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          release: true
+          update: false
+          install: git curl tar bzip2 make perl
+      # The pinned package files of an earlier run. The install step checks the signature
+      # of every one of them, restored or downloaded, so a restored file is trusted no more
+      # than a download.
+      - name: Restore the toolchain packages
+        id: toolchain-packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/toolchain-packages
+          key: toolchain-packages-candidate-${{ hashFiles('tools/msys2_toolchain.sh') }}
+      - name: Install the pinned UCRT64 toolchain and the compiler cache
+        shell: msys2 {0}
+        env:
+          KIKI_TOOLCHAIN_PACKAGES: ${{ runner.temp }}/toolchain-packages
+        run: bash tools/msys2_toolchain.sh ccache
+      - name: Save the toolchain packages
+        if: ${{ steps.toolchain-packages.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/toolchain-packages
+          key: ${{ steps.toolchain-packages.outputs.cache-primary-key }}
+      - name: Point the compilers at the compiler cache
+        shell: pwsh
+        run: |
+          # ccache in front of every C and C++ compile that CMake starts. It answers a compile
+          # it has seen before (same compiler binary, flags and preprocessed source) with the
+          # object file of that time. The cache is saved and restored on main.
+          "CCACHE_DIR=$env:RUNNER_TEMP\ccache" >> $env:GITHUB_ENV
+          # Its settings come from this job, never from a file inside a restored cache.
+          "CCACHE_CONFIGPATH=$env:RUNNER_TEMP\ccache.conf" >> $env:GITHUB_ENV
+          "CCACHE_COMPILERCHECK=content" >> $env:GITHUB_ENV
+          "CCACHE_MAXSIZE=3G" >> $env:GITHUB_ENV
+          "CMAKE_C_COMPILER_LAUNCHER=ccache" >> $env:GITHUB_ENV
+          "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> $env:GITHUB_ENV
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: compiler-cache-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: compiler-cache-candidate-
+      # The archives the plugin pins by SHA-256. Its dependency step verifies a kept
+      # archive exactly as a download, and the runtime build takes its ANGLE pair from
+      # the same CEF archive, under the same digest.
+      - name: Restore the plugin's dependency archives
+        id: archives
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: plugin/external/windows-mingw-x64/archives
+          key: dependency-archives-${{ hashFiles('plugin/platforms/dependency-archives.json') }}
+      - name: Name the runtime SDK of this commit
+        id: runtime
+        shell: msys2 {0}
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+          WORKFLOW_SHA256: ${{ needs.gate.outputs.workflow }}
+        run: |
+          set -euo pipefail
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          # What the build machine and recipe are, besides the runtime inputs and build settings
+          # that runtime_revision.py adds itself: every installed package, the folders, and this
+          # workflow file as main has it. An entry made by any other recipe never matches.
+          { pacman -Q
+            printf 'msys2=%s\nworkspace=%s\nworkflow=%s\n' "$MSYS2_LOCATION" "$GITHUB_WORKSPACE" "$WORKFLOW_SHA256"
+          } > "$temp/runtime-machine.txt"
+          key=$(python -B tools/runtime_revision.py --key --machine "$temp/runtime-machine.txt")
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "Runtime SDK $key" >> "$GITHUB_STEP_SUMMARY"
+          # What the compiler cache holds now, to save it only when this run adds to it.
+          ccache --print-stats | awk -F'\t' '$1 == "cache_miss" { print $2 }' > "$temp/ccache-misses"
+          touch "$temp/ccache-restored"
+      # Exactly this key or nothing, and nothing when the run is started with rebuild. A hit
+      # is the SDK and runtime build tree that an earlier run on main built and tested from
+      # the same inputs, with that run's record; the check below compares the two.
+      - name: Restore the runtime SDK of this runtime revision
+        id: sdk
+        if: ${{ !inputs.rebuild }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/sdk
+            build/runtime
+            build/runtime-record.json
+          key: ${{ steps.runtime.outputs.key }}
+      - name: Allocate one public build number for both Windows editions
+        shell: pwsh
+        run: |
+          $number = python -B -c "import os, sys; sys.path.insert(0, 'tools'); from desktop import public_number; print(public_number(os.environ['GITHUB_RUN_NUMBER']))"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "GADGET_BUILD=$number" >> $env:GITHUB_ENV
+          "Full and Lite Windows build $number" >> $env:GITHUB_STEP_SUMMARY
+      - name: Build, test and stage the Kiki runtime SDK
+        if: ${{ steps.sdk.outputs.cache-hit != 'true' }}
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          # Whatever a failed restore may have left is not built upon.
+          rm -rf build/runtime build/sdk build/runtime-record.json
+          # The ANGLE pair for the runtime tests comes from the plugin's kept CEF archive;
+          # build.sh checks its digest and downloads it when there is none.
+          mkdir -p build/deps
+          for archive in plugin/external/windows-mingw-x64/archives/cef_binary_*_windows64_minimal.tar.bz2; do
+            if [[ -f "$archive" ]]; then cp -f "$archive" build/deps/; fi
+          done
+          bash build.sh 2>&1 | tee "$temp/runtime-build.log"
+          # Nothing later runs the test programs or reads the composition test's scratch builds.
+          rm -rf build/runtime/composition-tests build/runtime/Testing
+          rm -f build/runtime/*.exe
+          # The record of this build, kept with the SDK and checked by every run that reuses it.
+          tests=$(grep -E '^[0-9]+% tests passed' "$temp/runtime-build.log" | tail -n 1)
+          python -B tools/runtime_revision.py --record build/runtime-record.json --machine "$temp/runtime-machine.txt" \
+            --run "$GITHUB_RUN_ID" --commit-built "$RELEASE_COMMIT" --tests "$tests" --sdk build/sdk
+      - name: Save the runtime SDK of this runtime revision
+        if: ${{ steps.sdk.outputs.cache-hit != 'true' && !inputs.rebuild }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/sdk
+            build/runtime
+            build/runtime-record.json
+          key: ${{ steps.runtime.outputs.key }}
+      - name: Check the runtime SDK of an earlier run
+        if: ${{ steps.sdk.outputs.cache-hit == 'true' }}
+        shell: msys2 {0}
+        # Its own check for this commit's runtime revision, the identity in its runtime, and the
+        # record of the run that built it against this build's key and the restored files.
+        run: python -B tools/runtime_revision.py --check-sdk build/sdk --machine "$(cygpath -u "$RUNNER_TEMP")/runtime-machine.txt"
+      - name: Build and test the matched plugin
+        shell: msys2 {0}
+        run: |
+          set -eo pipefail
+          # Match the byte-for-byte source reconstruction in the dependency check.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false
+          sdk="$PWD/build/sdk" runtime=$(python -B tools/runtime_revision.py) checker="$PWD/runtime/cmake/KikiSdk.cmake"
+          # A CEF archive the runtime build downloaded is not downloaded again.
+          mkdir -p plugin/external/windows-mingw-x64/archives
+          for archive in build/deps/cef_binary_*_windows64_minimal.tar.bz2; do
+            if [[ -f "$archive" && ! -e "plugin/external/windows-mingw-x64/archives/${archive##*/}" ]]; then
+              cp "$archive" plugin/external/windows-mingw-x64/archives/
+            fi
+          done
+          cd plugin
+          bash platforms/windows-mingw-x64/external.sh
+          # The SDK's check must equal this commit's, not only the digest the plugin pins.
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            "-DKIKI_HOST_BUILD_DIR=$sdk" "-Dexpected_sdk_revision=$runtime" "-DKIKI_TRUSTED_SDK_CHECK=$checker"
+          cmake --build build --parallel
+          KIKI_SDK="$(cygpath -m "$sdk")" python -B -m unittest discover -s tests -p 'test_*.py'
+          ctest --test-dir build --parallel 4 --output-on-failure --no-tests=error
+          test -z "$(git status --porcelain)"
+          python -B ../tools/check_launch.py --composition ../build/runtime ../build/sdk build
+          python -B tools/compose_bundle.py build "$sdk" build/payload windows-mingw-x64
+      - name: Save the plugin's dependency archives
+        if: ${{ steps.archives.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: plugin/external/windows-mingw-x64/archives
+          key: ${{ steps.archives.outputs.cache-primary-key }}
+      - name: Build Full and Lite with the public GitHub feed
+        shell: msys2 {0}
+        env:
+          LIBRARY_HOST: ${{ vars.KIKI_LIBRARY_HOST }}
+          DESKTOP_REGISTRATION: ${{ secrets.KIKI_GOOGLE_CLIENT_JSON }}
+        run: |
+          set -euo pipefail
+          sdk="$PWD/build/sdk" runtime=$(python -B tools/runtime_revision.py) checker="$PWD/runtime/cmake/KikiSdk.cmake"
+          logs="$(cygpath -u "$RUNNER_TEMP")/editions"
+          mkdir -p "$logs"
+          cd gadget
+          args=()
+          if [[ -n "${LIBRARY_HOST:-}" ]]; then
+            : "${DESKTOP_REGISTRATION:?Configure the project Desktop registration}"
+            mkdir -p build
+            printf '%s' "$DESKTOP_REGISTRATION" > build/client.json
+            args+=("-DKIKI_LIBRARY_HOST=$LIBRARY_HOST" "-DKIKI_GOOGLE_CLIENT_JSON=$(cygpath -m "$PWD/build/client.json")")
+          fi
+          unset DESKTOP_REGISTRATION
+          common=(-C tools/project-services.cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
+                  "-DKIKI_HOST_BUILD_DIR=$sdk" "-Dexpected_sdk_revision=$runtime" "-DKIKI_TRUSTED_SDK_CHECK=$checker"
+                  -DKIKI_BUILD_RUN_NUMBER="${GADGET_BUILD:?}" -DKIKI_BUILD_ORIGIN= -DKIKI_RUNTIME_FEED=)
+          full() {
+            cmake -S . -B build/windows "${common[@]}" "${args[@]}"
+            cmake --build build/windows --parallel 4
+            bash platforms/build-runnable-windows-package.sh build/windows build/package
+            build/package/kiki-gadget.exe --check-release-config
+          }
+          lite() {
+            cmake -S lite -B lite/build/windows "${common[@]}" -DKIKI_LITE_PUBLIC_RELEASES=ON
+            cmake --build lite/build/windows --parallel 4
+            cmake --install lite/build/windows --component Lite --prefix lite/build/portable
+          }
+          # The two editions build side by side in separate folders, both through the
+          # compiler cache. Each is waited for by its own process ID and its log shown then;
+          # either failure fails the step.
+          full > "$logs/Full.log" 2>&1 &
+          full_pid=$!
+          lite > "$logs/Lite.log" 2>&1 &
+          lite_pid=$!
+          failed=0
+          for edition in Full Lite; do
+            pid=$full_pid
+            [[ $edition == Full ]] || pid=$lite_pid
+            status=0
+            wait "$pid" || status=$?
+            echo "::group::$edition (exit status $status)"
+            cat "$logs/$edition.log"
+            echo "::endgroup::"
+            [[ $status -eq 0 ]] || { echo "::error::$edition failed"; failed=1; }
+          done
+          [[ $failed -eq 0 ]]
+          cd ..
+          for input in . gadget plugin; do
+            test -z "$(git -C "$input" status --porcelain)" || { echo "Modified input: $input"; exit 1; }
+          done
+      - name: Show what the compiler cache answered
+        id: ccache
+        if: ${{ !cancelled() }}
+        shell: msys2 {0}
+        run: |
+          ccache --show-stats
+          # Saved only when this run added to it: a compile it could not answer, or a kept
+          # FFmpeg configuration, installation or assembled object.
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          # A run that stopped before it counted has nothing to compare with.
+          [[ -f "$temp/ccache-restored" ]] || exit 0
+          before=$(cat "$temp/ccache-misses")
+          after=$(ccache --print-stats | awk -F'\t' '$1 == "cache_miss" { print $2 }')
+          # A run that took the runtime SDK from the cache may have no FFmpeg folder at all.
+          kept=
+          ffmpeg="$(cygpath -u "$CCACHE_DIR")/kiki-ffmpeg"
+          if [[ -d "$ffmpeg" ]]; then
+            kept=$(find "$ffmpeg" -type f -newer "$temp/ccache-restored" -print -quit)
+          fi
+          if [[ "${after:-0}" != "${before:-0}" || -n "$kept" ]]; then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Nothing was compiled; the compiler cache is not saved."
+          fi
+      - name: Save the compiler cache
+        if: ${{ !cancelled() && steps.ccache.outputs.save == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: compiler-cache-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Test both editions outside the MSYS shell and verify the candidate
+        shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          # The pinned toolchain's runtime libraries and tools, never a preinstalled MSYS2's.
+          $bin = Join-Path $env:MSYS2_LOCATION "ucrt64\bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $bin "ctest.exe"))) { throw "No pinned toolchain in $bin" }
+          # tools/candidate.py keeps running with the runner's Python, as before.
+          $python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
+          $env:PATH = "$bin;$env:PATH"
+          # The two test runs only read the Gadget builds, and tools/candidate.py writes only
+          # candidate/ and scratch folders, so the three run side by side. Each log is shown
+          # when its run ends.
+          $logs = Join-Path $env:RUNNER_TEMP verification
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $runs = @(
+            @{ Name = "Full tests"; File = "ctest"; Arguments = "--test-dir gadget/build/windows --parallel 4 --output-on-failure --no-tests=error" },
+            @{ Name = "Lite tests"; File = "ctest"; Arguments = "--test-dir gadget/lite/build/windows --parallel 4 --output-on-failure --no-tests=error" },
+            @{ Name = "Source revisions, package dependencies and binaries"; File = $python; Arguments = "-B tools/candidate.py" }
+          )
+          foreach ($run in $runs) {
+            $log = Join-Path $logs ($run.Name -replace '\W', '-')
+            $run.Out = "$log.out"; $run.Err = "$log.err"
+            $run.Process = Start-Process -FilePath $run.File -ArgumentList $run.Arguments -NoNewWindow -PassThru `
+              -RedirectStandardOutput $run.Out -RedirectStandardError $run.Err
+            # Keeps the exit code readable after the process ends.
+            $null = $run.Process.Handle
+          }
+          $failed = $false
+          $waiting = [System.Collections.ArrayList]@($runs)
+          while ($waiting.Count) {
+            $ended = $waiting | Where-Object { $_.Process.HasExited } | Select-Object -First 1
+            if (-not $ended) { Start-Sleep -Milliseconds 250; continue }
+            $waiting.Remove($ended)
+            $ended.Process.WaitForExit()
+            $code = $ended.Process.ExitCode
+            Write-Output "::group::$($ended.Name) (exit code $code)"
+            Get-Content $ended.Out, $ended.Err
+            Write-Output "::endgroup::"
+            if ($code -ne 0) { Write-Output "::error::$($ended.Name) failed"; $failed = $true }
+          }
+          if ($failed) { exit 1 }
+      - name: Seal the candidate for the publish job
+        id: seal
+        shell: pwsh
+        run: |
+          $sha = (Get-FileHash -Algorithm SHA256 candidate/candidate.json).Hash.ToLowerInvariant()
+          "candidate=$sha" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-candidate
+          path: candidate/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  lite_linux:
+    needs: [gate, candidate]
+    if: >-
+      ${{ !cancelled() && needs.gate.result == 'success' && needs.candidate.result == 'success' &&
+          vars.KIKI_LITE_LINUX_X64 == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.seal.outputs.sha256 }}
+    env:
+      TARGET: linux-x64
+      RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+      RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps: &native_lite_steps
+      - name: Read the release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.gate.outputs.commit }}
+          path: current/kiki
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - name: Read locked Public revisions
+        run: python3 -I -B current/kiki/tools/release_lock.py --github-env "$GITHUB_ENV"
+      - name: Read locked kiki-gadget
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          repository: Kiki-pinball/kiki-gadget
+          ref: ${{ env.GADGET }}
+          path: current/kiki-gadget
+          ssh-key: ${{ secrets.KIKI_GADGET_READ_KEY }}
+          persist-credentials: false
+      - name: Read locked kiki-vpx-plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          repository: Kiki-pinball/kiki-vpx-plugin
+          ref: ${{ env.PLUGIN }}
+          path: current/kiki-vpx-plugin
+          ssh-key: ${{ secrets.KIKI_VPX_PLUGIN_READ_KEY }}
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build nasm libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev libglu1-mesa-dev libx11-dev libxft-dev libxext-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libpango1.0-dev libssl-dev libcurl4-openssl-dev libarchive-dev libwebkit2gtk-4.1-dev libasound2-dev
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          for tool in ninja nasm openssl@3; do
+            brew list --versions "$tool" >/dev/null || brew install "$tool"
+          done
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+      - name: Build, extract and verify the complete Lite kit
+        id: seal
+        working-directory: current
+        run: bash kiki/tools/build_lite_kit.sh "$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: lite-${{ env.TARGET }}
+          path: current/kiki/build/native-lite/output/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  lite_intel:
+    needs: [gate, candidate, lite_linux]
+    if: >-
+      ${{ !cancelled() && needs.gate.result == 'success' && needs.candidate.result == 'success' &&
+          needs.lite_linux.result != 'failure' && vars.KIKI_LITE_MACOS_X64 == 'true' }}
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.seal.outputs.sha256 }}
+    env:
+      TARGET: macos-x64
+      RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+      RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps: *native_lite_steps
+
+  lite_apple:
+    needs: [gate, candidate, lite_linux, lite_intel]
+    if: >-
+      ${{ !cancelled() && needs.gate.result == 'success' && needs.candidate.result == 'success' &&
+          needs.lite_linux.result != 'failure' && needs.lite_intel.result != 'failure' && vars.KIKI_LITE_MACOS_ARM64 == 'true' }}
+    runs-on: macos-15
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.seal.outputs.sha256 }}
+    env:
+      TARGET: macos-arm64
+      RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+      RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps: *native_lite_steps
+
+  signer:
+    needs: gate
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      publisher: ${{ steps.stage.outputs.publisher }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.gate.outputs.commit }}
+          persist-credentials: false
+      # The release tools' own tests need nothing the candidate builds, so they run here,
+      # beside the candidate build, with the tools of the runner image.
+      - name: Test release validation
+        run: python -B -m unittest discover -s tests -p 'test_*.py'
+      - name: Read the locked Gadget revision and the host ABI
+        id: abi
+        shell: pwsh
+        run: |
+          python -I -B tools/release_lock.py --github-env "$env:GITHUB_ENV"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -B tools/release.py host-abi
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Check out the locked Gadget
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        env:
+          # Keep the bytes of the commit: no line-ending conversion on Windows.
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          repository: Kiki-pinball/kiki-gadget
+          ref: ${{ env.GADGET }}
+          path: gadget
+          # Set only while that repository is private. Without it the checkout reads the public repository.
+          ssh-key: ${{ secrets.KIKI_GADGET_READ_KEY }}
+          persist-credentials: false
+      - name: Verify the locked Gadget checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GADGET" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C gadget rev-parse HEAD)" = "$GADGET"
+          git -C gadget config core.autocrlf false
+          test -z "$(git -C gadget status --porcelain)"
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          release: true
+          update: false
+          # Never restore a cache the candidate job of this tag could have written.
+          cache: false
+          install: git curl tar bzip2 make perl
+      - name: Install the pinned UCRT64 toolchain
+        shell: msys2 {0}
+        run: bash tools/msys2_toolchain.sh
+      - name: Check that the standalone signer compiles the application's publisher sources
+        run: python -B -m unittest discover -s gadget/tools/tests -p test_publisher_sources.py
+      - name: Build the feed signer alone
+        shell: msys2 {0}
+        env:
+          HOST_ABI: ${{ steps.abi.outputs.abi }}
+        run: |
+          set -euo pipefail
+          cmake -S gadget/tools/publisher -B signer-build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DKIKI_HOST_ABI=$HOST_ABI"
+          cmake --build signer-build
+      - name: Sign and verify with a disposable key
+        shell: msys2 {0}
+        run: python -B gadget/tools/publisher/smoke_test.py signer-build/KikiUpdatePublisher.exe "$(cygpath -m "$RUNNER_TEMP")"
+      - name: Stage the signer
+        id: stage
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory signer | Out-Null
+          Copy-Item signer-build/KikiUpdatePublisher.exe signer/
+          $sha = (Get-FileHash -Algorithm SHA256 signer/KikiUpdatePublisher.exe).Hash.ToLowerInvariant()
+          "publisher=$sha" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-signer
+          path: signer/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  publish:
+    needs: [gate, candidate, signer, lite_linux, lite_intel, lite_apple]
+    if: >-
+      ${{ !cancelled() &&
+          needs.gate.result == 'success' &&
+          needs.candidate.result == 'success' &&
+          needs.signer.result == 'success' &&
+          (needs.lite_linux.result == 'success' || (vars.KIKI_LITE_LINUX_X64 != 'true' && needs.lite_linux.result == 'skipped')) &&
+          (needs.lite_intel.result == 'success' || (vars.KIKI_LITE_MACOS_X64 != 'true' && needs.lite_intel.result == 'skipped')) &&
+          (needs.lite_apple.result == 'success' || (vars.KIKI_LITE_MACOS_ARM64 != 'true' && needs.lite_apple.result == 'skipped')) }}
+    # The signer uses Windows CNG.
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: write
+    # One release at a time for the whole repository, so an older tag that
+    # finishes later cannot overtake: predecessors are read inside this group.
+    # queue: max keeps every waiting release instead of cancelling all but the
+    # newest; a late older release then fails the build-number check.
+    concurrency:
+      group: kiki-public-release
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.gate.outputs.commit }}
+          # The history, to name the runtime revision of the tagged commit again.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-candidate
+          path: candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signer
+          path: signer
+      - name: Read the locked Gadget revision
+        shell: pwsh
+        run: python -I -B tools/release_lock.py --github-env "$env:GITHUB_ENV"
+      - name: Check out the locked Gadget source for the public key
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        env:
+          # Keep the bytes of the commit: no line-ending conversion on Windows.
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          repository: Kiki-pinball/kiki-gadget
+          ref: ${{ env.GADGET }}
+          path: gadget
+          # Set only while that repository is private. Without it the checkout reads the public repository.
+          ssh-key: ${{ secrets.KIKI_GADGET_READ_KEY }}
+          persist-credentials: false
+      - name: Verify the locked Gadget checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GADGET" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C gadget rev-parse HEAD)" = "$GADGET"
+          git -C gadget config core.autocrlf false
+          test -z "$(git -C gadget status --porcelain)"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: vars.KIKI_LITE_LINUX_X64 == 'true'
+        with:
+          name: lite-linux-x64
+          path: native-lite/linux-x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: vars.KIKI_LITE_MACOS_X64 == 'true'
+        with:
+          name: lite-macos-x64
+          path: native-lite/macos-x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: vars.KIKI_LITE_MACOS_ARM64 == 'true'
+        with:
+          name: lite-macos-arm64
+          path: native-lite/macos-arm64
+      - name: Check the tag on GitHub and fill a draft with the binaries
+        shell: pwsh
+        env:
+          LITE_DIRECTORY: native-lite
+          LITE_LINUX_X64: ${{ vars.KIKI_LITE_LINUX_X64 }}
+          LITE_LINUX_X64_SHA256: ${{ needs.lite_linux.outputs.sha256 }}
+          LITE_MACOS_X64: ${{ vars.KIKI_LITE_MACOS_X64 }}
+          LITE_MACOS_X64_SHA256: ${{ needs.lite_intel.outputs.sha256 }}
+          LITE_MACOS_ARM64: ${{ vars.KIKI_LITE_MACOS_ARM64 }}
+          LITE_MACOS_ARM64_SHA256: ${{ needs.lite_apple.outputs.sha256 }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}
+          CANDIDATE_SHA256: ${{ needs.candidate.outputs.candidate }}
+          SIGNER_SHA256: ${{ needs.signer.outputs.publisher }}
+        run: |
+          python -B tools/release.py prepare --tag "$env:RELEASE_TAG" --run "$env:GITHUB_RUN_ID" `
+            --home "$env:RELEASE_COMMIT" --work (Join-Path $env:RUNNER_TEMP kiki-release) --candidate candidate --candidate-sha256 "$env:CANDIDATE_SHA256" `
+            --signer signer --signer-sha256 "$env:SIGNER_SHA256" --gadget gadget
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Sign and verify the feed (no GitHub token)
+        shell: pwsh
+        env:
+          SIGNING_KEY: ${{ secrets.KIKI_UPDATE_SIGNING_KEY }}
+        run: |
+          if (-not $env:SIGNING_KEY) { throw "The release environment has no KIKI_UPDATE_SIGNING_KEY" }
+          # Outside the workspace; removed below and again by the cleanup step.
+          $key = Join-Path $env:RUNNER_TEMP ("kiki-signing-" + [guid]::NewGuid() + ".bcrypt")
+          try {
+            [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:SIGNING_KEY))
+            $env:SIGNING_KEY = $null
+            # release.py runs the publisher with an empty environment.
+            python -B tools/release.py sign --work (Join-Path $env:RUNNER_TEMP kiki-release) --key $key
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          } finally {
+            Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
+          }
+      - name: Remove the signing key
+        if: always()
+        shell: pwsh
+        run: Get-ChildItem -Path $env:RUNNER_TEMP -Filter "kiki-signing-*.bcrypt" -ErrorAction SilentlyContinue | Remove-Item -Force
+      - name: Upload the feed, verify, recheck the tag and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -B tools/release.py finish --work (Join-Path $env:RUNNER_TEMP kiki-release)
+          if ($LASTEXITCODE -ne 0) { exit 1 }

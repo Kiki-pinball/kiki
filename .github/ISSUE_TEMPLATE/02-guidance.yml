@@ -1,0 +1,43 @@
+name: Correct a guide
+description: Flag a missing step, an unclear instruction or a broken link.
+title: "[Docs] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        You can suggest a correction here even if you do not write code.
+
+        **This report is public.** Remove names, paths, account details and private links.
+        Do not attach keys, tokens, game files, tables or saves.
+  - type: input
+    id: topic
+    attributes:
+      label: Guide or screen
+      description: Give the page link or the title you see in the app.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Where did you get stuck?
+      description: Identify the step or passage and explain what happened.
+    validations:
+      required: true
+  - type: textarea
+    id: correction
+    attributes:
+      label: Suggested change
+      description: If you found a working alternative, list the steps and versions you tested.
+  - type: textarea
+    id: disclosure
+    attributes:
+      label: AI use, testing and local builds
+      description: |
+        Outside the Kiki-pinball GitHub organization? Name each AI model and its reasoning effort setting, then list your tests and local builds with results.
+        Write "None" for anything you did not use or run. If the tool hid a setting, write "Not shown". Organization members may enter "Member".
+      placeholder: |
+        AI model and effort: None
+        Testing: Reproduced twice in VPX 10.9 on Windows 11
+        Local builds: None
+    validations:
+      required: true

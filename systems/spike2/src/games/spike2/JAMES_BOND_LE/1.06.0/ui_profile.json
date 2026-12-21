@@ -1,0 +1,11 @@
+{
+  "game": {
+    "title": "JAMES_BOND_LE",
+    "version": "1.06.0"
+  },
+  "playfield": {
+    "images": [
+      "assets/nuk/images/Test/bond_le_playfield.png"
+    ]
+  }
+}

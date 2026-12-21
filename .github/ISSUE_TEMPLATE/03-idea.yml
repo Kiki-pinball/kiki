@@ -1,0 +1,43 @@
+name: Suggest an improvement
+description: Describe something that would make playing or creating tables easier.
+title: "[Idea] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Focus on one task. Tell us who would benefit and how they would use it.
+
+        **This report is public.** Remove names, paths, account details and private links.
+        Do not attach keys, tokens, game files, tables or saves.
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+      description: Describe the app, tool or part of the workflow you use.
+    validations:
+      required: true
+  - type: textarea
+    id: friction
+    attributes:
+      label: What gets in the way?
+      description: Describe any workaround you use now and what would make the task easier.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: How would you like it to work?
+      description: An example is welcome. You can leave the implementation open.
+  - type: textarea
+    id: disclosure
+    attributes:
+      label: AI use, testing and local builds
+      description: |
+        Outside the Kiki-pinball GitHub organization? Name each AI model and its reasoning effort setting, then list your tests and local builds with results.
+        Write "None" for anything you did not use or run. If the tool hid a setting, write "Not shown". Organization members may enter "Member".
+      placeholder: |
+        AI model and effort: None
+        Testing: Reproduced twice in VPX 10.9 on Windows 11
+        Local builds: None
+    validations:
+      required: true

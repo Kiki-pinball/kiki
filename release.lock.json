@@ -1,0 +1,8 @@
+{
+  "edition": "public",
+  "minimum_gadget_version": "0.294",
+  "repositories": {
+    "kiki-vpx-plugin": "97d077714553624d411a971c28b58689efa59589",
+    "kiki-gadget": "dae32f702fcee1c9ee3aa0c09ac848faf419f029"
+  }
+}
