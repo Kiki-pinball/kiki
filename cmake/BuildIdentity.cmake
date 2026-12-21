@@ -32,6 +32,9 @@ if(KIKI_IDENTITY_GENERATE)
     endif()
   endif()
   set(text "schema=1\ncomponent=${COMPONENT}\nrevision=${source_revision}\ndirty=${source_dirty}\n")
+  if(COMPONENT STREQUAL "kiki" AND NODE_LCD_RGB565_320X240)
+    string(APPEND text "node_lcd_rgb565_320x240=1\n")
+  endif()
   if(DYNARMIC)
     git_identity("${DYNARMIC}" dynarmic)
     string(APPEND text "dynarmic_revision=${dynarmic_revision}\ndynarmic_dirty=${dynarmic_dirty}\n")
@@ -59,6 +62,13 @@ function(kiki_embed_build_identity target source component)
     return()
   endif()
   cmake_parse_arguments(ID "RUNTIME_REVISION" "DYNARMIC;API_HEADER;API_SOURCE" "" ${ARGN})
+  # Both editions compile the same panel support with SPIKE 2. Gadget
+  # reads this resource without loading the DLL or guessing from its ABI.
+  get_property(identity_keys DIRECTORY PROPERTY KIKI_KEYS)
+  set(lcd_panel OFF)
+  if(target STREQUAL "kiki_runtime" AND "spike2" IN_LIST identity_keys)
+    set(lcd_panel ON)
+  endif()
   set(revision_tool "")
   if(ID_RUNTIME_REVISION)
     get_filename_component(revision_tool "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tools/runtime_revision.py" ABSOLUTE)
@@ -74,6 +84,7 @@ function(kiki_embed_build_identity target source component)
   add_custom_target(${target}_build_identity
     COMMAND "${CMAKE_COMMAND}" -DKIKI_IDENTITY_GENERATE=ON
       "-DSOURCE=${source}" "-DCOMPONENT=${component}" "-DOUTPUT=${payload}"
+      "-DNODE_LCD_RGB565_320X240=${lcd_panel}"
       "-DDYNARMIC=${ID_DYNARMIC}" "-DAPI_HEADER=${ID_API_HEADER}"
       "-DAPI_SOURCE=${ID_API_SOURCE}" "-DREVISION_TOOL=${revision_tool}" "-DPYTHON=${Python3_EXECUTABLE}"
       -P "${CMAKE_CURRENT_FUNCTION_LIST_FILE}"

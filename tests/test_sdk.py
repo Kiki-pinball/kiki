@@ -45,6 +45,27 @@ def head(repo):
     return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
 
 
+class RuntimeIdentityTest(unittest.TestCase):
+    def test_panel_capability_in_embedded_runtime_identity(self):
+        script = HOME/"cmake/BuildIdentity.cmake"
+        source = script.read_text()
+        self.assertIn("get_property(identity_keys DIRECTORY PROPERTY KIKI_KEYS)", source)
+        self.assertIn('target STREQUAL "kiki_runtime" AND "spike2" IN_LIST identity_keys', source)
+        self.assertIn('"-DNODE_LCD_RGB565_320X240=${lcd_panel}"', source)
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)/"identity.txt"
+            for component, panel, expected in (("kiki", "ON", 1), ("kiki", "OFF", 0),
+                                                ("other", "ON", 0)):
+                with self.subTest(component=component, panel=panel):
+                    subprocess.run(["cmake", "-DKIKI_IDENTITY_GENERATE=ON",
+                                    f"-DSOURCE={HOME}", f"-DOUTPUT={output}",
+                                    f"-DCOMPONENT={component}", f"-DNODE_LCD_RGB565_320X240={panel}",
+                                    "-P", str(script)], check=True, capture_output=True)
+                    identity = output.read_text()
+                    self.assertIn(f"schema=1\ncomponent={component}\n", identity)
+                    self.assertEqual(identity.count("\nnode_lcd_rgb565_320x240=1\n"), expected)
+
+
 class StageSdkTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
