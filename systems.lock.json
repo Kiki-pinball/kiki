@@ -1,5 +1,5 @@
 {
   "edition": "public",
   "systems": {"spike2": {"path": "systems/spike2"}},
-  "dynarmic": {"A32": "87c34fc31379f8f98fe8504e6aa7bbac7ad91b8d"}
+  "dynarmic": {"A32": "7b61ee09f5c6bfe74284ee45dfafa78e0123b53c"}
 }

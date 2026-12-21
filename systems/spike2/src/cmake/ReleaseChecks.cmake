@@ -24,6 +24,9 @@ endfunction()
 spike2_check(control_address control_address.c)
 spike2_check(kiki_ic_data_store kiki_ic_data_store_test.cpp kiki_ic_service)
 spike2_check(cpu_dynarmic_announced_code_writes cpu_announced_code_writes.c kiki_cpu_dynarmic)
+spike2_check(cpu_dynarmic_memory_contract cpu_dynarmic_memory_contract.cpp dynarmic)
+set_target_properties(cpu_dynarmic_memory_contract PROPERTIES
+  CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 spike2_test_target(cpu_dynarmic_contract "${root_spike2}/tests/cpu_arm32_contract.c"
   kiki_cpu_dynarmic kiki_emu_host_thread)
 foreach(model IN ITEMS armv5te armv7)

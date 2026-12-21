@@ -13,11 +13,12 @@
  * trap block raises a private exception that returns to execute(). After the
  * callbacks, a single step executes the real instruction once.
  *
- * Pages the guest may both read and write go into the recompiler's page table,
- * except watched pages and, unless the domain announces code writes, writable
- * executable pages, whose stores must invalidate translations. Everything else
- * (read-only, execute-only and unmapped space) takes the callback path, which
- * enforces permissions and reports precise faults. */
+ * Every mapped readable page with an even host pointer enters the page table
+ * so loads run inline without callbacks. Bit 0 marks inline write permission
+ * (writable, non-watched, and either non-executable or covered by announced
+ * code writes); read-only, watched, and unannounced executable pages leave bit
+ * 0 clear so stores take the callback path, which enforces permissions,
+ * delivers write observers, invalidates translations and reports precise faults. */
 #include "cpu/cpu_dynarmic.h"
 #include "host/diagnostic_env.h"
 
@@ -1495,6 +1496,7 @@ private:
             ? A32::ArchVersion::v5TE : A32::ArchVersion::v7;
         config.page_table = reinterpret_cast<
             std::array<std::uint8_t *, A32::UserConfig::NUM_PAGE_TABLE_ENTRIES> *>(as_->fast);
+        config.page_table_writable_bit = true;
         /* Accesses that straddle two pages take the callback path: adjacent
          * guest pages need not be adjacent host memory. */
         config.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
@@ -1616,19 +1618,26 @@ private:
         }
     }
 
-    /* The page table cannot express read-only, so only pages the guest may
-     * read and write go there. A writable code page joins them only when the
-     * kernel announces code writes; otherwise its stores take the callback
-     * path, which invalidates translations. Writable code pages are hot:
-     * Deadpool's program asks for an executable stack (PT_GNU_STACK RWE), so
-     * glibc maps every thread stack readable, writable and executable. */
+    /* Every mapped readable page with an even host pointer enters the page table
+     * so loads run inline without callbacks. Bit 0 marks inline write permission
+     * (writable, non-watched, and either non-executable or covered by announced
+     * code writes); read-only, watched, and unannounced executable pages leave
+     * bit 0 clear so stores still take the callback path. */
     void refresh(u32 page)
     {
         const u8 flags = as_->flags[page];
-        const bool fast = (flags & kMapped) && (flags & KIKI_CPU_READ)
-            && (flags & KIKI_CPU_WRITE) && !(flags & kWatched)
+        u8 *host = as_->backing[page];
+        const bool readable = (flags & kMapped) && (flags & KIKI_CPU_READ)
+            && host && (reinterpret_cast<uintptr_t>(host) & uintptr_t{1}) == 0;
+        if (!readable) {
+            as_->fast[page] = nullptr;
+            return;
+        }
+        const bool writable = (flags & KIKI_CPU_WRITE) && !(flags & kWatched)
             && (announced_code_writes_ || !(flags & KIKI_CPU_EXEC));
-        as_->fast[page] = fast ? as_->backing[page] : nullptr;
+        as_->fast[page] = writable
+            ? reinterpret_cast<u8 *>(reinterpret_cast<uintptr_t>(host) | uintptr_t{1})
+            : host;
     }
 
     bool all_mapped(u64 address, size_t size) const
@@ -1882,7 +1891,7 @@ private:
         }
         observe_write(address, sizeof(T), value);
         copy_in(address, &value, sizeof(T));
-        if (touches_code(address, sizeof(T))) invalidate(address, sizeof(T));
+        if (!announced_code_writes_ && touches_code(address, sizeof(T))) invalidate(address, sizeof(T));
     }
 
     template<typename T> void guest_write(u32 address, T value)
@@ -1892,8 +1901,9 @@ private:
         if constexpr (sizeof(T) > 1) single_page = offset <= kPageSize - sizeof(T);
         if (single_page) {
             const u32 page = page_of(address);
-            if ((as_->flags[page] & (kMapped | KIKI_CPU_WRITE | kWatched | KIKI_CPU_EXEC))
-                    == (kMapped | KIKI_CPU_WRITE)) {
+            const u8 check_mask = static_cast<u8>(
+                kMapped | KIKI_CPU_WRITE | kWatched | (announced_code_writes_ ? 0 : KIKI_CPU_EXEC));
+            if ((as_->flags[page] & check_mask) == (kMapped | KIKI_CPU_WRITE)) {
                 std::memcpy(as_->backing[page] + offset, &value, sizeof(T));
                 return;
             }
@@ -1919,18 +1929,19 @@ private:
             T *slot = reinterpret_cast<T *>(host_pointer(address));
             stored = compare_exchange_guest(slot, expected, value);
         }
-        if (stored && touches_code(address, sizeof(T))) invalidate(address, sizeof(T));
+        if (stored && !announced_code_writes_ && touches_code(address, sizeof(T))) invalidate(address, sizeof(T));
         return stored;
     }
 
     template<typename T> bool guest_exclusive(u32 address, T value, T expected)
     {
-        /* Aligned single-page non-watched non-exec exclusives skip loop checks,
+        /* Aligned single-page non-watched exclusives skip loop checks,
          * shrinking the critical section held under ExclusiveMonitor::SpinLock. */
         if ((address & (sizeof(T) - 1)) == 0) {
             const u32 page = page_of(address);
-            if ((as_->flags[page] & (kMapped | KIKI_CPU_WRITE | kWatched | KIKI_CPU_EXEC))
-                    == (kMapped | KIKI_CPU_WRITE)) {
+            const u8 check_mask = static_cast<u8>(
+                kMapped | KIKI_CPU_WRITE | kWatched | (announced_code_writes_ ? 0 : KIKI_CPU_EXEC));
+            if ((as_->flags[page] & check_mask) == (kMapped | KIKI_CPU_WRITE)) {
                 T *slot = reinterpret_cast<T *>(as_->backing[page] + (address & kPageMask));
                 return compare_exchange_guest(slot, expected, value);
             }

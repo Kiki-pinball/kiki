@@ -815,6 +815,220 @@ cleanup:
     return result;
 }
 
+/* Verify direct read-only page-table contract:
+ * 1. Read-only pages allow 8/16/32/64-bit loads inline while writes still raise
+ *    precise KIKI_CPU_WRITE_PROTECTED without mutating backing bytes.
+ * 2. kiki_cpu_protect() toggling RO <-> RW updates bit 0 cleanly.
+ * 3. Watched RW pages allow inline loads while writes still fire hooks.
+ * 4. Odd-aligned host pointers fall back cleanly without crashing or corrupting. */
+static int direct_ro_page_table_contract(void)
+{
+    int result = 0;
+    kiki_cpu_domain_t *domain = NULL;
+    kiki_cpu_t *cpu = NULL;
+    kiki_cpu_hook_t *write_hook = NULL;
+    static uint8_t odd_buf[PAGE_BYTES + 16];
+    uint8_t *odd_host = odd_buf + (((uintptr_t)odd_buf & 1u) ? 0u : 1u);
+
+    OK(kiki_cpu_domain_create_ex(kiki_cpu_dynarmic_backend(), KIKI_CPU_ARMV7, 0u, &domain));
+    OK(kiki_cpu_create(domain, &cpu));
+    OK(kiki_cpu_map_anonymous(cpu, 0x10000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_EXEC));
+    OK(kiki_cpu_map_anonymous(cpu, 0x20000, PAGE_BYTES, KIKI_CPU_READ));
+    OK(kiki_cpu_map_anonymous(cpu, 0x30000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_WRITE));
+    memset(odd_host, 0, PAGE_BYTES);
+    OK(kiki_cpu_map(cpu, 0x40000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_WRITE, odd_host));
+
+    const uint64_t ro_seed = UINT64_C(0x1122334455667788);
+    OK(kiki_cpu_write_memory(cpu, 0x20000, &ro_seed, sizeof(ro_seed)));
+    const uint32_t odd_seed = UINT32_C(0xaabbccdd);
+    OK(kiki_cpu_write_memory(cpu, 0x40000, &odd_seed, sizeof(odd_seed)));
+
+    /* Dynamic-address 8/16/32/64-bit loads from [r4] so constant folding cannot
+     * hide page-table lookup behavior:
+     *   0x10000: ldrb r0, [r4]      (0xe5d40000)
+     *   0x10004: ldrh r1, [r4, #2]  (0xe1d410b2)
+     *   0x10008: ldr  r2, [r4, #4]  (0xe5942004)
+     *   0x1000c: ldrd r6, r7, [r4]  (0xe1c460d0) */
+    uint32_t read_prog[] = {
+        UINT32_C(0xe5d40000),
+        UINT32_C(0xe1d410b2),
+        UINT32_C(0xe5942004),
+        UINT32_C(0xe1c460d0),
+    };
+    OK(kiki_cpu_write_memory(cpu, 0x10000, read_prog, sizeof(read_prog)));
+    OK(set_gpr(cpu, 4, 0x20000u));
+    const kiki_cpu_run_t run_read = {0x10000, 0x10010, 0, 0};
+    OK(kiki_cpu_execute(cpu, &run_read));
+    CHECK(gpr(cpu, 0) == 0x88u);
+    CHECK(gpr(cpu, 1) == 0x5566u);
+    CHECK(gpr(cpu, 2) == UINT32_C(0x11223344));
+    CHECK(gpr(cpu, 6) == UINT32_C(0x55667788));
+    CHECK(gpr(cpu, 7) == UINT32_C(0x11223344));
+
+    /* Store to RO page must fault with KIKI_CPU_WRITE_PROTECTED and preserve bytes:
+     *   0x10020: str r0, [r4]       (0xe5840000) */
+    uint32_t write_prog[] = {UINT32_C(0xe5840000)};
+    OK(kiki_cpu_write_memory(cpu, 0x10020, write_prog, sizeof(write_prog)));
+    OK(set_gpr(cpu, 0, UINT32_C(0xdeadbeef)));
+    OK(set_gpr(cpu, 4, 0x20000u));
+    const kiki_cpu_run_t run_write = {0x10020, 0x10024, 0, 0};
+    CHECK(kiki_cpu_execute(cpu, &run_write) == KIKI_CPU_WRITE_PROTECTED);
+    uint64_t ro_after = 0;
+    OK(kiki_cpu_read_memory(cpu, 0x20000, &ro_after, sizeof(ro_after)));
+    CHECK(ro_after == ro_seed);
+
+    /* Toggle RO -> RW: same block must now write cleanly; toggle RW -> RO: faults again. */
+    OK(kiki_cpu_protect(cpu, 0x20000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_WRITE));
+    OK(set_gpr(cpu, 0, UINT32_C(0x13579bdf)));
+    OK(set_gpr(cpu, 4, 0x20000u));
+    OK(kiki_cpu_execute(cpu, &run_write));
+    uint32_t rw_word = 0;
+    OK(kiki_cpu_read_memory(cpu, 0x20000, &rw_word, sizeof(rw_word)));
+    CHECK(rw_word == UINT32_C(0x13579bdf));
+
+    OK(kiki_cpu_protect(cpu, 0x20000, PAGE_BYTES, KIKI_CPU_READ));
+    OK(set_gpr(cpu, 0, UINT32_C(0x2468ace0)));
+    OK(set_gpr(cpu, 4, 0x20000u));
+    CHECK(kiki_cpu_execute(cpu, &run_write) == KIKI_CPU_WRITE_PROTECTED);
+    OK(kiki_cpu_read_memory(cpu, 0x20000, &rw_word, sizeof(rw_word)));
+    CHECK(rw_word == UINT32_C(0x13579bdf));
+
+    /* Watched RW page: read returns current value, write triggers observer. */
+    const uint32_t watch_seed = UINT32_C(0x76543210);
+    OK(kiki_cpu_write_memory(cpu, 0x30000, &watch_seed, sizeof(watch_seed)));
+    watch_inspect_t wi = {0, 0, 0};
+    OK(kiki_cpu_hook_add(cpu, KIKI_CPU_EVENT_MEMORY_WRITE, 0x30000, 0x31000,
+        inspect_watch_cb, &wi, &write_hook));
+    OK(set_gpr(cpu, 4, 0x30000u));
+    OK(kiki_cpu_execute(cpu, &run_read));
+    CHECK(gpr(cpu, 6) == watch_seed);
+    OK(set_gpr(cpu, 0, UINT32_C(0x01020304)));
+    OK(set_gpr(cpu, 4, 0x30000u));
+    OK(kiki_cpu_execute(cpu, &run_write));
+    CHECK(wi.hits == 1);
+    CHECK(wi.observed_value == UINT32_C(0x01020304));
+
+    /* Odd-aligned host pointer: falls back cleanly for both loads and stores. */
+    OK(set_gpr(cpu, 4, 0x40000u));
+    OK(kiki_cpu_execute(cpu, &run_read));
+    CHECK(gpr(cpu, 6) == odd_seed);
+    OK(set_gpr(cpu, 0, UINT32_C(0x55aa55aa)));
+    OK(set_gpr(cpu, 4, 0x40000u));
+    OK(kiki_cpu_execute(cpu, &run_write));
+    uint32_t odd_after = 0;
+    OK(kiki_cpu_read_memory(cpu, 0x40000, &odd_after, sizeof(odd_after)));
+    CHECK(odd_after == UINT32_C(0x55aa55aa));
+
+cleanup:
+    if (write_hook) kiki_cpu_hook_remove(write_hook);
+    kiki_cpu_destroy(cpu);
+    if (domain) (void)kiki_cpu_domain_destroy(domain);
+    return result;
+}
+
+/* Verify active_mask ExclusiveMonitor (O(ceil(processor_count / 64) + active_slots))
+ * across >64 processor slots and verify STREX respects announced_code_writes_ on RWX pages. */
+static int exclusive_monitor_and_announced_strex(bool announced)
+{
+    int result = 0;
+    kiki_cpu_domain_t *domain = NULL;
+    kiki_cpu_t *cpus[66] = {NULL};
+    const uint32_t flags = KIKI_CPU_DOMAIN_SHARED_ADDRESS_SPACE
+        | (announced ? KIKI_CPU_DOMAIN_ANNOUNCED_CODE_WRITES : 0u);
+    static uint8_t shared_code[PAGE_BYTES];
+    static uint8_t shared_data[PAGE_BYTES];
+    memset(shared_code, 0, sizeof(shared_code));
+    memset(shared_data, 0, sizeof(shared_data));
+
+    OK(kiki_cpu_domain_create_ex(kiki_cpu_dynarmic_backend(), KIKI_CPU_ARMV7, flags, &domain));
+    for (int i = 0; i < 66; ++i)
+        OK(kiki_cpu_create(domain, &cpus[i]));
+
+    /* Use slot 0 (active_mask word 0, bit 0) and slot 65 (active_mask word 1, bit 1). */
+    kiki_cpu_t *c0 = cpus[0];
+    kiki_cpu_t *c65 = cpus[65];
+    OK(kiki_cpu_map_host_ram(c0, 0x10000, PAGE_BYTES,
+        KIKI_CPU_READ | KIKI_CPU_WRITE | KIKI_CPU_EXEC, shared_code));
+    OK(kiki_cpu_map_host_ram(c0, 0x20000, PAGE_BYTES,
+        KIKI_CPU_READ | KIKI_CPU_WRITE, shared_data));
+
+    /* 0x10000: ldrex r0, [r4]           (0xe1940f9f)
+     * 0x10004: strex r2, r1, [r4]       (0xe1842f91) */
+    uint32_t ldrex_strex[] = {
+        UINT32_C(0xe1940f9f),
+        UINT32_C(0xe1842f91),
+    };
+    OK(kiki_cpu_write_memory(c0, 0x10000, ldrex_strex, sizeof(ldrex_strex)));
+    uint32_t init_val = 10u;
+    OK(kiki_cpu_write_memory(c0, 0x20000, &init_val, sizeof(init_val)));
+
+    /* Uncontested LDREX+STREX on slot 65 succeeds (r2 == 0). */
+    OK(set_gpr(c65, 4, 0x20000u));
+    OK(set_gpr(c65, 1, 20u));
+    const kiki_cpu_run_t run_both = {0x10000, 0x10008, 0, 0};
+    OK(kiki_cpu_execute(c65, &run_both));
+    CHECK(gpr(c65, 0) == 10u);
+    CHECK(gpr(c65, 2) == 0u);
+    uint32_t after = 0;
+    OK(kiki_cpu_read_memory(c0, 0x20000, &after, sizeof(after)));
+    CHECK(after == 20u);
+
+    /* c65 marks reservation (LDREX only), then c0 does LDREX+STREX on same address ->
+     * c65's subsequent STREX must fail (r2 == 1) and preserve c0's value (30). */
+    const kiki_cpu_run_t run_ldrex = {0x10000, 0x10004, 0, 0};
+    const kiki_cpu_run_t run_strex = {0x10004, 0x10008, 0, 0};
+    OK(set_gpr(c65, 4, 0x20000u));
+    OK(kiki_cpu_execute(c65, &run_ldrex));
+    OK(set_gpr(c0, 4, 0x20000u));
+    OK(set_gpr(c0, 1, 30u));
+    OK(kiki_cpu_execute(c0, &run_both));
+    CHECK(gpr(c0, 2) == 0u);
+    OK(set_gpr(c65, 4, 0x20000u));
+    OK(set_gpr(c65, 1, 40u));
+    OK(kiki_cpu_execute(c65, &run_strex));
+    CHECK(gpr(c65, 2) == 1u);
+    OK(kiki_cpu_read_memory(c0, 0x20000, &after, sizeof(after)));
+    CHECK(after == 30u);
+
+    /* Host write clears reservation across word 1 (slot 65). */
+    OK(set_gpr(c65, 4, 0x20000u));
+    OK(kiki_cpu_execute(c65, &run_ldrex));
+    uint32_t host_val = 30u; /* Same value to prove monitor.Clear(), not value mismatch! */
+    OK(kiki_cpu_write_memory(c0, 0x20000, &host_val, sizeof(host_val)));
+    OK(set_gpr(c65, 4, 0x20000u));
+    OK(set_gpr(c65, 1, 50u));
+    OK(kiki_cpu_execute(c65, &run_strex));
+    CHECK(gpr(c65, 2) == 1u);
+
+    /* STREX over translated code on RWX page:
+     *   0x10100: mov r0, #1             (0xe3a00001) -> patched via STREX to mov r0, #2 (0xe3a00002) */
+    uint32_t target_old = UINT32_C(0xe3a00001);
+    uint32_t target_new = UINT32_C(0xe3a00002);
+    OK(kiki_cpu_write_memory(c0, 0x10100, &target_old, sizeof(target_old)));
+    const kiki_cpu_run_t run_target = {0x10100, 0x10104, 0, 0};
+    OK(kiki_cpu_execute(c0, &run_target));
+    CHECK(gpr(c0, 0) == 1u);
+
+    OK(set_gpr(c0, 4, 0x10100u));
+    OK(set_gpr(c0, 1, target_new));
+    OK(kiki_cpu_execute(c0, &run_both));
+    CHECK(gpr(c0, 2) == 0u);
+
+    OK(kiki_cpu_execute(c0, &run_target));
+    CHECK(gpr(c0, 0) == (announced ? 1u : 2u));
+    if (announced) {
+        OK(kiki_cpu_invalidate(c0, 0x10100, 4));
+        OK(kiki_cpu_execute(c0, &run_target));
+        CHECK(gpr(c0, 0) == 2u);
+    }
+
+cleanup:
+    for (int i = 0; i < 66; ++i)
+        if (cpus[i]) kiki_cpu_destroy(cpus[i]);
+    if (domain) (void)kiki_cpu_domain_destroy(domain);
+    return result;
+}
+
 int main(void)
 {
     int failures = domain_flags();
@@ -824,6 +1038,9 @@ int main(void)
     failures |= shared_address_space_coherence();
     failures |= fast_dispatch_halt_and_cycles();
     failures |= precise_abort_get_set_elimination();
+    failures |= direct_ro_page_table_contract();
+    failures |= exclusive_monitor_and_announced_strex(false);
+    failures |= exclusive_monitor_and_announced_strex(true);
     if (failures) {
         fprintf(stderr, "ANNOUNCED CODE WRITES FAIL\n");
         return 1;
