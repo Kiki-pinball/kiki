@@ -63,5 +63,9 @@ int nodebus_ws_protocol_for_slot(const struct nodebus_provider *boards,
 nodebus_lamp_grammar_t nodebus_ws_lamp_grammar_for_slot(
 	const struct nodebus_provider *boards,
 	const machine_nodebus_profile_t *nodebus, uint8_t slot);
+/* Exact receiver capacity. Unknown or older applications retain 129 bytes. */
+uint8_t nodebus_ws_receive_payload_capacity_for_slot(
+	const struct nodebus_provider *boards,
+	const machine_nodebus_profile_t *nodebus, uint8_t slot);
 
 #endif

@@ -3023,7 +3023,8 @@ static int node_request_capacity_valid(const spike2_uart_t *uart, const uint8_t 
 		? nodebus_lighting_application_for_slot(uart->boards, nodebus_profile(uart), slot->slot) : NULL;
 	if (app) return request[1] <= app->receive_payload_capacity + 2u;
 	return !slot || !nodebus_ws_protocol_for_slot(uart->boards, nodebus_profile(uart), slot->slot) ||
-		request[1] <= NODEBUS_WS_RECEIVE_PAYLOAD_CAPACITY + 2u;
+		request[1] <= nodebus_ws_receive_payload_capacity_for_slot(
+			uart->boards, nodebus_profile(uart), slot->slot) + 2u;
 }
 
 static void lcd_packet_end(spike2_uart_t *uart, uint8_t node, uint8_t inner_length)

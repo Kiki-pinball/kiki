@@ -28,6 +28,26 @@ static const nodebus_lighting_application_t applications[] = {
 	/* King Kong LE 1.01.0 */
 	PIN1112_INPUT("7cd9fa99be402c45eccaa2d906324f35dce7382f247bbe9564337a30e355a972", 42),
 	PIN1313("453c66b5868df686b0b6cefeaf4de49762eef606d99746a93713a1b88ede45b6", 42, NODEBUS_DRIVER_CONFIG_PIN142),
+	/* Foo Fighters LE and Pro 1.06.0: strict 1.43 lamp grammar and the
+	 * ten-record driver, with the measured 66/130-byte receiver limits. */
+	{"1583b93083279141b82bd12b01dfe3e66498f4d497e78ada0bf20e5a7740f376",
+	 0x042d502bu, 64, 1280, NODEBUS_LIGHTING_PIN1112, 1, 44, 0, 1,
+	 0, 66, NODEBUS_LAMP_GRAMMAR_PIN1112_143, 1},
+	{"486c530f42aa55d982bdbbc3c3ef5952ddeb47851de18dec7f0e40749e9feff4",
+	 0x2c40102bu, 96, 1280, NODEBUS_LIGHTING_PIN1313, 1, 44, 0, 1,
+	 NODEBUS_DRIVER_CONFIG_PIN143, 130, NODEBUS_LAMP_GRAMMAR_PIN1313_143, 0},
+	/* King Kong LE and Pro 1.03.0 use the same layouts and limits. */
+	{"641788ae90e363a5f39c816b5fc6b188af9f0d139a2a9aefe4f28f3dd608493a",
+	 0x042d502bu, 64, 1280, NODEBUS_LIGHTING_PIN1112, 1, 44, 0, 1,
+	 0, 66, NODEBUS_LAMP_GRAMMAR_PIN1112_143, 1},
+	{"2325798345a08795f6da87b1f14df0b21e516f4bb3f154c9d05785a076ff4422",
+	 0x2c40102bu, 96, 1280, NODEBUS_LIGHTING_PIN1313, 1, 44, 0, 1,
+	 NODEBUS_DRIVER_CONFIG_PIN143, 130, NODEBUS_LAMP_GRAMMAR_PIN1313_143, 0},
+	/* Foo Fighters 1.06.0 topper coil4node: the exact type-4 FE path
+	 * reports 1280 Hz. Its receiver accepts 66 bytes. */
+	{"59f4fe222324c68491fb7bdf4e1b9e19f34197b3cdf09aced0dd5b98ee535004",
+	 0x042d502bu, 64, 1280, NODEBUS_LIGHTING_PIN1112, 1, 44, 0, 4,
+	 0, 66, NODEBUS_LAMP_GRAMMAR_PIN1112_143, 0},
 	/* Metallica Remastered 1.05.0 */
 	PIN1112_INPUT("c174b9880a52ba406f5adfaa02245e2aa9f9f8ba4aae0c047998d02b8c06d0a2", 42),
 	/* Foo Fighters topper coil4node. FE at 0x1eb8 emits type 4,
@@ -209,6 +229,16 @@ static const char *const ws143_hashes[] = {
 	/* Godzilla LE and Pro 1.17.0 share this WS-only 1.44.0 image.
 	 * Original lifecycle, compact parser, and live lighting probes agree. */
 	"847baa61bc97ce97d78075b6b0bc1c5c649dc63c23b5b379a9e559cb7340a268",
+	/* Foo Fighters 1.06.0 and King Kong 1.03.0: exact 1.44.0
+	 * compact-parser, lifecycle and fade probes pass on both images. */
+	"5e54538d222a4df25f4f0dd23e2981613c8ab88c069bff60992fe383a1ca03a0",
+	"db29042f36d35632e1ff3196834755ea10161e3b3816b72f53fec948fd0f0f4d",
+};
+
+/* Only these exact 1.44.0 receivers accept 130-byte payloads. */
+static const char *const ws130_hashes[] = {
+	"5e54538d222a4df25f4f0dd23e2981613c8ab88c069bff60992fe383a1ca03a0",
+	"db29042f36d35632e1ff3196834755ea10161e3b3816b72f53fec948fd0f0f4d",
 };
 
 static int ws143_lighting_for_slot(const nodebus_provider_t *boards,
@@ -232,6 +262,22 @@ nodebus_lamp_grammar_t nodebus_ws_lamp_grammar_for_slot(
 	if (ws143_lighting_for_slot(boards, nodebus, slot)) return NODEBUS_LAMP_GRAMMAR_WS1313_143;
 	return nodebus_ws_protocol_for_slot(boards, nodebus, slot)
 		? NODEBUS_LAMP_GRAMMAR_WS1313 : NODEBUS_LAMP_GRAMMAR_COMPAT;
+}
+
+uint8_t nodebus_ws_receive_payload_capacity_for_slot(
+	const nodebus_provider_t *boards,
+	const machine_nodebus_profile_t *nodebus, uint8_t slot)
+{
+	const char *selected = NULL;
+	const machine_nodebus_slot_t *identity = selected_identity(nodebus, slot, &selected);
+	if (identity && identity->role == NODEBUS_SLOT_ROLE_WS2812NODE &&
+	    identity->chip_id == 0x2c40102bu) {
+		for (size_t i = 0; i < sizeof(ws130_hashes) / sizeof(ws130_hashes[0]); ++i)
+			if (!strcmp(selected, ws130_hashes[i])) return 130;
+		for (size_t i = 0; i < catalog(boards)->ws130_count; ++i)
+			if (!strcmp(selected, catalog(boards)->ws130[i])) return 130;
+	}
+	return NODEBUS_WS_RECEIVE_PAYLOAD_CAPACITY;
 }
 
 int nodebus_ws_lighting_for_slot(const nodebus_provider_t *boards,

@@ -2086,7 +2086,11 @@ static int accept_lighting(nodebus_output_sink_t *sink, uint8_t slot,
 		kiki_nodebus_input_record_always(sink->profile->platform, sink->profile->profile_id,
 			slot, command, payload, length, sink->optional_feature_mask_valid,
 			sink->optional_feature_mask, disabled);
-	if ((disabled && command != 0x14 && !nodebus_pin_output_command(command)) || length > (app ? app->receive_payload_capacity : NODEBUS_LAMP_COMMAND_MAX_EVENTS)) return 1;
+	size_t capacity = app ? app->receive_payload_capacity : ws
+		? nodebus_ws_receive_payload_capacity_for_slot(sink->boards,
+			sink->profile ? sink->profile->nodebus : NULL, slot)
+		: NODEBUS_LAMP_COMMAND_MAX_EVENTS;
+	if ((disabled && command != 0x14 && !nodebus_pin_output_command(command)) || length > capacity) return 1;
 	const machine_nodebus_optional_slot_t *optional = find_optional_slot(sink->profile, slot);
 	if (optional && !output_optional_slot_enabled(sink, optional)) return 1;
 	uint64_t now = sink->accept_time_valid ? sink->accept_time_ms : sink_now_ms(sink);

@@ -16,6 +16,8 @@ typedef struct nodebus_provider {
 	size_t ws_count;
 	const char *const *compact_ws;
 	size_t compact_ws_count;
+	const char *const *ws130;
+	size_t ws130_count;
 	void (*init_letters)(struct nodebus_output_sink *);
 	void (*reset_letters)(struct nodebus_output_sink *);
 	void (*note_letter)(struct nodebus_output_sink *, uint8_t, uint16_t, uint8_t, const char *);
