@@ -192,6 +192,9 @@ typedef struct {
     uint8_t motor;            /* motor-block selector (frame byte 3) */
     uint8_t position_count;   /* 2..MACHINE_MOTOR_POSITION_MAX */
     uint8_t position_bits[MACHINE_MOTOR_POSITION_MAX];
+    /* Configure may omit both end references. Go still names a switch from
+     * this row. Other selectors keep the timed model when no ends are set. */
+    uint8_t go_without_ends;
 } machine_motor_block_positions_t;
 
 /* Measured-speed pacing for one timed (not switch-targeted) motor-block motor.
@@ -833,8 +836,9 @@ typedef struct {
      * game's Status parser for Batman 66 1.14.0 (turntable and crane,
      * 2026-09-28). The host owns the position switches; the runtime publishes
      * the drive direction (+1 away, -1 home, 0 stopped) and completes a move
-     * only when the host closes the target. Applies per motor, only to a
-     * Configure carrying both switch bytes. 0 keeps the timed position model.
+     * only when the host closes the target. Configure names at least one
+     * switch unless a position row opts in to Go without end references.
+     * 0 keeps the timed position model.
      * The Spike-2 UART consumes this setting. */
     uint8_t motor_block_switch_targets;
     const machine_node_lcd_display_t *node_lcd_display;

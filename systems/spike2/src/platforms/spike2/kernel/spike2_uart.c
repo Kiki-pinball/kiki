@@ -1854,8 +1854,8 @@ static int spike2_decode_motor_command(
 		/* A switch-targeted Configure carries [home][away] as switch
 		 * references (0x40 | node-local bit, bit 7 = arrive when open). A
 		 * Configure naming at least one switch puts the motor in switch-
-		 * targeted mode under the profile flag; one naming neither stays on
-		 * the timed model. The first seeds the position at its first named
+		 * targeted mode under the profile flag. An explicitly declared run
+		 * can also take its switch target solely from Go. Seed the first named
 		 * switch until the host's switches say otherwise. Like the pinnode
 		 * firmware's Configure handler (0x516c, Elvira 1.13.0 image), every
 		 * Configure replaces both references: Elvira's single-switch cam
@@ -1875,18 +1875,21 @@ static int spike2_decode_motor_command(
 			slot->watchdog_ref = request[6];
 			return 1;
 		}
+		const machine_motor_block_positions_t *positions =
+			slot ? spike2_motor_declared_positions(uart, slot) : NULL;
+		const int named_home = SPIKE2_MOTOR_SWITCH_NAMED(request[4]);
+		const int named_away = SPIKE2_MOTOR_SWITCH_NAMED(request[5]);
 		if (slot && uart->config.profile &&
 		    uart->config.profile->motor_block_switch_targets &&
-		    (SPIKE2_MOTOR_SWITCH_NAMED(request[4]) ||
-		     SPIKE2_MOTOR_SWITCH_NAMED(request[5]))) {
+		    (named_home || named_away || (positions && positions->go_without_ends))) {
 			slot->sw_home_ref = request[4];
 			slot->sw_away_ref = request[5];
 			slot->sw_home = request[4] & 0x3fu;
 			slot->sw_away = request[5] & 0x3fu;
 			if (!slot->switch_targeted) {
 				slot->switch_targeted = 1u;
-				slot->sw_last = SPIKE2_MOTOR_SWITCH_NAMED(request[4])
-					? slot->sw_home : slot->sw_away;
+				slot->sw_last = named_home ? slot->sw_home :
+					named_away ? slot->sw_away : positions->position_bits[0];
 				slot->sw_target = slot->sw_last;
 				slot->phase = SPIKE2_MOTOR_PHASE_IDLE;
 				slot->current_position = (int16_t)(0x40u | slot->sw_last);

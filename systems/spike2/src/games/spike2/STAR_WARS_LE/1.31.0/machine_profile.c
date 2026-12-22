@@ -51,8 +51,9 @@ static const machine_switch_anchors_t star_wars_le_1_31_0_switch_anchors = {
  * row the OCR'd manual text dropped, not a disagreement. Accelerator Magnets
  * 1..4 are 11-DR-0..3 in the manual's CN5/CN7/CN9/CN11 order, callouts 26..29.
  * The three Fork Ramp Motor rows are the manual's 3.5 Motor Reference (Motor A
- * on the node-9d serial motor driver board 520-6996-00), so they are
- * MACHINE_LAMP_MOTOR and publish into the motor ID space. sw_id_runtime is the
+ * on the node-9d serial motor driver board 520-6996-00). They describe the
+ * wiring of one motor-block channel. Publish signed drive on motor 1 only,
+ * independently of the diverter coil at 9-DR-0. sw_id_runtime is the
  * Spike-2 rule (1-based row among every class-1 master record; the 16 QR
  * records take 1..16).
  *
@@ -181,6 +182,15 @@ static const machine_driver_t star_wars_le_1_31_0_drivers[] = {
     {"27", "11-DR-1", "Accelerator Magnet 2", 11, 1, MACHINE_DRIVER_MAGNET},
     {"28", "11-DR-2", "Accelerator Magnet 3", 11, 2, MACHINE_DRIVER_MAGNET},
     {"29", "11-DR-3", "Accelerator Magnet 4", 11, 3, MACHINE_DRIVER_MAGNET},
+    {"1", "9-MTR-A", "Fork Ramp Motor", 9, 0, MACHINE_DRIVER_MOTOR},
+};
+
+/* The LE fork has no configured endpoints. Each Go specifies one of the
+ * Home, Mid and Up optos. Host feedback stops the drive at that contact.
+ * Wiring and command convention from VPMUnleashed/vpmu spike2_devices.cpp
+ * (toy_rules), pending confirmation against a live LE trace. */
+static const machine_motor_block_positions_t star_wars_le_1_31_0_motor_positions[] = {
+    {.slot = 9, .motor = 0, .position_count = 3, .position_bits = {5, 6, 7}, .go_without_ends = 1},
 };
 
 static const machine_lamp_t star_wars_le_1_31_0_lamps[] = {
@@ -271,9 +281,9 @@ static const machine_lamp_t star_wars_le_1_31_0_lamps[] = {
     {"167", "9-LP-47", "Death Star Left", 9, 47, MACHINE_LAMP_FEATURE},
     {"168", "9-LP-48", "Death Star Center", 9, 48, MACHINE_LAMP_FEATURE},
     {"169", "9-LP-49", "Death Star Right", 9, 49, MACHINE_LAMP_FEATURE},
-    {"1", "9-LP-56", "Fork Ramp Motor Enable", 9, 56, MACHINE_LAMP_MOTOR},
-    {"2", "9-LP-57", "Fork Ramp Motor Forward", 9, 57, MACHINE_LAMP_MOTOR},
-    {"3", "9-LP-58", "Fork Ramp Motor Backward", 9, 58, MACHINE_LAMP_MOTOR},
+    {"", "9-LP-56", "Fork Ramp Motor Enable", 9, 56, MACHINE_LAMP_DIGITAL},
+    {"", "9-LP-57", "Fork Ramp Motor Forward", 9, 57, MACHINE_LAMP_DIGITAL},
+    {"", "9-LP-58", "Fork Ramp Motor Backward", 9, 58, MACHINE_LAMP_DIGITAL},
     {"73", "10-LP-0", "Death Star", 10, 0, MACHINE_LAMP_FEATURE},
     {"70", "10-LP-1", "Inner Loop Left X-R", 10, 1, MACHINE_LAMP_RGB_R},
     {"71", "10-LP-2", "Inner Loop Left X-G", 10, 2, MACHINE_LAMP_RGB_G},
@@ -590,9 +600,8 @@ const machine_profile_t star_wars_le_1_31_0_profile = {
     .eeprom_marker_repair_count = sizeof(star_wars_le_1_31_0_eeprom_marker_repairs) /
                                   sizeof(star_wars_le_1_31_0_eeprom_marker_repairs[0]),
     .secondary_display = &star_wars_le_1_31_0_playfield_lcd,
-    /* TODO(PROPAGATE nodebus.motor_block_switch_targets): added 2026-09-28
-     * (30e13e07); derived for BATMAN_66/1.14.0; derive here when this binary
-     * is next open (a motor-block Configure naming 0x40|switch home/away
-     * bytes, visible with KIKI_TRACE_MOTOR=1, means 1). */
-    .motor_block_switch_targets = 0,
+    .motor_block_switch_targets = 1,
+    .motor_block_positions = star_wars_le_1_31_0_motor_positions,
+    .motor_block_position_count = sizeof(star_wars_le_1_31_0_motor_positions) /
+                                  sizeof(star_wars_le_1_31_0_motor_positions[0]),
 };

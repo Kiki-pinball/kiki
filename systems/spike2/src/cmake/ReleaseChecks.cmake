@@ -35,7 +35,7 @@ foreach(model IN ITEMS armv5te armv7)
 endforeach()
 
 foreach(name IN ITEMS runtime_machine_catalog runtime_discovery runtime_rom_set_selection runtime_cpu_backend
-    board_catalog_selection)
+    board_catalog_selection spike2_motor_targets)
   spike2_test_target(${name} "${root_spike2}/tests/${name}.c" "$<LINK_LIBRARY:WHOLE_ARCHIVE,kiki_core>" kiki_engines)
   target_compile_definitions(${name} PRIVATE KIKI_ENABLE_DYNARMIC=1 KIKI_TEST_LAUNCH=1
     KIKI_TEST_SPIKE2_ONLY=$<STREQUAL:${selector},A32>)
@@ -52,6 +52,7 @@ endforeach()
 # which conflicts with the parameter names in those headers.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(board_catalog_selection PRIVATE -Ulinux)
+  target_compile_options(spike2_motor_targets PRIVATE -Ulinux)
 endif()
 
 spike2_check(diagnostic_env diagnostic_env.c)
