@@ -453,7 +453,7 @@ typedef struct {
 static DWORD WINAPI stop_cpu_delayed(LPVOID arg)
 {
     stop_thread_ctx_t *ctx = (stop_thread_ctx_t *)arg;
-    for (int i = 0; i < 200 && InterlockedCompareExchange(ctx->ready, 0, 0) == 0; ++i)
+    for (int i = 0; i < 5000 && InterlockedCompareExchange(ctx->ready, 0, 0) == 0; ++i)
         Sleep(1);
     Sleep(10);
     (void)kiki_cpu_request_stop(ctx->cpu);
@@ -471,13 +471,26 @@ typedef struct {
 static void *stop_cpu_delayed(void *arg)
 {
     stop_thread_ctx_t *ctx = (stop_thread_ctx_t *)arg;
-    for (int i = 0; i < 200 && atomic_load(ctx->ready) == 0; ++i)
+    for (int i = 0; i < 5000 && atomic_load(ctx->ready) == 0; ++i)
         usleep(1000);
     usleep(10000);
     (void)kiki_cpu_request_stop(ctx->cpu);
     return NULL;
 }
 #endif
+
+static bool signal_stop_thread(kiki_cpu_t *cpu, const kiki_cpu_event_t *event, void *user)
+{
+    (void)cpu;
+    (void)event;
+    stop_thread_ctx_t *ctx = (stop_thread_ctx_t *)user;
+#ifdef _WIN32
+    InterlockedExchange(ctx->ready, 1);
+#else
+    atomic_store(ctx->ready, 1);
+#endif
+    return false;
+}
 
 static uint32_t cpsr_reg(kiki_cpu_t *cpu)
 {
@@ -533,6 +546,8 @@ static int fast_dispatch_halt_and_cycles(void)
     int result = 0;
     kiki_cpu_domain_t *domain = NULL;
     kiki_cpu_t *cpu = NULL;
+    kiki_cpu_hook_t *progress_hook = NULL;
+    kiki_cpu_hook_t *stop_hook = NULL;
 #ifdef _WIN32
     volatile LONG ready1 = 0;
     stop_thread_ctx_t t1 = {NULL, &ready1, NULL};
@@ -572,27 +587,36 @@ static int fast_dispatch_halt_and_cycles(void)
     uint32_t rsb_iters = gpr(cpu, 1);
     CHECK(rsb_iters >= 8u && rsb_iters <= 64u);
 
-    /* 3. Uncounted indirect-branch loop stops promptly on async stop with progress. */
-    OK(set_gpr(cpu, 0, 0x10000));
+    /* 3. Signal the stopper only after the first indirect branch reaches the
+     * one-shot block. It jumps back to the uninstrumented loop at 0x10000. */
+    uint32_t progress_prog[] = {
+        UINT32_C(0xe3a00801), /* 0x10030: mov r0, #0x10000 */
+        UINT32_C(0xe12fff10), /* 0x10034: bx r0 */
+    };
+    OK(kiki_cpu_write_memory(cpu, 0x10030, progress_prog, sizeof(progress_prog)));
+    OK(kiki_cpu_hook_add(cpu, KIKI_CPU_EVENT_BLOCK, 0x10030, 0x10034,
+        signal_stop_thread, &t1, &progress_hook));
+    OK(set_gpr(cpu, 0, 0x10030));
     OK(set_gpr(cpu, 1, 0));
     const kiki_cpu_run_t uncounted_indirect = {0x10000, 0, 0, 0};
     t1.cpu = cpu;
 #ifdef _WIN32
-    InterlockedExchange(&ready1, 1);
     t1.handle = CreateThread(NULL, 0, stop_cpu_delayed, &t1, 0, NULL);
     CHECK(t1.handle != NULL);
     OK(kiki_cpu_execute(cpu, &uncounted_indirect));
-    WaitForSingleObject(t1.handle, 5000);
+    CHECK(WaitForSingleObject(t1.handle, INFINITE) == WAIT_OBJECT_0);
     CloseHandle(t1.handle);
     t1.handle = NULL;
 #else
-    atomic_store(&ready1, 1);
     CHECK(pthread_create(&t1.handle, NULL, stop_cpu_delayed, &t1) == 0);
     t1.started = 1;
     OK(kiki_cpu_execute(cpu, &uncounted_indirect));
     pthread_join(t1.handle, NULL);
     t1.started = 0;
 #endif
+    kiki_cpu_hook_remove(progress_hook);
+    progress_hook = NULL;
+    CHECK(ready1 != 0);
     CHECK(gpr(cpu, 1) > 0u);
 
     /* 4. Counted direct-branch loop halts immediately inside ONE JIT run slice
@@ -600,7 +624,6 @@ static int fast_dispatch_halt_and_cycles(void)
      *    0x10020: str r1, [r4] (0xe5841000)
      *    0x10024: add r1, r1, #1 (0xe2811001)
      *    0x10028: b 0x10020 (0xeafffffc) */
-    kiki_cpu_hook_t *stop_hook = NULL;
     OK(kiki_cpu_map_anonymous(cpu, 0x20000, PAGE_BYTES, KIKI_CPU_READ | KIKI_CPU_WRITE));
     uint32_t direct_halt_prog[] = {
         UINT32_C(0xe5841000),
@@ -624,6 +647,7 @@ static int fast_dispatch_halt_and_cycles(void)
 
 cleanup:
     if (stop_hook) kiki_cpu_hook_remove(stop_hook);
+    if (progress_hook) kiki_cpu_hook_remove(progress_hook);
 #ifdef _WIN32
     if (t1.handle) {
         InterlockedExchange(&ready1, 1);
