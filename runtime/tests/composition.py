@@ -24,6 +24,7 @@ import tempfile
 
 runtime = Path(__file__).resolve().parents[1]
 windows = sys.platform == "win32"
+macos = sys.platform == "darwin"
 arguments = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
 arguments.add_argument("folder", nargs="?", type=Path, default=runtime / "build" / "composition")
 for name, default in (("cmake", "cmake"), ("generator", "Ninja"), ("make-program", ""), ("c-compiler", ""),
@@ -169,6 +170,8 @@ def exports(path):
     if windows:
         table = run(tools.objdump, "-p", path).split("[Ordinal/Name Pointer] Table", 1)[1].split("\n\n", 1)[0]
         return set(re.findall(r"^\s*\[\s*\d+\].*?(\S+)\s*$", table, re.M))
+    if macos:
+        return {name.removeprefix("_") for name in run(tools.nm, "-gUj", path).splitlines()}
     lines = [line.split() for line in run(tools.nm, "-D", "--defined-only", path).splitlines()]
     return {line[2] for line in lines if len(line) == 3 and line[1].isupper()}
 
@@ -293,7 +296,8 @@ def linked(build, keys, edition="fixture"):
     """Check one built selection: exports, linked objects, the catalog and the session lifecycle."""
     library = identities[edition]
     header = (build / "generated/kiki_host_catalog.h").read_text()
-    name = library + (".dll" if windows else ".so")
+    suffix = {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
+    name = library + suffix
     path = next((p for p in (build / name, build / "Release" / name) if p.is_file()), build / name)
     names = re.findall(r"KIKI_HOST_API int32_t KIKI_HOST_CALL kiki_host_(\w+)\(", header)
     require("prepare" in names, "Every runtime declares prepare")

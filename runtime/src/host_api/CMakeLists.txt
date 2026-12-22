@@ -13,6 +13,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(kiki_runtime PRIVATE "-Wl,--version-script=${generated}/public-exports.map"
     "-Wl,-Map,${CMAKE_BINARY_DIR}/runtime.map")
   set_property(TARGET kiki_runtime APPEND PROPERTY LINK_DEPENDS "${generated}/public-exports.map")
+elseif(APPLE)
+  file(GENERATE OUTPUT "${generated}/public-exports.txt" CONTENT "_kiki_host_*\n")
+  target_link_options(kiki_runtime PRIVATE "LINKER:-exported_symbols_list,${generated}/public-exports.txt"
+    "LINKER:-map,${CMAKE_BINARY_DIR}/runtime.map")
+  set_property(TARGET kiki_runtime APPEND PROPERTY LINK_DEPENDS "${generated}/public-exports.txt")
 endif()
 if(MINGW)
   target_link_options(kiki_runtime PRIVATE -static -static-libgcc -static-libstdc++
