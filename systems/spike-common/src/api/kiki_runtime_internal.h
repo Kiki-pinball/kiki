@@ -107,7 +107,9 @@
 #define KIKI_INTERPRETER_BASE 0x10000000u
 #define KIKI_STACK_BASE ARM32_PROCESS_STACK_BASE
 #define KIKI_STACK_SIZE ARM32_PROCESS_STACK_SIZE
-#define KIKI_WORKER_STACK_LIMIT 0x00400000u
+/* Worker pthread RLIMIT_STACK: 1 MiB leaves >45x headroom above observed
+ * ~22 KiB peak worker depth while cutting eager per-thread Windows commit. */
+#define KIKI_WORKER_STACK_LIMIT 0x00100000u
 #define KIKI_HEAP_SIZE 0x0c000000u
 #define KIKI_PAGE_SIZE 0x00001000u
 #define KIKI_COIL_EXPIRY_CAPACITY 64u

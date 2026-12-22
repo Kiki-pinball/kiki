@@ -3949,7 +3949,7 @@ int32_t KIKI_CALL kiki_runtime_start(kiki_runtime_t *runtime)
 	                     KIKI_STACK_BASE, KIKI_STACK_SIZE) != KIKI_CPU_OK) {
 		teardown_execution(runtime);
 		return kiki_internal_fail(runtime, KIKI_STATUS_INTERNAL_ERROR,
-		            "could not map the 16 MiB ARM32 process stack");
+		            "could not map the 2 MiB ARM32 process stack");
 	}
 	char resource_error[KIKI_ERROR_CAPACITY] = {0};
 	if (kiki_guest_resource_stage(

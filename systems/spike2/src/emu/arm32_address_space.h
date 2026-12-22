@@ -7,7 +7,9 @@
  * with the main stack immediately below it and the mmap arena below the stack.
  * This layout is shared by both CPU backends for ARM32 Linux processes. */
 #define ARM32_KUSER_PAGE_BASE 0xffff0000u
-#define ARM32_PROCESS_STACK_SIZE 0x01000000u
+/* Main thread stack: 2 MiB leaves >90x headroom above observed ~22 KiB peak
+ * main-stack depth while trimming eager commit and expanding mmap headroom. */
+#define ARM32_PROCESS_STACK_SIZE 0x00200000u
 #define ARM32_PROCESS_STACK_BASE (ARM32_KUSER_PAGE_BASE - ARM32_PROCESS_STACK_SIZE)
 
 #endif
