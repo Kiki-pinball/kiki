@@ -1,9 +1,9 @@
 {
   "schema": "gadget-table-guidance/v1",
-  "version": 8,
+  "version": 9,
   "publishedBy": "Kiki Pinball",
-  "publishedAt": "2026-12-20",
-  "changeSummary": "The automation topic and field notes now link to Authoring principles in this library. The authoring guide links to the plugin API reference.",
+  "publishedAt": "2026-12-21",
+  "changeSummary": "Table Setup now explains how to keep your VPX settings, copy a layout from another table and choose whether Gadget asks for each new table.",
   "start": "connect-kiki",
   "topics": [
     {

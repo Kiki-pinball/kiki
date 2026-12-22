@@ -1,23 +1,14 @@
 # Table Setup
 
-## Already happy with VPX?
+## When you install a table
 
-Choose **No thanks, use my VPX settings** the first time Gadget asks.
-Gadget remembers your decision and leaves your VPX and table INIs alone.
-You can always reopen **Table Setup** from Games. Closing the prompt without
-choosing leaves your preferences unchanged.
+In Gadget Full, **How should this table look?** asks about the camera and displays for the table you just installed. Choose **Use my current VPX settings** to keep your usual layout. To bring over a layout you like, choose **Copy settings from another table**, select its settings file (.ini) and review the changes. Only camera and display settings carry over.
 
-## Trying Kiki in a separate VPX folder?
+Leave **Remember my choice for future tables** unchecked to choose separately for each new table. Updates keep your existing settings.
 
-Choose **Reuse a working INI**. Browse to a table INI in your working installation.
-Check the camera, score display, backglass and topper settings. Choose **Save for
-new tables** to replace the saved layout. Display values matching the current VPX
-defaults stay inherited. A camera angle that suits one playfield may need adjusting on another.
+## Change your preference
 
-Gadget uses the saved layout only when creating a missing table INI. Existing
-files stay untouched. Choosing **Use my VPX settings** turns automatic use off
-without deleting the saved file. The layout copy excludes ROM paths, player
-data, physics and game options.
+Open **Table Setup** from Games. Choose **Ask for each new table** to turn the question back on. **Use my VPX settings** keeps the VPX defaults. **Reuse a working INI** lets you save a layout for new tables. These choices leave existing table settings alone.
 
 ## Copy a layout to one table
 
