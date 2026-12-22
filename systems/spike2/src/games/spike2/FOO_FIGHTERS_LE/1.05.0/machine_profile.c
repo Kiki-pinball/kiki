@@ -5,7 +5,7 @@
  * join the switch, driver and lamp objects at 0x3be4788, 0x3bdfee4 and
  * 0x3be03bc. The 16 QR status bits precede the physical switch IDs. */
 
-static const machine_switch_t foo_fighters_le_1_05_0_switches[] = {
+const machine_switch_t foo_fighters_le_1_05_0_switches[] = {
     {"C1", "0-SW-0", "DIP 1", 0, 0, 17},
     {"C2", "0-SW-1", "DIP 2", 0, 1, 18},
     {"C3", "0-SW-2", "DIP 3", 0, 2, 19},
@@ -99,11 +99,11 @@ static const machine_switch_t foo_fighters_le_1_05_0_switches[] = {
 
 /* The guest names 0-SW-23 "COIN DOOR INTERLOCK", which misses the
  * generic "Power Interlock" match. A closed door clears channel 0 bit 23. */
-static const char *const foo_fighters_le_1_05_0_rest_closed_switch_ids[] = {
+const char *const foo_fighters_le_1_05_0_rest_closed_switch_ids[] = {
     "C24", NULL,
 };
 
-static const machine_driver_t foo_fighters_le_1_05_0_drivers[] = {
+const machine_driver_t foo_fighters_le_1_05_0_drivers[] = {
     {"1", "8-DR-1", "TROUGH", 8, 1, MACHINE_DRIVER_COIL},
     {"2", "8-DR-4", "AUTO PLUNGER", 8, 4, MACHINE_DRIVER_COIL},
     {"3", "8-DR-5", "LEFT FLIPPER", 8, 5, MACHINE_DRIVER_COIL},
@@ -131,7 +131,7 @@ static const machine_driver_t foo_fighters_le_1_05_0_drivers[] = {
 /* Output identity is the wire address. The speaker and cabinet effect
  * banks reuse some service numbers. Slot 12 drives two RGB pixels. */
 
-static const machine_lamp_t foo_fighters_le_1_05_0_lamps[] = {
+const machine_lamp_t foo_fighters_le_1_05_0_lamps[] = {
     {"", "0-LP-0", "BACKBOX GI", 0, 0, MACHINE_LAMP_GI},
     {"2", "1-LP-2", "START BUTTON", 1, 2, MACHINE_LAMP_FEATURE},
     {"3", "1-LP-3", "TOURNAMENT START", 1, 3, MACHINE_LAMP_FEATURE},
@@ -897,7 +897,7 @@ static const machine_radium_text_profile_t foo_fighters_le_1_05_0_radium_text = 
  * Both use 520-8511-XX ws2812node. Groups 7/8 are the playfield boards.
  * Slots 8 and 9 reach LP79 and LP95, so both use the 96-channel LPC1313.
  * The game has no slot 10. */
-static const machine_nodebus_slot_t foo_fighters_le_1_05_0_nodebus_slots[] = {
+const machine_nodebus_slot_t foo_fighters_le_1_05_0_nodebus_slots[] = {
     {0, 0x00140040u, NODEBUS_SLOT_ROLE_CPU_BRIDGE},
     {1, 0x042D502Bu, NODEBUS_SLOT_ROLE_PINNODE},
     {2, 0x2C40102Bu, NODEBUS_SLOT_ROLE_WS2812NODE},
@@ -910,7 +910,7 @@ static const machine_nodebus_slot_t foo_fighters_le_1_05_0_nodebus_slots[] = {
 /* Slot 12 is the coil4node (head servo, home switches, glasses and
  * mouth). Slot 13 is its WS2812 companion. Slot 14 is a separate generic
  * accessory with no lamp records in this game. */
-static const machine_nodebus_optional_slot_t foo_fighters_le_1_05_0_optional_slots[] = {
+const machine_nodebus_optional_slot_t foo_fighters_le_1_05_0_optional_slots[] = {
     {
         .slot = {12, 0x042D502Bu, NODEBUS_SLOT_ROLE_PINNODE},
         .package_id = "foo_fighters_topper",

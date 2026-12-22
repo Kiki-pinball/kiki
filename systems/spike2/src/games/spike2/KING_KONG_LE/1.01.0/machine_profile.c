@@ -3,7 +3,7 @@
 /* ARM32 ET_EXEC. The device master at 0x87b31c indexes descriptors at
  * 0x874eec. The 16 QR status bits precede the physical switches and take
  * runtime IDs 1..16. Device-test switch callouts start at 0x87a2d8. */
-static const machine_switch_t king_kong_le_1_01_0_switches[] = {
+const machine_switch_t king_kong_le_1_01_0_switches[] = {
     {"C1", "0-SW-0", "DIP 1", 0, 0, 17},
     {"C2", "0-SW-1", "DIP 2", 0, 1, 18},
     {"C3", "0-SW-2", "DIP 3", 0, 2, 19},
@@ -96,7 +96,7 @@ static const machine_switch_t king_kong_le_1_01_0_switches[] = {
 
 /* Driver callouts at 0x875884. Group 9 names the playfield Kong servos
  * on slot 10. Group 11 belongs to the separate topper mechanism. */
-static const machine_driver_t king_kong_le_1_01_0_drivers[] = {
+const machine_driver_t king_kong_le_1_01_0_drivers[] = {
     {"7", "1-DR-0", "Shaker Motor", 1, 0, MACHINE_DRIVER_MOTOR},
     {"33", "1-DR-2", "Coin Meter", 1, 2, MACHINE_DRIVER_DIGITAL},
     {"34", "1-DR-3", "Ticket Meter", 1, 3, MACHINE_DRIVER_DIGITAL},
@@ -129,7 +129,7 @@ static const machine_driver_t king_kong_le_1_01_0_drivers[] = {
  * maps 23 GRB pixels to slot 7, channels 0..68. The QR backlight belongs
  * to the reader. Optional topper descriptors 12/13/14 and the 228 marquee
  * channels on 12 have no package in this profile. */
-static const machine_lamp_t king_kong_le_1_01_0_lamps[] = {
+const machine_lamp_t king_kong_le_1_01_0_lamps[] = {
     {"", "0-LP-0", "BACKBOX GI", 0, 0, MACHINE_LAMP_GI},
     {"1", "1-LP-0", "Coin Enable", 1, 0, MACHINE_LAMP_DIGITAL},
     {"150", "1-LP-1", "Coin Door GI", 1, 1, MACHINE_LAMP_GI},
@@ -652,7 +652,7 @@ static const machine_frame_timer_profile_t king_kong_le_1_01_0_frame_timer = {
 /* Board family registry at 0x8750cc. The cabinet uses LPC1112/101.
  * The two 520-7017 boards need channels beyond 63 and use LPC1313.
  * The Kong SPI board (kind 19) selects pinnode on the servo interface. */
-static const machine_nodebus_slot_t king_kong_le_1_01_0_nodebus_slots[] = {
+const machine_nodebus_slot_t king_kong_le_1_01_0_nodebus_slots[] = {
     {0,  0x00140040u, NODEBUS_SLOT_ROLE_CPU_BRIDGE},
     {1,  0x042d502bu, NODEBUS_SLOT_ROLE_PINNODE},
     {2,  0x2c40102bu, NODEBUS_SLOT_ROLE_WS2812NODE},

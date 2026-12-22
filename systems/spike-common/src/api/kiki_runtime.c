@@ -3096,6 +3096,17 @@ int32_t KIKI_CALL kiki_runtime_load(kiki_runtime_t *runtime)
 		            runtime->profile_id[0]
 		            ? "the requested machine profile id is not a known Spike game"
 		            : "no compatible profiled Spike game matches the executable path");
+	/* Cabinet inventory is useful to hosts before executable bindings exist.
+	 * Report that condition before reading the image or creating a CPU. */
+	if (!(runtime->flags & KIKI_RUNTIME_FLAG_PROFILE_FREE) &&
+	    !runtime->profile->patches) {
+		char message[sizeof(runtime->error)];
+		snprintf(message, sizeof(message),
+		         "%s is catalog-only. Cabinet inventory is available, but "
+		         "executable runtime bindings are incomplete. This version cannot be launched.",
+		         runtime->profile->profile_id);
+		return kiki_internal_fail(runtime, KIKI_STATUS_UNSUPPORTED_GUEST, message);
+	}
 	if ((runtime->flags & KIKI_RUNTIME_FLAG_FACTORY_CONFIG_INVALID) != 0 &&
 	    !runtime_is_supported_platform(runtime))
 		return kiki_internal_fail(

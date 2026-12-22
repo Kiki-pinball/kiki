@@ -5,7 +5,7 @@
  * at 0x3bd4dd8, 0x3bd238c and 0x3bd274c. Switch IDs include the first
  * sixteen QR status bits, which are internal to the reader. */
 
-static const machine_switch_t foo_fighters_pro_1_05_0_switches[] = {
+const machine_switch_t foo_fighters_pro_1_05_0_switches[] = {
     {"C1", "0-SW-0", "DIP 1", 0, 0, 17},
     {"C2", "0-SW-1", "DIP 2", 0, 1, 18},
     {"C3", "0-SW-2", "DIP 3", 0, 2, 19},
@@ -90,7 +90,7 @@ static const machine_switch_t foo_fighters_pro_1_05_0_switches[] = {
 
 /* Stern 500-55U5-01, p. 12 lists the 16 standard outputs. The head servo
  * is on the optional board. */
-static const machine_driver_t foo_fighters_pro_1_05_0_drivers[] = {
+const machine_driver_t foo_fighters_pro_1_05_0_drivers[] = {
     {"7", "1-DR-0", "SHAKER MOTOR", 1, 0, MACHINE_DRIVER_MOTOR},
     {"33", "1-DR-2", "COIN METER", 1, 2, MACHINE_DRIVER_DIGITAL},
     {"34", "1-DR-3", "TICKET METER", 1, 3, MACHINE_DRIVER_DIGITAL},
@@ -113,7 +113,7 @@ static const machine_driver_t foo_fighters_pro_1_05_0_drivers[] = {
 /* Slot 7 is the speaker strip, 23 GRB pixels on channels 0-68.
  * The topper has two RGB pixels on slot 12 (1-6) and 62 GRB pixels
  * on slot 13 (0-185). The Pro master has no cabinet strip channels. */
-static const machine_lamp_t foo_fighters_pro_1_05_0_lamps[] = {
+const machine_lamp_t foo_fighters_pro_1_05_0_lamps[] = {
     {"", "0-LP-0", "BACKBOX GI", 0, 0, MACHINE_LAMP_GI},
     {"1", "1-LP-0", "COIN ENABLE", 1, 0, MACHINE_LAMP_DIGITAL},
     {"210", "1-LP-1", "COIN DOOR GI", 1, 1, MACHINE_LAMP_GI},
@@ -525,7 +525,7 @@ static const machine_lamp_t foo_fighters_pro_1_05_0_lamps[] = {
     {"586", "13-LP-185", "TOPPER UFO-LEFT-B-B", 13, 185, MACHINE_LAMP_RGB_B},
 };
 
-static const char *const foo_fighters_pro_1_05_0_rest_closed[] = {"C24", NULL};
+const char *const foo_fighters_pro_1_05_0_rest_closed[] = {"C24", NULL};
 
 static const machine_switch_anchors_t foo_fighters_pro_1_05_0_switch_anchors = {
     .switch_array_ptr_va = 0x3c07d74ULL,
@@ -565,7 +565,7 @@ static const machine_radium_text_profile_t foo_fighters_pro_1_05_0_radium_text =
 /* Nodes 8 and 9 use channels through 79 and 71 respectively. Both
  * require the 96-channel pin application. Generic descriptors 2 and 14
  * have no outputs in this edition. */
-static const machine_nodebus_slot_t foo_fighters_pro_1_05_0_nodebus_slots[] = {
+const machine_nodebus_slot_t foo_fighters_pro_1_05_0_nodebus_slots[] = {
     {0, 0x00140040u, NODEBUS_SLOT_ROLE_CPU_BRIDGE},
     {1, 0x042D502Bu, NODEBUS_SLOT_ROLE_PINNODE},
     {4, 0x00140040u, NODEBUS_SLOT_ROLE_QR_READER},
@@ -575,7 +575,7 @@ static const machine_nodebus_slot_t foo_fighters_pro_1_05_0_nodebus_slots[] = {
 };
 
 /* The optional topper uses a coil4node and a WS2812 companion. */
-static const machine_nodebus_optional_slot_t foo_fighters_pro_1_05_0_optional_slots[] = {
+const machine_nodebus_optional_slot_t foo_fighters_pro_1_05_0_optional_slots[] = {
     {
         .slot = {12, 0x042D502Bu, NODEBUS_SLOT_ROLE_PINNODE},
         .package_id = "foo_fighters_topper",

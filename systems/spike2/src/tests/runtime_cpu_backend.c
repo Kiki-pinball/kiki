@@ -400,6 +400,51 @@ int main(int argc, char **argv)
 		kiki_runtime_destroy(other);
 		if (cases[model].extra_checks)
 			CHECK(cases[model].extra_checks(argv[1], game, root, model) == 0);
+		/* A registered cabinet inventory must not enable an unverified image
+		 * or create a save directory when its launch profile is absent. */
+		if (cases[model].platform == KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF) {
+			static const char *const catalog_only[] = {
+				"FOO_FIGHTERS_LE/1.06.0", "FOO_FIGHTERS_PRO/1.06.0",
+				"KING_KONG_LE/1.03.0", "KING_KONG_PRO/1.03.0",
+			};
+			static const unsigned counts[][4] = {
+				{89, 22, 721, 7}, {80, 17, 409, 6},
+				{88, 25, 496, 8}, {86, 18, 496, 7},
+			};
+			char state[PATH_CAPACITY];
+			CHECK(path_join(state, argv[1], "state-catalog-only") == 0);
+			for (size_t i = 0; i < sizeof(catalog_only) / sizeof(catalog_only[0]); i++) {
+				unsigned matches = 0;
+				for (size_t j = 0; j < kiki_machine_profile_count(); j++) {
+					kiki_machine_profile_info_t info = {0};
+					info.struct_size = sizeof(info);
+					CHECK(kiki_machine_profile_get_info(j, &info) == KIKI_STATUS_OK);
+					if (strcmp(info.profile_id_utf8, catalog_only[i])) continue;
+					matches++;
+					CHECK(info.switch_count == counts[i][0]);
+					CHECK(info.driver_count == counts[i][1]);
+					CHECK(info.lamp_count == counts[i][2]);
+					CHECK(info.node_count == counts[i][3]);
+				}
+				CHECK(matches == 1);
+				kiki_runtime_config_t cfg = runtime_config(game, root, state, model);
+				cfg.profile_id_utf8 = catalog_only[i];
+				kiki_runtime_t *rt = NULL;
+				CHECK(kiki_spike_create(&cfg, &rt) == KIKI_STATUS_OK && rt);
+				/* Corrupt the pinned synthetic image after discovery. Catalog
+				 * readiness must be diagnosed before the ELF loader runs. */
+				CHECK(invalidate_load_segment(game, model) == 0);
+				CHECK(kiki_runtime_load(rt) == KIKI_STATUS_UNSUPPORTED_GUEST);
+				CHECK(kiki_runtime_state(rt) == KIKI_RUNTIME_FAILED);
+				CHECK(strstr(kiki_runtime_last_error(rt), catalog_only[i]));
+				CHECK(strstr(kiki_runtime_last_error(rt), "catalog-only"));
+				CHECK(strstr(kiki_runtime_last_error(rt), "runtime bindings are incomplete"));
+				kiki_runtime_destroy(rt);
+				CHECK(write_image(game, model) == 0);
+				kiki_path_metadata_t metadata;
+				CHECK(kiki_path_stat(state, &metadata) != 0);
+			}
+		}
 		/* Neither a valid image nor a known profile permits profile-free mode. */
 		kiki_runtime_config_t absent = runtime_config(game, root, selection_state, model);
 		absent.flags = KIKI_RUNTIME_FLAG_PROFILE_FREE;
