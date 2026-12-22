@@ -35,7 +35,7 @@ import time
 from zipfile import ZipFile
 
 import authenticode
-from candidate import check_candidate, digest, package_name
+from candidate import check_candidate, digest, host_abi, package_name
 from desktop import APP, LITE_APP, asset_names
 import release_lock
 import lite_assets
@@ -129,15 +129,6 @@ def write_output(name, value):
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             print(f"{name}={value}", file=out)
-
-
-def host_abi(root=HOME):
-    """The host ABI the public SDK generator emits, for the standalone signer build."""
-    source = (root / "runtime/src/host_api/generate_catalog.py").read_text(encoding="utf-8")
-    values = re.findall(r'"ABI":\s*([1-9][0-9]*)\b', source)
-    if len(values) != 1:
-        raise ValueError("Expected one host ABI in generate_catalog.py")
-    return int(values[0])
 
 
 def load_signer(folder, expected):

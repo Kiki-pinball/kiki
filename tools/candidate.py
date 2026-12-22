@@ -46,6 +46,15 @@ NOTICES = {
 LEGACY_GCC = {"GCC-RUNTIME-README.txt", "GCC-COPYING.LIB.txt"}
 
 
+def host_abi(root=release_lock.HOME):
+    """Read the host ABI emitted by the public SDK generator."""
+    source = (root / "runtime/src/host_api/generate_catalog.py").read_text(encoding="utf-8")
+    values = re.findall(r'"ABI":\s*([1-9][0-9]*)\b', source)
+    if len(values) != 1:
+        raise ValueError("Expected one host ABI in generate_catalog.py")
+    return int(values[0])
+
+
 def source_note(record):
     return f"repository=https://github.com/Kiki-pinball/kiki.git\ncommit={record['runtime_revision']}\n"
 
@@ -86,7 +95,7 @@ def check_package(path, record):
             raise ValueError("Unexpected host version")
         meta = json.loads(z.read("kiki/runtime-source.json"))
         runtime = TARGETS["runtime"]
-        if (meta.get("local_preview") or meta["runtime_abi"] != 3
+        if (meta.get("local_preview") or meta["runtime_abi"] != record["abi"]
                 or z.read("kiki/KIKI_CHANNEL").strip() != b"public"
                 or meta.get("channel") != "public" or meta.get("systems") != ["spike2"]
                 or meta.get("build_id") != record.get("build_id")
@@ -132,7 +141,7 @@ def check_candidate(folder, run, home, legacy=False, *, signed_hashes=None, inve
     for field in (*repositories(record), "runtime_revision"):
         if not re.fullmatch("[0-9a-f]{40}", record[field]):
             raise ValueError(f"Invalid {field} revision")
-    if record["home"] != home or record["run"] != run or record["abi"] != 3:
+    if record["home"] != home or record["run"] != run or record["abi"] != host_abi():
         raise ValueError("Candidate provenance mismatch")
     if "runtime_run" in record and not re.fullmatch(r"[1-9][0-9]*", record["runtime_run"]):
         raise ValueError("Invalid runtime run")

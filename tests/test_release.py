@@ -163,7 +163,7 @@ class CandidateTests(unittest.TestCase):
         self.metadata = {"sources": {"kiki": self.runtime},
                          "plugin_revision": self.context["PLUGIN"], "frontends": "A32",
                          "dynarmic_revision": sources.DYNARMIC_PIN,
-                         "runtime_abi": 3, "channel": self.channel, "systems": ["spike2"],
+                         "runtime_abi": candidate.host_abi(), "channel": self.channel, "systems": ["spike2"],
                          "build_id": self.build_id, "kiki_revision": self.runtime,
                          "unstripped_sha256": sha(b"linked runtime"),
                          "header_sha256": sha(self.header)}
@@ -1117,7 +1117,7 @@ class PromotionTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
-        self.record = {"kind": "vpx", "plugin_version": "1.0.0", "abi": 3, "ffmpeg": {"version": "8.1.1"},
+        self.record = {"kind": "vpx", "plugin_version": "1.0.0", "abi": candidate.host_abi(), "ffmpeg": {"version": "8.1.1"},
                        **{key: str(i) * 40 for i, key in enumerate(sources.REPOS)}}
 
     def test_vpx_only_records_stay_releasable_parts(self):
