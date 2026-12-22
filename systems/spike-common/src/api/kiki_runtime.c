@@ -3096,9 +3096,10 @@ int32_t KIKI_CALL kiki_runtime_load(kiki_runtime_t *runtime)
 		            runtime->profile_id[0]
 		            ? "the requested machine profile id is not a known Spike game"
 		            : "no compatible profiled Spike game matches the executable path");
-	/* Cabinet inventory is useful to hosts before executable bindings exist.
+	/* SPIKE 2 uses patches for executable bindings. SPIKE 3 binds separately.
 	 * Report that condition before reading the image or creating a CPU. */
-	if (!(runtime->flags & KIKI_RUNTIME_FLAG_PROFILE_FREE) &&
+	if (runtime->platform == KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF &&
+	    !(runtime->flags & KIKI_RUNTIME_FLAG_PROFILE_FREE) &&
 	    !runtime->profile->patches) {
 		char message[sizeof(runtime->error)];
 		snprintf(message, sizeof(message),
