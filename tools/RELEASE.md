@@ -530,6 +530,10 @@ archives are available to signed-in GitHub users from the run for 14 days.
 They carry the locked Gadget version and are separate from published releases.
 Check each archive's BUILD.txt against the tested revisions before sharing it.
 This workflow leaves tags, release switches and the update feed untouched.
+During a release, both Mac jobs can request a runner as soon as the tag
+passes verification. Each architecture runs one Public release job at a
+time. Linux still follows the Windows candidate. The Windows job summary
+reports compiler cache statistics since this job restored the cache.
 The release workflow waits for all enabled targets before publishing the
 Windows and enabled Linux and macOS downloads together. A failed enabled job blocks publication.
 Both workflows use `tools/build_lite_kit.sh`. Each job

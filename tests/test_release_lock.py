@@ -197,6 +197,17 @@ class ReleaseLockTests(unittest.TestCase):
             self.assertIn("path: current/kiki-vpx-plugin", workflow)
         self.assertNotIn("native_release.py", release)
 
+    def test_mac_jobs_can_queue_immediately_after_tag_verification(self):
+        workflow = (HOME / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        publish = workflow.split("\n  publish:\n")[1]
+        for job, arch in (("lite_apple", "arm64"), ("lite_intel", "x64")):
+            mac = workflow.split(f"\n  {job}:\n")[1].split("\n\n")[0]
+            self.assertIn("    needs: gate\n", mac)
+            self.assertIn(f"if: needs.gate.result == 'success' && vars.KIKI_LITE_MACOS_{arch.upper()} == 'true'", mac)
+            self.assertIn(f"group: kiki-public-macos-{arch}\n      cancel-in-progress: false\n      queue: max", mac)
+            self.assertIn(f"needs.{job}.result == 'success'", publish)
+            self.assertIn(f"needs.{job}.outputs.sha256", publish)
+
     def test_checked_in_lock_names_both_hosts(self):
         lock = release_lock.load()
         self.assertEqual(set(lock["repositories"]), {"kiki-vpx-plugin", "kiki-gadget"})
@@ -432,6 +443,10 @@ class ReleaseLockTests(unittest.TestCase):
                       steps["Test both editions outside the MSYS shell and verify the candidate"])
         # A run without an FFmpeg folder in the compiler cache still decides whether to save it.
         stats = steps["Show what the compiler cache answered"]
+        self.assertLess(build.index("key: compiler-cache-candidate-"), build.index("ccache --zero-stats"))
+        self.assertLess(build.index("ccache --zero-stats"), build.index("bash build.sh"))
+        self.assertIn('tee -a "$GITHUB_STEP_SUMMARY"', stats)
+        self.assertIn('ccache --show-stats', stats)
         self.assertIn('if [[ -d "$ffmpeg" ]]; then', stats)
         self.assertIn("-print -quit", stats)
         self.assertNotIn("| head", stats)

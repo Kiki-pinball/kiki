@@ -195,10 +195,12 @@ jobs:
           retention-days: 14
 
   lite_intel:
-    needs: [gate, candidate, lite_linux]
-    if: >-
-      ${{ !cancelled() && needs.gate.result == 'success' && needs.candidate.result == 'success' &&
-          needs.lite_linux.result != 'failure' && vars.KIKI_LITE_MACOS_X64 == 'true' }}
+    needs: gate
+    if: needs.gate.result == 'success' && vars.KIKI_LITE_MACOS_X64 == 'true'
+    concurrency:
+      group: kiki-public-macos-x64
+      cancel-in-progress: false
+      queue: max
     runs-on: macos-15-intel
     timeout-minutes: 120
     permissions:
@@ -214,10 +216,12 @@ jobs:
     steps: *native_lite_steps
 
   lite_apple:
-    needs: [gate, candidate, lite_linux, lite_intel]
-    if: >-
-      ${{ !cancelled() && needs.gate.result == 'success' && needs.candidate.result == 'success' &&
-          needs.lite_linux.result != 'failure' && needs.lite_intel.result != 'failure' && vars.KIKI_LITE_MACOS_ARM64 == 'true' }}
+    needs: gate
+    if: needs.gate.result == 'success' && vars.KIKI_LITE_MACOS_ARM64 == 'true'
+    concurrency:
+      group: kiki-public-macos-arm64
+      cancel-in-progress: false
+      queue: max
     runs-on: macos-15
     timeout-minutes: 120
     permissions:

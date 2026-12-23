@@ -201,8 +201,8 @@ jobs:
           key=$(python -B tools/runtime_revision.py --key --machine "$temp/runtime-machine.txt")
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "Runtime SDK $key" >> "$GITHUB_STEP_SUMMARY"
-          # What the compiler cache holds now, to save it only when this run adds to it.
-          ccache --print-stats | awk -F'\t' '$1 == "cache_miss" { print $2 }' > "$temp/ccache-misses"
+          # Reset counters only. Retain the cached objects restored from previous jobs.
+          ccache --zero-stats
           touch "$temp/ccache-restored"
       # Exactly this key or nothing, and nothing when the run is started with rebuild. A hit
       # is the SDK and runtime build tree that an earlier run on main built and tested from
@@ -354,21 +354,26 @@ jobs:
         if: ${{ !cancelled() }}
         shell: msys2 {0}
         run: |
-          ccache --show-stats
+          set -euo pipefail
           # Saved only when this run added to it: a compile it could not answer, or a kept
           # FFmpeg configuration, installation or assembled object.
           temp=$(cygpath -u "$RUNNER_TEMP")
           # A run that stopped before it counted has nothing to compare with.
           [[ -f "$temp/ccache-restored" ]] || exit 0
-          before=$(cat "$temp/ccache-misses")
-          after=$(ccache --print-stats | awk -F'\t' '$1 == "cache_miss" { print $2 }')
+          {
+            echo '### Compiler cache for this job'
+            echo '```'
+            ccache --show-stats
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          misses=$(ccache --print-stats | awk -F'\t' '$1 == "cache_miss" { print $2 }')
           # A run that took the runtime SDK from the cache may have no FFmpeg folder at all.
           kept=
           ffmpeg="$(cygpath -u "$CCACHE_DIR")/kiki-ffmpeg"
           if [[ -d "$ffmpeg" ]]; then
             kept=$(find "$ffmpeg" -type f -newer "$temp/ccache-restored" -print -quit)
           fi
-          if [[ "${after:-0}" != "${before:-0}" || -n "$kept" ]]; then
+          if [[ "${misses:-0}" != 0 || -n "$kept" ]]; then
             echo "save=true" >> "$GITHUB_OUTPUT"
           else
             echo "Nothing was compiled; the compiler cache is not saved."
