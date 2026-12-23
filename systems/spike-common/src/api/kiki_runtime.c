@@ -3096,8 +3096,8 @@ int32_t KIKI_CALL kiki_runtime_load(kiki_runtime_t *runtime)
 		            runtime->profile_id[0]
 		            ? "the requested machine profile id is not a known Spike game"
 		            : "no compatible profiled Spike game matches the executable path");
-	/* SPIKE 2 uses patches for executable bindings. SPIKE 3 binds separately.
-	 * Report that condition before reading the image or creating a CPU. */
+	/* SPIKE 2 needs patches for executable bindings. Reject catalog-only
+	 * profiles before reading the image or creating a CPU. */
 	if (runtime->platform == KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF &&
 	    !(runtime->flags & KIKI_RUNTIME_FLAG_PROFILE_FREE) &&
 	    !runtime->profile->patches) {
