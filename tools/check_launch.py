@@ -202,22 +202,29 @@ def check_gadget_resources(gadget):
             return ["Unexpected Gadget badge inventory"]
         # Playfield layouts ship per machine; their folders and ids are the reviewed set.
         playfields = resources / "playfield_defaults"
-        if playfields.is_dir():
-            folders = {p.name for p in playfields.iterdir() if p.is_dir()}
-            # D&D ships only its reviewed topper layout. The photos stay external.
-            topper = playfields / "DUNGEONS_AND_DRAGONS_LE"
-            layout = topper / "topper-presentation/topper-layout.json"
-            if topper.name in folders:
-                if (topper.is_symlink() or layout.parent.is_symlink()
-                        or set(topper.iterdir()) != {layout.parent} or set(layout.parent.iterdir()) != {layout}
-                        or layout.is_symlink() or not layout.is_file()
-                        or hashlib.sha256(layout.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-                        != DND_TOPPER_SHA256):
-                    return ["Unexpected D&D topper resources"]
-                folders.remove(topper.name)
-            ids = {json.loads((playfields / name / "source.json").read_bytes()).get("game_id") for name in folders}
-            if folders != PLAYFIELD_GAMES or ids != PLAYFIELD_GAMES:
-                return ["Unexpected Gadget playfield layouts"]
+        if playfields.is_symlink() or not playfields.is_dir():
+            return ["Missing Gadget playfield defaults"]
+        if any(p.is_symlink() or (not p.is_dir() and p.name != "README.md") for p in playfields.iterdir()):
+            return ["Unexpected file in Gadget playfield defaults"]
+        folders = {p.name for p in playfields.iterdir() if p.is_dir()}
+        if folders != PLAYFIELD_GAMES:
+            return ["Unexpected Gadget playfield layouts"]
+        # Only position data and drawing recipes ship. D&D also has a reviewed topper layout.
+        topper = playfields / "DUNGEONS_AND_DRAGONS_LE"
+        layout = topper / "topper-presentation/topper-layout.json"
+        for name in sorted(folders):
+            folder = playfields / name
+            files = {folder / f"{key}.json" for key in ("source", "layout", "inventory")}
+            expected = files | {layout.parent} if folder == topper else files
+            if (folder.is_symlink() or set(folder.iterdir()) != expected
+                    or any(p.is_symlink() or not p.is_file() for p in files)
+                    or json.loads((folder / "source.json").read_bytes()).get("game_id") != name):
+                return [f"Unexpected Gadget playfield resources for {name}"]
+        if (layout.parent.is_symlink() or set(layout.parent.iterdir()) != {layout}
+                or layout.is_symlink() or not layout.is_file()
+                or hashlib.sha256(layout.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+                != DND_TOPPER_SHA256):
+            return ["Unexpected D&D topper resources"]
     except (OSError, KeyError, TypeError, ValueError):
         return ["Missing or invalid Gadget offline resources"]
     return []
