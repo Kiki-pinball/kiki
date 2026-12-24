@@ -2395,11 +2395,8 @@ static void thread_end_explicit_wait(arm32_linux_thread_t *thread)
 	host_mutex_unlock(&impl->state_lock);
 }
 
-/* UART input and timer-signal returns release the serial guest lock while
- * they wait. Reacquire them as BQL waiters so a tight sibling cannot
- * immediately retake Windows' non-fair CRITICAL_SECTION. Other blocking paths
- * retain their established acquisition order until this narrow policy has
- * separate live evidence. */
+/* Reacquire as a BQL waiter so a tight sibling cannot immediately retake
+ * Windows' non-fair CRITICAL_SECTION after a blocking host operation. */
 static void reacquire_guest_execution_after_explicit_wait(
 	arm32_linux_impl_t *impl, arm32_linux_thread_t *thread,
 	kiki_cpu_t *saved_cpu)
@@ -4562,8 +4559,46 @@ static int32_t log_open_failure(
 	return result;
 }
 
+typedef struct {
+	uint64_t image_start, lookup_done, open_done;
+} image_open_times_t;
+
+/* The caller has resolved the mutable overlay under the BQL. Only immutable
+ * roots and this worker's buffers are used while other guests can run. */
+static FILE *open_game_image(arm32_linux_impl_t *impl, const char *resolved,
+	char *host, size_t capacity, host_metadata_t *metadata,
+	enum host_fs_origin *origin, kiki_host_fs_extent_t *extent,
+	image_open_times_t *times)
+{
+	arm32_linux_thread_t *thread = impl->dispatch_thread;
+	kiki_cpu_t *cpu = impl->dispatch_cpu;
+	uint64_t wait = boot_profile_wait_enter(impl, 0, 1);
+	thread_begin_explicit_wait(thread, ARM32_LINUX_THREAD_WAIT_POLL);
+	host_mutex_unlock(&impl->bql);
+
+	times->image_start = host_now_ms();
+	const char *relative = guest_vfs_resolve_image(
+		&impl->vfs, resolved, host, capacity, metadata, origin);
+	times->lookup_done = host_now_ms();
+	FILE *file = NULL;
+	if (relative && !metadata->is_directory) {
+		const kiki_host_fs_root_t *root = *origin == HOST_FS_GAME
+			? &impl->vfs.game_fs : &impl->vfs.sysroot_fs;
+		file = kiki_host_fs_open_extent(root, relative, 1, "rb", extent);
+	}
+	int saved = errno;
+	times->open_done = host_now_ms();
+
+	boot_profile_wait_exit(impl, thread, ARM32_BOOT_WAIT_IO_INDEF,
+		thread->current_pc, wait, 0, 1, 1);
+	reacquire_guest_execution_after_explicit_wait(impl, thread, cpu);
+	errno = saved;
+	return file;
+}
+
 static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
-	const char *guest, uint32_t flags, uint32_t requested_mode)
+	const char *guest, uint32_t flags, uint32_t requested_mode,
+	image_open_times_t *times)
 {
 	char host[ARM32_LINUX_PATH_MAX];
 	host_metadata_t metadata;
@@ -4694,6 +4729,9 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 	uint64_t bp_resolve_start = bp_open_start ? monotonic_nanoseconds() : 0u;
 	int exists;
 	enum host_fs_origin origin = HOST_FS_NONE;
+	kiki_host_fs_extent_t extent = {0};
+	FILE *file = NULL;
+	int image_read = 0;
 	if (writable) {
 		exists = resolve_existing(
 			impl, guest, host, sizeof(host), &metadata, &origin) == 0;
@@ -4707,6 +4745,28 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 				return linux_host_error();
 		}
 		origin = HOST_FS_STATE;
+	} else if (impl->dispatch_thread && !(flags & ARM32_O_DIRECTORY) &&
+	           impl->vfs.game_fs.initialized &&
+	           guest_vfs_path_has_prefix_component(guest, impl->vfs.game_guest_root)) {
+		char resolved[GUEST_VFS_PATH_MAX];
+		int overlay = guest_vfs_resolve_overlay(
+			&impl->vfs, guest, host, sizeof(host), &metadata, &origin, resolved);
+		exists = overlay == 0;
+		if (overlay > 0) {
+			image_read = 1;
+			file = open_game_image(impl, resolved, host, sizeof(host),
+				&metadata, &origin, &extent, times);
+			exists = origin != HOST_FS_NONE;
+			/* The earlier free slot was never reserved. A sibling may
+			 * have taken it while this worker was in the host filesystem. */
+			if (exists && impl->fds[fd].type != FD_UNUSED) {
+				fd = allocate_fd(impl);
+				if (fd < 0) {
+					if (file) fclose(file);
+					return -L_EMFILE;
+				}
+			}
+		}
 	} else {
 		exists = resolve_existing(
 			impl, guest, host, sizeof(host), &metadata, &origin) == 0;
@@ -4818,12 +4878,11 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 	    guest_vfs_prepare_new_mutable_path(
 	        &impl->vfs, guest, 0) != 0)
 		return linux_host_error();
-	kiki_host_fs_extent_t extent;
-	memset(&extent, 0, sizeof(extent));
-	FILE *file = writable
-		? kiki_host_fs_open(
-			&impl->vfs.state_fs, mutable_relative, 0, mode)
-		: open_existing(impl, guest, origin, mode, &extent);
+	if (!image_read)
+		file = writable
+			? kiki_host_fs_open(
+				&impl->vfs.state_fs, mutable_relative, 0, mode)
+			: open_existing(impl, guest, origin, mode, &extent);
 	if (!file && !exists && (flags & 02000u))
 		file = kiki_host_fs_open(
 			&impl->vfs.state_fs, mutable_relative, 0,
@@ -4893,18 +4952,26 @@ static int32_t sys_open(arm32_linux_impl_t *impl, uint32_t path_address,
 	if (normalize_guest_path(impl, raw, guest, sizeof(guest)) != 0)
 		return -L_ENAMETOOLONG;
 
-	/* An open can hold up every guest thread, even when it succeeds.
-	 * Keep ordinary opens silent and only record the guest-side name. */
+	/* Keep ordinary opens silent and only record the guest-side name. */
+	image_open_times_t times = {0};
 	const uint64_t started = host_now_ms();
-	int32_t result = open_guest_path(impl, raw, guest, flags, requested_mode);
-	const uint64_t elapsed = host_now_ms() - started;
+	int32_t result = open_guest_path(impl, raw, guest, flags, requested_mode, &times);
+	const uint64_t finished = host_now_ms();
+	const uint64_t elapsed = finished - started;
 	if (elapsed >= 250) {
 		int saved = errno;
 		for (char *p = guest; *p; ++p)
 			if ((unsigned char)*p < 0x20) *p = '?';
 		(void)kiki_run_log_printf("runtime.log",
-			"[arm32-open] slow elapsed_ms=%llu result=%d flags=0x%x guest=[%s]\n",
-			(unsigned long long)elapsed, result, flags, guest);
+			"[arm32-open] slow elapsed_ms=%llu result=%d flags=0x%x guest=[%s] "
+			"tid=%u unlocked=%d before_ms=%llu lookup_ms=%llu open_ms=%llu finish_ms=%llu\n",
+			(unsigned long long)elapsed, result, flags, guest,
+			impl->dispatch_thread ? impl->dispatch_thread->tid : 0u,
+			times.image_start != 0,
+			(unsigned long long)(times.image_start ? times.image_start - started : elapsed),
+			(unsigned long long)(times.lookup_done - times.image_start),
+			(unsigned long long)(times.open_done - times.lookup_done),
+			(unsigned long long)(times.open_done ? finished - times.open_done : 0));
 		errno = saved;
 	}
 	return result;

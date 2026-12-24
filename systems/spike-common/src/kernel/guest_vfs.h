@@ -182,6 +182,16 @@ int guest_vfs_move_link_metadata(
 int guest_vfs_resolve_existing(
 	const guest_vfs_t *vfs, const char *guest, char *host, size_t capacity,
 	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin);
+/* Resolve mutable state first. Return 0 for a state entry, -1 on failure,
+ * or 1 with a stable path for a separate read-only image lookup. */
+int guest_vfs_resolve_overlay(
+	const guest_vfs_t *vfs, const char *guest, char *host, size_t capacity,
+	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin,
+	char resolved[GUEST_VFS_PATH_MAX]);
+/* Returns the root-relative path within resolved (or "."), NULL on failure. */
+const char *guest_vfs_resolve_image(
+	const guest_vfs_t *vfs, const char *resolved, char *host, size_t capacity,
+	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin);
 int guest_vfs_resolve_nofollow(
 	const guest_vfs_t *vfs, const char *guest, char *host, size_t capacity,
 	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin);

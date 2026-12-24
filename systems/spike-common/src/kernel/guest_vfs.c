@@ -1284,6 +1284,20 @@ int guest_vfs_resolve_existing(
 	const guest_vfs_t *vfs, const char *guest, char *host, size_t capacity,
 	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin)
 {
+	char resolved[GUEST_VFS_PATH_MAX];
+	int result = guest_vfs_resolve_overlay(
+		vfs, guest, host, capacity, metadata, origin, resolved);
+	if (result <= 0)
+		return result;
+	return guest_vfs_resolve_image(
+		vfs, resolved, host, capacity, metadata, origin) ? 0 : -1;
+}
+
+int guest_vfs_resolve_overlay(
+	const guest_vfs_t *vfs, const char *guest, char *host, size_t capacity,
+	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin,
+	char resolved[GUEST_VFS_PATH_MAX])
+{
 	if (!vfs || vfs->transaction_blocked) {
 		errno = EIO;
 		if (origin) *origin = HOST_FS_NONE;
@@ -1299,13 +1313,12 @@ int guest_vfs_resolve_existing(
 	const guest_vfs_alias_t *alias = guest_vfs_alias_exact(vfs, guest);
 	if (alias)
 		guest = alias->target;
-	char followed[GUEST_VFS_PATH_MAX];
 	if (follow_proven_links(
-	        vfs, guest, 1, followed, sizeof(followed)) != 0) {
+	        vfs, guest, 1, resolved, GUEST_VFS_PATH_MAX) != 0) {
 		if (origin) *origin = HOST_FS_NONE;
 		return -1;
 	}
-	guest = followed;
+	guest = resolved;
 	char relative[GUEST_VFS_PATH_MAX];
 	if (vfs->state_fs.initialized &&
 	    guest_vfs_mutable_state_relative(guest, relative, sizeof(relative)) == 0 &&
@@ -1323,6 +1336,13 @@ int guest_vfs_resolve_existing(
 		if (whiteouted > 0) errno = ENOENT;
 		return -1;
 	}
+	return 1;
+}
+
+const char *guest_vfs_resolve_image(
+	const guest_vfs_t *vfs, const char *guest, char *host, size_t capacity,
+	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin)
+{
 	if (vfs->game_fs.initialized &&
 	    guest_vfs_path_has_prefix_component(guest, vfs->game_guest_root)) {
 		const char *game_relative = guest + strlen(vfs->game_guest_root);
@@ -1332,7 +1352,7 @@ int guest_vfs_resolve_existing(
 		    guest_vfs_join_host_path(vfs->game_root, game_relative, host, capacity) == 0) {
 			readonly_metadata(metadata);
 			if (origin) *origin = HOST_FS_GAME;
-			return 0;
+			return game_relative;
 		}
 	}
 	const char *sysroot_relative = guest[0] == '/' ? guest + 1 : guest;
@@ -1341,10 +1361,10 @@ int guest_vfs_resolve_existing(
 	    guest_vfs_join_host_path(vfs->sysroot, sysroot_relative, host, capacity) == 0) {
 		readonly_metadata(metadata);
 		if (origin) *origin = HOST_FS_SYSROOT;
-		return 0;
+		return sysroot_relative;
 	}
 	if (origin) *origin = HOST_FS_NONE;
-	return -1;
+	return NULL;
 }
 
 static void readonly_metadata(guest_vfs_metadata_t *metadata)
