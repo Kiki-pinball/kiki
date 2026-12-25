@@ -97,6 +97,7 @@ int32_t KIKI_HOST_CALL kiki_host_spike_reload(kiki_host_session *s) {
 }
 
 #include "tools.hpp"
+#include <cstddef>
 
 namespace {
 template<auto function, Lane lane> struct Call;
@@ -118,7 +119,10 @@ struct Call<fn, lane> {
 
 int32_t KIKI_HOST_CALL kiki_host_spike_tools(void *out, uint32_t bytes) {
     using kiki::spike::Tools;
-    if (!out || bytes != sizeof(Tools)) return KIKI_HOST_INCOMPATIBLE;
+    // The strip reader extends the table. Keep the original revision-1 prefix
+    // available to hosts compiled before it was added.
+    if (!out || (bytes != sizeof(Tools) && bytes != offsetof(Tools, readBridgeStrip)))
+        return KIKI_HOST_INCOMPATIBLE;
     static const Tools tools{
         sizeof(Tools), 1,
 #define QUERY(name, function, lane) &Call<function, lane>::run,
@@ -127,7 +131,8 @@ int32_t KIKI_HOST_CALL kiki_host_spike_tools(void *out, uint32_t bytes) {
 #undef STATIC_QUERY
 #undef QUERY
     };
-    std::memcpy(out, &tools, sizeof(tools));
+    std::memcpy(out, &tools, bytes);
+    std::memcpy(out, &bytes, sizeof(bytes));
     return KIKI_HOST_OK;
 }
 
