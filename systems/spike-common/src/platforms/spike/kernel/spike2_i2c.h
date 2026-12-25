@@ -78,9 +78,8 @@ typedef struct {
 	void *user;
 	spike2_i2c_persistence_load_fn load;
 	spike2_i2c_persistence_save_fn save;
-	/* Reference EEPROMs durably flush every changed write. Set only when the
-	 * callbacks own a real persistent state root; an in-memory/no-save model
-	 * retains dirty state without turning ordinary guest writes into errors. */
+	/* Hand each changed image to the persistence callback, which can
+	 * queue it for later writeback. Without a state root keep it dirty. */
 	int flush_on_write;
 } spike2_i2c_persistence_t;
 

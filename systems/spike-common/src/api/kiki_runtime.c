@@ -494,105 +494,212 @@ static int runtime_i2c_load(
 	return 0;
 }
 
+/* Stage complete images before publishing. Keep the primary in place even
+ * while replacing its one backup, so a failed save never removes it. */
+static int runtime_i2c_stage(
+	kiki_runtime_t *runtime, const char *path, const uint8_t *data, size_t size)
+{
+	FILE *file = kiki_host_fs_open(&runtime->state_fs, path, 0, "wb");
+	if (!file)
+		return -1;
+	int failed = fwrite(data, 1, size, file) != size ||
+		kiki_host_fs_stream_sync(file) != 0;
+	if (fclose(file) != 0)
+		failed = 1;
+	return failed ? -1 : 0;
+}
+
+static int runtime_i2c_backup(kiki_runtime_t *runtime, const char *path)
+{
+	FILE *file = kiki_host_fs_open(&runtime->state_fs, path, 0, "rb");
+	if (!file)
+		return errno == ENOENT ? 0 : -1;
+	uint8_t previous[SPIKE2_I2C_EEPROM_SIZE];
+	size_t count = fread(previous, 1, sizeof(previous), file);
+	int failed = ferror(file);
+	if (fclose(file) != 0 || failed)
+		return -1;
+
+	char backup[KIKI_PATH_CAPACITY + 4], temp[KIKI_PATH_CAPACITY + 8];
+	snprintf(backup, sizeof(backup), "%s.bak", path);
+	snprintf(temp, sizeof(temp), "%s.tmp", backup);
+	if (runtime_i2c_stage(runtime, temp, previous, count) == 0 &&
+	    kiki_host_fs_rename(&runtime->state_fs, temp, backup, 1) == 0)
+		return 0;
+	int saved_errno = errno;
+	(void)kiki_host_fs_unlink(&runtime->state_fs, temp);
+	errno = saved_errno;
+	return -1;
+}
+
 static int runtime_i2c_save(
 	void *user, uint8_t slave, const uint8_t *source, size_t length)
 {
 	kiki_runtime_t *runtime = (kiki_runtime_t *)user;
-	if (!source)
-		return -1;
 	char path[KIKI_PATH_CAPACITY];
-	if (runtime_i2c_state_file(runtime, slave, path, sizeof(path)) != 0) {
-		if (getenv("KIKI_LOG_NODEBUS"))
-			EEPROM_LOG(
-				stderr,
-				"[eeprom_%02x] flush FALLBACK: "
-				"runtime state path unavailable\n",
-				(unsigned)slave);
+	if (!source || runtime_i2c_state_file(runtime, slave, path, sizeof(path)) != 0)
 		return -1;
+	char temp[KIKI_PATH_CAPACITY + 4];
+	snprintf(temp, sizeof(temp), "%s.tmp", path);
+	int staged = runtime_i2c_stage(runtime, temp, source, length);
+	if (staged != 0 && errno == ENOENT) {
+		char directory[KIKI_PATH_CAPACITY];
+		snprintf(directory, sizeof(directory), "data/nv/%s/EEPROM",
+			runtime->profile->game_dir_name);
+		if (runtime_ensure_state_directory(runtime, directory) == 0)
+			staged = runtime_i2c_stage(runtime, temp, source, length);
 	}
-	char directory[KIKI_PATH_CAPACITY];
-	int written = snprintf(
-		directory, sizeof(directory), "data/nv/%s/EEPROM",
-		runtime->profile->game_dir_name);
-	if (written < 0 || (size_t)written >= sizeof(directory) ||
-	    runtime_ensure_state_directory(runtime, directory) != 0) {
-		if (getenv("KIKI_LOG_NODEBUS"))
-			EEPROM_LOG(
-				stderr,
-				"[eeprom_%02x] FAILED to create %s: %s\n",
-				(unsigned)slave, directory, strerror(errno));
-		return -1;
-	}
-	/* Write-to-temp then atomic replace. The previous in-place "wb" rewrite
-	 * truncated the ONLY copy of the NVRAM before writing the new bytes, so
-	 * a process death inside that window left a torn or empty EEPROM file —
-	 * strictly worse than real hardware, where a power cut mid-write keeps
-	 * the old bytes. With the rename, any failure leaves the prior image
-	 * intact and a stale .tmp at worst. */
-	char temp_path[KIKI_PATH_CAPACITY];
-	written = snprintf(temp_path, sizeof(temp_path), "%s.tmp", path);
-	if (written < 0 || (size_t)written >= sizeof(temp_path)) {
-		if (getenv("KIKI_LOG_NODEBUS"))
-			EEPROM_LOG(
-				stderr,
-				"[eeprom_%02x] flush FALLBACK: "
-				"temp path does not fit\n",
-				(unsigned)slave);
-		return -1;
-	}
-	FILE *file = kiki_host_fs_open(&runtime->state_fs, temp_path, 0, "wb");
-	if (!file) {
-		if (getenv("KIKI_LOG_NODEBUS"))
-			EEPROM_LOG(
-				stderr,
-				"[eeprom_%02x] FAILED to open %s for write: "
-				"%s\n",
-				(unsigned)slave, temp_path, strerror(errno));
-		return -1;
-	}
-	size_t count = fwrite(source, 1, length, file);
-	/* Sync the staged bytes to stable storage BEFORE the rename publishes
-	 * them: fflush/fclose alone leave the data in the OS cache, so a host
-	 * power loss could make the rename durable ahead of the contents and
-	 * publish a torn or empty image. The parent directory is deliberately
-	 * not synced — losing the rename itself to a power cut leaves the
-	 * previous complete image in place, which matches the real hardware
-	 * (old EEPROM bytes survive a mid-write power cut). */
-	int failed = count != length || kiki_host_fs_stream_sync(file) != 0;
-	if (fclose(file) != 0)
-		failed = 1;
-	if (!failed &&
-	    kiki_host_fs_rename(&runtime->state_fs, temp_path, path, 1) != 0) {
-		failed = 1;
-		if (getenv("KIKI_LOG_NODEBUS"))
-			EEPROM_LOG(
-				stderr,
-				"[eeprom_%02x] FAILED to replace %s: %s\n",
-				(unsigned)slave, path, strerror(errno));
-	}
-	if (failed) {
+	if (staged != 0 ||
+	    (!runtime->machine && runtime_i2c_backup(runtime, path) != 0) ||
+	    kiki_host_fs_rename(&runtime->state_fs, temp, path, 1) != 0) {
 		int saved_errno = errno;
-		(void)kiki_host_fs_unlink(&runtime->state_fs, temp_path);
-		errno = saved_errno;
-		if (getenv("KIKI_LOG_NODEBUS"))
-			EEPROM_LOG(
-				stderr,
-				"[eeprom_%02x] FAILED to flush %s: %s\n",
-				(unsigned)slave, path, strerror(errno));
-	} else if (kiki_diagnostic_getenv("KIKI_EEPROM_LOG")) {
-		/* The reference logs every flush (usb/shim_eeprom.c:196), but a game
-		 * flushes NVRAM constantly, so keep the success line behind an opt-in and
-		 * let only the failures above surface by default. */
-		char absolute[KIKI_PATH_CAPACITY];
-		runtime_i2c_state_file_absolute(
-			runtime, path, absolute, sizeof(absolute));
-		EEPROM_LOG(
-			stderr,
-			"[eeprom_%02x] flushed %zu bytes to %s\n",
-			(unsigned)slave, count, absolute);
+		(void)kiki_host_fs_unlink(&runtime->state_fs, temp);
+		EEPROM_LOG(stderr, "[eeprom_%02x] failed to save %s: %s\n",
+			(unsigned)slave, path, strerror(saved_errno));
+		return -1;
 	}
-	return failed ? -1 : 0;
+	if (kiki_diagnostic_getenv("KIKI_EEPROM_LOG"))
+		EEPROM_LOG(stderr, "[eeprom_%02x] flushed %zu bytes to %s\n",
+			(unsigned)slave, length, path);
+	return 0;
 }
+
+#ifndef KIKI_MACHINE_ONLY
+enum { EEPROM_BATCH_MS = 1000, EEPROM_RETRY_MS = 3000 };
+
+typedef struct {
+	uint8_t slave;
+	uint8_t data[SPIKE2_I2C_EEPROM_SIZE];
+	uint64_t due_ms;
+	int final_retry, failed;
+} pending_eeprom_t;
+
+struct eeprom_writer {
+	host_thread_t *thread;
+	host_mutex_t mutex;
+	host_cond_t wake;
+	int closing;
+	pending_eeprom_t pending[SPIKE2_I2C_EEPROM_COUNT];
+};
+
+/* Only the guest touches live EEPROM memory. A burst overwrites one pending
+ * image without moving its deadline, even when the disk is behind. */
+static int runtime_i2c_queue(
+	void *user, uint8_t slave, const uint8_t *source, size_t length)
+{
+	kiki_runtime_t *runtime = user;
+	struct eeprom_writer *writer = runtime->eeprom_writer;
+	for (size_t i = 0; i < SPIKE2_I2C_EEPROM_COUNT; ++i) {
+		pending_eeprom_t *slot = &writer->pending[i];
+		if (slot->slave != slave || length != sizeof(slot->data))
+			continue;
+		host_mutex_lock(&writer->mutex);
+		memcpy(slot->data, source, length);
+		if (!slot->due_ms) {
+			slot->due_ms = host_now_ms() + EEPROM_BATCH_MS;
+			host_cond_signal(&writer->wake);
+		}
+		host_mutex_unlock(&writer->mutex);
+		return 0;
+	}
+	return -1;
+}
+
+static void runtime_i2c_worker(void *user)
+{
+	kiki_runtime_t *runtime = user;
+	struct eeprom_writer *writer = runtime->eeprom_writer;
+	uint8_t image[SPIKE2_I2C_EEPROM_SIZE];
+	host_mutex_lock(&writer->mutex);
+	for (;;) {
+		pending_eeprom_t *next = NULL;
+		for (size_t i = 0; i < SPIKE2_I2C_EEPROM_COUNT; ++i) {
+			pending_eeprom_t *slot = &writer->pending[i];
+			if (slot->due_ms && (!next || slot->due_ms < next->due_ms))
+				next = slot;
+		}
+		if (!next) {
+			if (writer->closing)
+				break;
+			host_cond_wait(&writer->wake, &writer->mutex);
+			continue;
+		}
+		uint64_t now = host_now_ms();
+		if (next->due_ms > now) {
+			host_cond_timedwait(&writer->wake, &writer->mutex,
+				(unsigned)(next->due_ms - now));
+			continue;
+		}
+
+		/* Clear before unlocking. New writes during I/O schedule their own
+		 * save, and a retry always uses the newest bytes in the slot. */
+		memcpy(image, next->data, sizeof(image));
+		next->due_ms = 0;
+		host_mutex_unlock(&writer->mutex);
+		int failed = runtime_i2c_save(runtime, next->slave, image, sizeof(image));
+		host_mutex_lock(&writer->mutex);
+		next->failed = failed;
+		if (failed && !next->final_retry) {
+			next->final_retry = writer->closing;
+			next->due_ms = host_now_ms() + EEPROM_RETRY_MS;
+		}
+	}
+	host_mutex_unlock(&writer->mutex);
+}
+
+static int runtime_i2c_finish(kiki_runtime_t *runtime)
+{
+	struct eeprom_writer *writer = runtime->eeprom_writer;
+	if (!writer)
+		return 0;
+	host_mutex_lock(&writer->mutex);
+	writer->closing = 1;
+	for (size_t i = 0; i < SPIKE2_I2C_EEPROM_COUNT; ++i)
+		if (writer->pending[i].due_ms)
+			writer->pending[i].due_ms = 1;
+	host_cond_signal(&writer->wake);
+	host_mutex_unlock(&writer->mutex);
+	host_thread_join(writer->thread);
+	/* Queue acceptance cleared dirty. Only after the writer and guest have
+	 * stopped can we safely return uncommitted images to the live bus. */
+	int failed = 0;
+	for (size_t i = 0; i < SPIKE2_I2C_EEPROM_COUNT; ++i) {
+		if (!writer->pending[i].failed) continue;
+		runtime->i2c.eeprom[i].dirty = 1;
+		failed = 1;
+	}
+	runtime->i2c.persistence.save = runtime_i2c_save;
+	runtime->eeprom_writer = NULL;
+	host_cond_destroy(&writer->wake);
+	host_mutex_destroy(&writer->mutex);
+	free(writer);
+	return failed;
+}
+
+static void runtime_i2c_begin(kiki_runtime_t *runtime)
+{
+	if (!runtime->i2c.persistence.save)
+		return;
+	/* Without a worker, retain dirty bytes for stop instead of doing disk
+	 * I/O on each emulated I2C transaction. */
+	runtime->i2c.persistence.flush_on_write = 0;
+	struct eeprom_writer *writer = calloc(1, sizeof(*writer));
+	if (!writer)
+		return;
+	for (size_t i = 0; i < SPIKE2_I2C_EEPROM_COUNT; ++i)
+		writer->pending[i].slave = runtime->i2c.eeprom[i].slave;
+	host_mutex_init(&writer->mutex);
+	host_cond_init(&writer->wake);
+	runtime->eeprom_writer = writer;
+	writer->thread = host_thread_create(runtime_i2c_worker, runtime);
+	if (writer->thread) {
+		runtime->i2c.persistence.save = runtime_i2c_queue;
+		runtime->i2c.persistence.flush_on_write = 1;
+		return;
+	}
+	runtime_i2c_finish(runtime);
+}
+#endif
 
 spike2_i2c_persistence_t runtime_i2c_persistence(
 	kiki_runtime_t *runtime)
@@ -3060,6 +3167,8 @@ int32_t KIKI_CALL kiki_runtime_load(kiki_runtime_t *runtime)
 	 * whose auxiliary threads perform synchronized guest reads. stop() is
 	 * idempotent: reap everything before touching the execution state. */
 	kiki_runtime_stop(runtime);
+	if (read_state(runtime) == KIKI_RUNTIME_FAILED)
+		return KIKI_STATUS_IO_ERROR;
 	runtime_lock(runtime);
 	runtime->execution_queries_closing = 0;
 	runtime_unlock(runtime);
@@ -4270,9 +4379,11 @@ int32_t KIKI_CALL kiki_runtime_start(kiki_runtime_t *runtime)
 	runtime_unlock(runtime);
 	runtime_prepare_worker(
 		runtime, &runtime->linux, runtime->interpreter.entry);
+	runtime_i2c_begin(runtime);
 	host_thread_t *worker = host_thread_create(
 		kiki_runtime_arm32_worker, &runtime->worker_context);
 	if (!worker) {
+		runtime_i2c_finish(runtime);
 		runtime_lock(runtime);
 		runtime->execution_queries_closing = 1;
 		runtime_unlock(runtime);
@@ -5257,8 +5368,15 @@ void KIKI_CALL kiki_runtime_stop(kiki_runtime_t *runtime)
 	host_mutex_unlock(&runtime->display_share_mutex);
 	runtime_reset_display(runtime);
 	runtime_reset_display_text(runtime);
-	if (!runtime->machine)
-		(void)spike2_i2c_save(&runtime->i2c);
+#ifndef KIKI_MACHINE_ONLY
+	if (!runtime->machine) {
+		/* Guest writers are quiescent and the state root is still owned. */
+		int failed = spike2_i2c_save(&runtime->i2c) != SPIKE2_I2C_OK;
+		if (runtime_i2c_finish(runtime) || failed)
+			(void)kiki_internal_fail(runtime, KIKI_STATUS_IO_ERROR,
+				"Failed to save Spike 2 EEPROM. Recent progress may be missing.");
+	}
+#endif
 }
 
 void KIKI_CALL kiki_runtime_destroy(kiki_runtime_t *runtime)

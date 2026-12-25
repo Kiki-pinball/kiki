@@ -415,6 +415,7 @@ struct kiki_runtime {
 	kiki_runtime_spike2_feedback_t driver_feedback;
 	spike2_uart_t uart;
 	spike2_spi_t spi;
+	struct eeprom_writer *eeprom_writer;
 #endif
 	spike2_i2c_t i2c;
 	uint8_t log_nodebus;

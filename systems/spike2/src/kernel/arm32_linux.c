@@ -5551,6 +5551,8 @@ static int32_t sys_i2c_write(
 	int result = spike2_i2c_write(impl->spike2_i2c, buffer, length);
 	if (result < 0)
 		return i2c_status_to_linux(result);
+	if (impl->spike2_i2c->persistence.flush_on_write)
+		return result;
 	spike2_i2c_status_t saved = spike2_i2c_save(impl->spike2_i2c);
 	return saved == SPIKE2_I2C_OK ? result : -L_EIO;
 }

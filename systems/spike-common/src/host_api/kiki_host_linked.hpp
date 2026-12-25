@@ -101,6 +101,11 @@ public:
     int32_t native_code() const noexcept override { return startup; }
     const char *error() const noexcept override { return api.last_error(runtime); }
     void stop() noexcept override { api.stop(runtime); }
+    int32_t observe(kiki_host_status &out) noexcept override {
+        if (out.state == KIKI_HOST_STOPPED && api.state(runtime) == KIKI_RUNTIME_FAILED)
+            out.stop_result = KIKI_HOST_FAILED;
+        return Machine::observe(out);
+    }
 
     int32_t set_switch(uint32_t number, bool closed) noexcept override
     {
