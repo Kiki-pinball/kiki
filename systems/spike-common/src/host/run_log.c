@@ -22,6 +22,7 @@ static atomic_flag run_log_lock = ATOMIC_FLAG_INIT;
 typedef struct {
 	char path[KIKI_RUN_LOG_PATH_CAPACITY];
 	FILE *file;
+	uint64_t flushed_ms;
 } run_log_file_t;
 static run_log_file_t run_log_files[KIKI_RUN_LOG_FILE_CAPACITY];
 static const void *run_log_owner;
@@ -105,18 +106,37 @@ static void close_files_unlocked(void)
 	}
 }
 
+/* Keep the streams created for the run instead of reopening each one on
+ * its first write. Uncommon extra logs can still use a temporary stream. */
+static FILE *open_log_unlocked(const char *path, run_log_file_t **slot)
+{
+	*slot = NULL;
+	for (size_t i = 0; i < KIKI_RUN_LOG_FILE_CAPACITY; ++i) {
+		run_log_file_t *entry = &run_log_files[i];
+		if (entry->file && !strcmp(entry->path, path)) {
+			*slot = entry;
+			return entry->file;
+		}
+		if (!entry->file && !*slot) *slot = entry;
+	}
+	FILE *file = kiki_path_fopen(path, "ab");
+	if (file && *slot) {
+		memcpy((*slot)->path, path, strlen(path) + 1u);
+		(void)setvbuf(file, NULL, _IOFBF, 16384u);
+		(*slot)->file = file;
+	}
+	return file;
+}
+
 static int ensure_standard_logs_unlocked(void)
 {
-	for (size_t index = 0;
-	     index < sizeof(standard_run_logs) / sizeof(standard_run_logs[0]);
-	     index++) {
+	for (size_t i = 0; i < sizeof(standard_run_logs) / sizeof(standard_run_logs[0]); ++i) {
 		char path[KIKI_RUN_LOG_PATH_CAPACITY];
-		if (make_log_path(standard_run_logs[index], path) != 0)
+		run_log_file_t *slot;
+		if (make_log_path(standard_run_logs[i], path) != 0)
 			return -1;
-		FILE *file = kiki_path_fopen(path, "ab");
-		if (!file)
-			return -1;
-		if (fclose(file) != 0)
+		FILE *file = open_log_unlocked(path, &slot);
+		if (!file || (!slot && fclose(file) != 0))
 			return -1;
 	}
 	return 0;
@@ -234,40 +254,45 @@ static int evidence_write_unlocked(const evidence_ring_t *ring, FILE *file)
 	return written == ring->fill ? 1 : 0;
 }
 
-static size_t append_unlocked(
-	const char *name, const void *bytes, size_t length)
+static uint64_t run_log_now_ms(void)
+{
+#ifdef _MSC_VER
+	struct timespec now;
+	if (timespec_get(&now, TIME_UTC) != TIME_UTC)
+		return 0;
+	return (uint64_t)now.tv_sec * 1000ull +
+	       (uint64_t)now.tv_nsec / 1000000ull;
+#else
+	struct timeval now;
+	if (gettimeofday(&now, NULL) != 0)
+		return 0;
+	return (uint64_t)now.tv_sec * 1000ull +
+	       (uint64_t)now.tv_usec / 1000ull;
+#endif
+}
+
+static size_t append_unlocked(const char *name, const char *prefix,
+	size_t prefix_length, const void *bytes, size_t length, uint64_t now)
 {
 	char path[KIKI_RUN_LOG_PATH_CAPACITY];
-	if (!bytes || !length || make_log_path(name, path) != 0)
+	if (!bytes || (!length && !prefix_length) || make_log_path(name, path) != 0)
 		return 0;
-	FILE *file = NULL;
-	run_log_file_t *empty = NULL;
-	for (size_t index = 0; index < KIKI_RUN_LOG_FILE_CAPACITY; index++) {
-		run_log_file_t *entry = &run_log_files[index];
-		if (!entry->path[0] && !empty)
-			empty = entry;
-		if (entry->file && !strcmp(entry->path, path)) {
-			file = entry->file;
-			break;
-		}
-	}
-	if (!file) {
-		file = kiki_path_fopen(path, "ab");
-		if (file && empty) {
-			(void)snprintf(empty->path, sizeof(empty->path), "%s", path);
-			empty->file = file;
-		}
-	}
+	run_log_file_t *slot;
+	FILE *file = open_log_unlocked(path, &slot);
 	if (!file)
 		return 0;
-	size_t written = fwrite(bytes, 1, length, file);
-	(void)fflush(file);
-	if (!empty && file) {
-		int cached = 0;
-		for (size_t index = 0; index < KIKI_RUN_LOG_FILE_CAPACITY; index++)
-			cached |= run_log_files[index].file == file;
-		if (!cached)
-			(void)fclose(file);
+	size_t written = prefix_length ? fwrite(prefix, 1, prefix_length, file) : 0;
+	if (written == prefix_length)
+		written += fwrite(bytes, 1, length, file);
+	if (!slot) {
+		(void)fclose(file);
+	} else {
+		/* Keep live logs readable without flushing every line of a burst.
+		 * Closing the run drains even an otherwise quiet stream. */
+		if (now >= slot->flushed_ms + 1000u) {
+			(void)fflush(file);
+			slot->flushed_ms = now;
+		}
 	}
 	return written;
 }
@@ -277,7 +302,7 @@ size_t kiki_run_log_write(
 {
 	lock_run_log();
 	evidence_append_unlocked(log_name, bytes, length);
-	size_t written = append_unlocked(log_name, bytes, length);
+	size_t written = append_unlocked(log_name, NULL, 0, bytes, length, run_log_now_ms());
 	unlock_run_log();
 	return written;
 }
@@ -292,6 +317,7 @@ int kiki_run_log_set_directory(const char *directory_utf8)
 		unlock_run_log();
 		return -1;
 	}
+	close_files_unlocked();
 	if (directory_utf8 && directory_utf8[0])
 		memcpy(run_log_directory, directory_utf8,
 			strlen(directory_utf8) + 1u);
@@ -388,23 +414,6 @@ static int format_message(
  * output that CI parses is written verbatim, before this point. The run
  * epoch comes from KIKI_RUN_EPOCH_MS (set by the harness beside
  * KIKI_RUN_DIR) and falls back to first use. */
-static uint64_t run_log_now_ms(void)
-{
-#ifdef _MSC_VER
-	struct timespec now;
-	if (timespec_get(&now, TIME_UTC) != TIME_UTC)
-		return 0;
-	return (uint64_t)now.tv_sec * 1000ull +
-	       (uint64_t)now.tv_nsec / 1000000ull;
-#else
-	struct timeval now;
-	if (gettimeofday(&now, NULL) != 0)
-		return 0;
-	return (uint64_t)now.tv_sec * 1000ull +
-	       (uint64_t)now.tv_usec / 1000ull;
-#endif
-}
-
 static uint64_t run_log_epoch_ms(void)
 {
 	const char *configured = getenv("KIKI_RUN_EPOCH_MS");
@@ -430,9 +439,8 @@ static uint64_t run_log_epoch_ms(void)
 	return epoch;
 }
 
-static size_t run_log_prefix_tagged(char prefix[80], int shim_tag)
+static size_t run_log_prefix_tagged(char prefix[80], int shim_tag, uint64_t now_ms)
 {
-	uint64_t now_ms = run_log_now_ms();
 	uint64_t epoch = run_log_epoch_ms();
 	uint64_t elapsed = now_ms > epoch ? now_ms - epoch : 0;
 	time_t seconds = (time_t)(now_ms / 1000ull);
@@ -457,58 +465,29 @@ static size_t run_log_prefix_tagged(char prefix[80], int shim_tag)
 	return written > 0 && written < 80 ? (size_t)written : 0;
 }
 
-static void append_formatted_tagged(
-	const char *log_name, const char *message, size_t length,
-	int shim_tag)
+static int write_formatted(FILE *stream, const char *log_name,
+	int shim_tag, const char *format, va_list arguments)
 {
+	char stack[KIKI_RUN_LOG_STACK_CAPACITY];
+	char *message = NULL;
+	size_t length = 0;
+	int result = format_message(stack, &message, &length, format, arguments);
+	if (result < 0) return result;
+	if (stream && length && kiki_run_log_console_enabled())
+		(void)fwrite(message, 1, length, stream);
 	char prefix[80];
-	size_t prefix_length = run_log_prefix_tagged(prefix, shim_tag);
-	char stack[KIKI_RUN_LOG_STACK_CAPACITY + sizeof(prefix)];
-	char *allocated = NULL;
-	const char *line = message;
-	size_t line_length = length;
-	if (prefix_length && length <= SIZE_MAX - prefix_length) {
-		line_length = prefix_length + length;
-		char *combined = line_length <= sizeof(stack)
-			? stack : (allocated = (char *)malloc(line_length));
-		if (combined) {
-			memcpy(combined, prefix, prefix_length);
-			memcpy(combined + prefix_length, message, length);
-			line = combined;
-		}
-	}
-	lock_run_log();
-	if (line != message || !prefix_length) {
-		evidence_append_unlocked(log_name, line, line_length);
-	} else {
-		evidence_append_unlocked(log_name, prefix, prefix_length);
-		evidence_append_unlocked(log_name, message, length);
-	}
-	if (line != message || !prefix_length) {
-		(void)append_unlocked(log_name, line, line_length);
-	} else {
-		/* Preserve the old best-effort behavior if the uncommon oversized
-		 * combined-line allocation fails. */
-		(void)append_unlocked(log_name, prefix, prefix_length);
-		(void)append_unlocked(log_name, message, length);
-	}
+	uint64_t now = run_log_now_ms();
+	size_t n = run_log_prefix_tagged(prefix, shim_tag, now);
 	const char *focused = focused_log_for(message);
-	if (focused && strcmp(focused, log_name)) {
-		if (line != message || !prefix_length) {
-			(void)append_unlocked(focused, line, line_length);
-		} else {
-			(void)append_unlocked(focused, prefix, prefix_length);
-			(void)append_unlocked(focused, message, length);
-		}
-	}
+	lock_run_log();
+	evidence_append_unlocked(log_name, prefix, n);
+	evidence_append_unlocked(log_name, message, length);
+	(void)append_unlocked(log_name, prefix, n, message, length, now);
+	if (focused && strcmp(focused, log_name))
+		(void)append_unlocked(focused, prefix, n, message, length, now);
 	unlock_run_log();
-	free(allocated);
-}
-
-static void append_formatted(
-	const char *log_name, const char *message, size_t length)
-{
-	append_formatted_tagged(log_name, message, length, 1);
+	if (message != stack) free(message);
+	return result;
 }
 
 /* Timestamped line WITHOUT the "[shim] " token — the reference's
@@ -516,19 +495,10 @@ static void append_formatted(
  * gl_marshal statistics that populate graphics_stats.log. */
 int kiki_run_log_stats_printf(const char *log_name, const char *format, ...)
 {
-	char stack[KIKI_RUN_LOG_STACK_CAPACITY];
-	char *message = NULL;
-	size_t length = 0;
 	va_list arguments;
 	va_start(arguments, format);
-	int result = format_message(
-		stack, &message, &length, format, arguments);
+	int result = write_formatted(NULL, log_name, 0, format, arguments);
 	va_end(arguments);
-	if (result < 0)
-		return result;
-	append_formatted_tagged(log_name, message, length, 0);
-	if (message != stack)
-		free(message);
 	return result;
 }
 
@@ -546,23 +516,10 @@ int kiki_run_log_fprintf(
 	if (!kiki_run_log_console_enabled() && !run_log_has_directory() &&
 	    !evidence_ring_for(log_name))
 		return 0;
-	char stack[KIKI_RUN_LOG_STACK_CAPACITY];
-	char *message = NULL;
-	size_t length = 0;
 	va_list arguments;
 	va_start(arguments, format);
-	int result = format_message(
-		stack, &message, &length, format, arguments);
+	int result = write_formatted(stream, log_name, 1, format, arguments);
 	va_end(arguments);
-	if (result < 0)
-		return result;
-	if (stream && length && kiki_run_log_console_enabled()) {
-		(void)fwrite(message, 1, length, stream);
-		(void)fflush(stream);
-	}
-	append_formatted(log_name, message, length);
-	if (message != stack)
-		free(message);
 	return result;
 }
 
@@ -581,7 +538,7 @@ int kiki_run_log_evidence_printf(const char *log_name, const char *format, ...)
 	if (result < 0)
 		return result;
 	char prefix[80];
-	size_t prefix_length = run_log_prefix_tagged(prefix, 1);
+	size_t prefix_length = run_log_prefix_tagged(prefix, 1, run_log_now_ms());
 	lock_run_log();
 	if (prefix_length)
 		evidence_append_unlocked(log_name, prefix, prefix_length);
@@ -650,19 +607,10 @@ int kiki_run_log_console_enabled(void)
 
 int kiki_run_log_printf(const char *log_name, const char *format, ...)
 {
-	char stack[KIKI_RUN_LOG_STACK_CAPACITY];
-	char *message = NULL;
-	size_t length = 0;
 	va_list arguments;
 	va_start(arguments, format);
-	int result = format_message(
-		stack, &message, &length, format, arguments);
+	int result = write_formatted(NULL, log_name, 1, format, arguments);
 	va_end(arguments);
-	if (result < 0)
-		return result;
-	append_formatted(log_name, message, length);
-	if (message != stack)
-		free(message);
 	return result;
 }
 
@@ -708,23 +656,10 @@ int kiki_run_log_host_printf(
 			free(message);
 		return -1;
 	}
-	size_t line_length = prefix_length + length;
-	char line_stack[KIKI_RUN_LOG_STACK_CAPACITY + sizeof(prefix)];
-	char *line = line_length <= sizeof(line_stack)
-		? line_stack : (char *)malloc(line_length);
-	if (!line) {
-		if (message != stack)
-			free(message);
-		return -1;
-	}
-	memcpy(line, prefix, prefix_length);
-	memcpy(line + prefix_length, message, length);
 	lock_run_log();
-	size_t written = append_unlocked(log_name, line, line_length);
+	size_t written = append_unlocked(log_name, prefix, prefix_length, message, length, now_ms);
 	unlock_run_log();
-	if (line != line_stack)
-		free(line);
 	if (message != stack)
 		free(message);
-	return written == line_length ? result : -1;
+	return written == prefix_length + length ? result : -1;
 }
