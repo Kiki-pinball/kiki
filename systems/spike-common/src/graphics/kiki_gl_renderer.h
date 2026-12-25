@@ -132,11 +132,11 @@ int kiki_gl_renderer_submit(
 	const void *commands, size_t command_bytes,
 	uint8_t **reply, size_t *reply_bytes);
 
-/* As above, additionally returning the sequence of the last guest present in
- * the accepted submission (zero when it contains none). */
-int kiki_gl_renderer_submit_tracked(
+/* Consumes the malloc-owned command bytes on every path. Returns the
+ * sequence of the last accepted guest present (zero when absent). */
+int kiki_gl_renderer_submit_owned(
 	kiki_gl_renderer_t *renderer,
-	const void *commands, size_t command_bytes,
+	uint8_t *commands, size_t command_bytes,
 	uint8_t **reply, size_t *reply_bytes,
 	uint64_t *last_submitted_present);
 

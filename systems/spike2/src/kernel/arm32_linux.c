@@ -42,6 +42,7 @@
 
 #if defined(_WIN32)
 #include <io.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <windows.h>
 #else
@@ -5092,6 +5093,7 @@ static int32_t sys_close(arm32_linux_impl_t *impl, int fd)
 	if (impl->fds[fd].type == FD_LOCAL_SOCKET)
 		release_listener_pending(impl, &impl->fds[fd]);
 	if (impl->fds[fd].type == FD_KIKI_GL ||
+	    impl->fds[fd].type == FD_KIKI_VIDEO ||
 	    impl->fds[fd].type == FD_PROC_TEXT ||
 	    impl->fds[fd].type == FD_GPIO_SYSFS ||
 	    impl->fds[fd].type == FD_NETLINK_ROUTE)
@@ -5918,6 +5920,73 @@ static int video_message_expects_response(
 	       header.op == KIKI_VIDEO_OP_CLOSE_STREAM;
 }
 
+static uint64_t begin_device_exchange(arm32_linux_impl_t *impl, arm32_fd_t *entry)
+{
+	if (++impl->next_gl_exchange == 0) ++impl->next_gl_exchange;
+	entry->gl_exchange = impl->next_gl_exchange;
+	return entry->gl_exchange;
+}
+
+/* A sibling may close and reuse the channel while the host is working. */
+static int32_t finish_device_exchange(arm32_linux_impl_t *impl,
+	arm32_fd_t *entry, int type, uint64_t exchange, int error,
+	uint8_t *response, size_t bytes, uint32_t length)
+{
+	if (entry->type != type || entry->gl_exchange != exchange) {
+		free(response);
+		return -L_EBADF;
+	}
+	entry->gl_exchange = 0;
+	if (!error && bytes > ARM32_LINUX_GL_RESPONSE_MAX)
+		error = type == FD_KIKI_GL ? -L_EFBIG : -L_EIO;
+	if (!error && bytes && !response) error = -L_EIO;
+	if (error || !bytes) {
+		free(response);
+	} else {
+		entry->gl_response = response;
+		entry->gl_response_length = bytes;
+		entry->gl_response_offset = 0;
+	}
+	if (type == FD_KIKI_GL || (!error && bytes))
+		signal_io_state_mask(impl, ARM32_IO_MASK_BIT(type));
+	return error ? error : (int32_t)length;
+}
+
+/* Pin the authorized file before dropping the guest lock. The guest may
+ * close or reuse its descriptor while the player opens the stream. */
+static FILE *media_reader(int pin, kiki_host_fs_extent_t *extent)
+{
+#ifdef _WIN32
+	(void)extent;
+	/* _dup alone shares the original file position. ReOpenFile gets a
+	 * separate cursor without resolving the guest or host path again. */
+	HANDLE handle = ReOpenFile((HANDLE)_get_osfhandle(pin), GENERIC_READ,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+	_close(pin);
+	if (handle == INVALID_HANDLE_VALUE) return NULL;
+	int reader = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY);
+	if (reader < 0) { CloseHandle(handle); return NULL; }
+	FILE *file = _fdopen(reader, "rb");
+	if (!file) _close(reader);
+#else
+	/* The media reader uses pread for bounded streams, leaving the
+	 * original descriptor position untouched even for a whole file. */
+	if (!extent->bounded) {
+		struct stat st;
+		if (fstat(pin, &st) != 0 || st.st_size <= 0 || !S_ISREG(st.st_mode)) {
+			close(pin);
+			return NULL;
+		}
+		extent->offset = 0;
+		extent->length = (uint64_t)st.st_size;
+		extent->bounded = 1;
+	}
+	FILE *file = fdopen(pin, "rb");
+	if (!file) close(pin);
+#endif
+	return file;
+}
+
 static int32_t sys_kiki_video_write(
 	arm32_linux_impl_t *impl, int fd, uint32_t address, uint32_t length)
 {
@@ -5942,15 +6011,14 @@ static int32_t sys_kiki_video_write(
 		free(request);
 		return result == 0 ? (int32_t)length : -L_EAGAIN;
 	}
-	if (entry->gl_response &&
-	    entry->gl_response_offset < entry->gl_response_length) {
+	if (entry->gl_exchange || (entry->gl_response &&
+	    entry->gl_response_offset < entry->gl_response_length)) {
 		free(request);
 		return -L_EBUSY;
 	}
 	release_gl_response(entry);
-	FILE *media_file = NULL;
-	kiki_host_fs_extent_t media_extent;
-	memset(&media_extent, 0, sizeof(media_extent));
+	int media_pin = -1;
+	kiki_host_fs_extent_t extent = {0};
 	uint32_t media_cookie = 0;
 	kiki_video_message_header_t media_header;
 	memcpy(&media_header, request, sizeof(media_header));
@@ -5969,75 +6037,58 @@ static int32_t sys_kiki_video_write(
 		    (impl->fds[source].flags & 3u) != 0) {
 			free(request); return -L_EBADF;
 		}
-		/* Resolve inside the guest's filesystem; no host path crosses the
-		 * wire. A separate read-only description leaves the guest fd's
-		 * position and lifetime independent of FFmpeg's reads and seeks. */
-		char resolved[ARM32_LINUX_PATH_MAX];
-		guest_vfs_metadata_t metadata;
-		enum host_fs_origin origin;
-		if (resolve_existing(impl, impl->fds[source].guest_path, resolved,
-		    sizeof(resolved), &metadata, &origin) != 0 ||
-		    (metadata.mode & 0170000u) != 0100000u ||
-		    !(media_file = open_existing(impl, impl->fds[source].guest_path, origin, "rb",
-		                                 &media_extent))) {
-			free(request); return -L_EIO;
+		const arm32_fd_t *src = &impl->fds[source];
+		if (!src->file || (src->mode & 0170000u) != 0100000u) {
+			free(request); return -L_EBADF;
 		}
+		extent = src->file_extent;
+#ifdef _WIN32
+		media_pin = _dup(_fileno(src->file));
+#else
+		media_pin = dup(fileno(src->file));
+#endif
+		if (media_pin < 0) { free(request); return -L_EIO; }
 		media_cookie = media_request.cookie;
 	}
 	uint8_t *response = NULL;
 	size_t response_bytes = 0;
-	kiki_cpu_t *video_cpu = impl->dispatch_cpu;
-	arm32_linux_thread_t *video_thread = impl->dispatch_thread;
-	int released = video_thread != NULL;
-	uint64_t bp_vid_start = boot_profile_wait_enter(impl, 0, 1);
-	if (impl->boot_profile && bp_vid_start && !impl->boot_profile->first_video_write_us &&
-	    impl->boot_profile->start_ns)
-		impl->boot_profile->first_video_write_us =
-			(bp_vid_start - impl->boot_profile->start_ns) / UINT64_C(1000);
-	if (released) {
-		thread_begin_explicit_wait(
-			video_thread, ARM32_LINUX_THREAD_WAIT_POLL);
-		host_mutex_unlock(&impl->bql);
+	uint64_t exchange = begin_device_exchange(impl, entry);
+	host_io_wait_t wait = begin_io_wait(impl, ARM32_BOOT_WAIT_VIDEO);
+	uint64_t started = host_now_ms();
+	int error = 0;
+	if (open_media) {
+		FILE *file = media_reader(media_pin, &extent);
+		if (!file) {
+			error = -L_EIO;
+		} else if (impl->video_open_file(impl->video_user, media_cookie, file,
+		               &extent, &response, &response_bytes) != 0) {
+			error = -L_EAGAIN;
+		}
+	} else if (impl->video_exchange(impl->video_user, request, length,
+	               &response, &response_bytes) != 0) {
+		error = -L_EAGAIN;
 	}
-	int result = open_media
-		? impl->video_open_file(impl->video_user, media_cookie, media_file,
-			&media_extent, &response, &response_bytes)
-		: impl->video_exchange(impl->video_user, request, length, &response, &response_bytes);
 	free(request);
-	if (bp_vid_start)
-		boot_profile_wait_exit(impl, video_thread, ARM32_BOOT_WAIT_VIDEO,
-			video_thread ? video_thread->current_pc : 0u,
-			bp_vid_start, 0, 1, released);
-	if (released) {
-		reacquire_guest_execution_after_explicit_wait(
-			impl, video_thread, video_cpu);
-		thread_end_explicit_wait(video_thread);
+	/* Only record outliers, while the guest execution lock is released. */
+	uint64_t elapsed = host_now_ms() - started;
+	if (elapsed >= 100) {
+		const char *operation = "exchange";
+		switch (media_header.op) {
+		case KIKI_MEDIA_BEGIN: operation = "begin"; break;
+		case KIKI_MEDIA_APPEND: operation = "append"; break;
+		case KIKI_MEDIA_OPEN: operation = "open-memory"; break;
+		case KIKI_MEDIA_OPEN_FD: operation = "open-file"; break;
+		case KIKI_MEDIA_NEXT: operation = "decode"; break;
+		case KIKI_MEDIA_SEEK: operation = "seek"; break;
+		case KIKI_MEDIA_CLOSE: operation = "close"; break;
+		}
+		(void)kiki_run_log_printf("runtime.log",
+			"[arm32-video] slow op=%s elapsed_ms=%llu result=%d\n",
+			operation, (unsigned long long)elapsed, error);
 	}
-	if (fd < 0 || fd >= ARM32_LINUX_FD_MAX ||
-	    impl->fds[fd].type != FD_KIKI_VIDEO) {
-		free(response);
-		return -L_EBADF;
-	}
-	entry = &impl->fds[fd];
-	if (result != 0) {
-		free(response);
-		return -L_EAGAIN;
-	}
-	if (response_bytes > ARM32_LINUX_GL_RESPONSE_MAX ||
-	    (response_bytes && !response)) {
-		free(response);
-		return -L_EIO;
-	}
-	if (!response_bytes) {
-		free(response);
-		response = NULL;
-	}
-	entry->gl_response = response;
-	entry->gl_response_length = response_bytes;
-	entry->gl_response_offset = 0;
-	if (response_bytes)
-		signal_io_state_mask(impl, ARM32_IO_MASK_BIT(FD_KIKI_VIDEO));
-	return (int32_t)length;
+	end_io_wait(impl, wait);
+	return finish_device_exchange(impl, entry, FD_KIKI_VIDEO, exchange,
+		error, response, response_bytes, length);
 }
 
 static int32_t sys_kiki_gl_write(
@@ -6079,68 +6130,18 @@ static int32_t sys_kiki_gl_write(
 	 * Keep that wait off the process lock, as for native video decoding, so
 	 * frame timers and sibling input/audio/video threads can still run. The
 	 * owned command copy survives guest writes and descriptor close/reuse. */
-	kiki_cpu_t *gl_cpu = impl->dispatch_cpu;
-	arm32_linux_thread_t *gl_thread = impl->dispatch_thread;
-	uint64_t exchange = ++impl->next_gl_exchange;
-	if (!exchange)
-		exchange = ++impl->next_gl_exchange;
-	entry->gl_exchange = exchange;
-	uint64_t bp_gl_start = boot_profile_wait_enter(impl, 0, 1);
-	if (impl->boot_profile && bp_gl_start && !impl->boot_profile->first_gl_submit_us &&
-	    impl->boot_profile->start_ns)
-		impl->boot_profile->first_gl_submit_us =
-			(bp_gl_start - impl->boot_profile->start_ns) / UINT64_C(1000);
-	if (gl_thread) {
-		thread_begin_explicit_wait(gl_thread, ARM32_LINUX_THREAD_WAIT_POLL);
-		host_mutex_unlock(&impl->bql);
-	}
+	uint64_t exchange = begin_device_exchange(impl, entry);
+	host_io_wait_t wait = begin_io_wait(impl, ARM32_BOOT_WAIT_GL);
 	int result = impl->gl_submit(
 		impl->gl_user, commands, length, &response, &response_bytes);
-	free(commands);
-	if (bp_gl_start)
-		boot_profile_wait_exit(impl, gl_thread, ARM32_BOOT_WAIT_GL,
-			gl_thread ? gl_thread->current_pc : 0u,
-			bp_gl_start, 0, 1, gl_thread != NULL);
-	if (gl_thread) {
-		reacquire_guest_execution_after_explicit_wait(impl, gl_thread, gl_cpu);
-		thread_end_explicit_wait(gl_thread);
-	}
+	end_io_wait(impl, wait);
 	if (traced_presents) {
 		present_event.kind = ARM32_DEPENDENCY_PRESENT_END;
 		present_event.detail.present.result = result;
 		dependency_trace_record(impl, impl->dispatch_thread, &present_event);
 	}
-	/* A sibling can close and reopen the same fd while the renderer waits.
-	 * Never publish this exchange's response into the replacement channel. */
-	entry = &impl->fds[fd];
-	if (entry->type != FD_KIKI_GL || entry->gl_exchange != exchange) {
-		free(response);
-		return -L_EBADF;
-	}
-	entry->gl_exchange = 0;
-	if (result != 0) {
-		free(response);
-		signal_io_state_mask(impl, ARM32_IO_MASK_BIT(FD_KIKI_GL));
-		return -L_EIO;
-	}
-	if (response_bytes > ARM32_LINUX_GL_RESPONSE_MAX) {
-		free(response);
-		signal_io_state_mask(impl, ARM32_IO_MASK_BIT(FD_KIKI_GL));
-		return -L_EFBIG;
-	}
-	if (response_bytes && !response) {
-		signal_io_state_mask(impl, ARM32_IO_MASK_BIT(FD_KIKI_GL));
-		return -L_EIO;
-	}
-	if (!response_bytes) {
-		free(response);
-		response = NULL;
-	}
-	entry->gl_response = response;
-	entry->gl_response_length = response_bytes;
-	entry->gl_response_offset = 0;
-	signal_io_state_mask(impl, ARM32_IO_MASK_BIT(FD_KIKI_GL));
-	return (int32_t)length;
+	return finish_device_exchange(impl, entry, FD_KIKI_GL, exchange,
+		result ? -L_EIO : 0, response, response_bytes, length);
 }
 
 /* Host service I/O waits on this guest's host thread, without holding the

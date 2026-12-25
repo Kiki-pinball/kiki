@@ -47,6 +47,10 @@ typedef struct kiki_video_media_decoded_frame {
 /* The caller retains immutable input bytes until close. Calls on one media
  * object must be serialized; independent objects may decode concurrently. */
 kiki_video_media_t *kiki_video_media_open(const uint8_t *bytes, size_t length);
+kiki_video_media_t *kiki_video_media_open_with_device(
+	const uint8_t *bytes, size_t length, void *hw_device);
+void kiki_video_media_dimensions(const kiki_video_media_t *media,
+	uint16_t *width, uint16_t *height);
 /* Takes ownership of an already-authorized seekable file, including on failure.
  * Input buffering is bounded independently of the file length. */
 kiki_video_media_t *kiki_video_media_open_file(FILE *file);

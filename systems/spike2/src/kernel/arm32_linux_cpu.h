@@ -53,12 +53,12 @@ typedef int (*arm32_linux_video_exchange_t)(
 #define ARM32_LINUX_GL_SUBMISSION_MAX (64u * 1024u * 1024u)
 #define ARM32_LINUX_GL_RESPONSE_MAX (64u * 1024u * 1024u)
 
-/* The command pointer is a host-owned copy and remains valid only for the
- * duration of the callback. The callback must initialize both response outputs.
+/* The callback takes the malloc-owned command buffer even on failure.
+ * It must initialize both response outputs.
  * Any non-NULL response must use malloc-compatible storage; ownership transfers
  * to the synthetic fd, including when the callback reports failure. */
 typedef int (*arm32_linux_gl_submit_t)(
-	void *user, const uint8_t *commands, size_t command_bytes,
+	void *user, uint8_t *commands, size_t command_bytes,
 	uint8_t **response, size_t *response_bytes);
 typedef int (*arm32_linux_http_exchange_t)(
 	void *user, const char *method, const char *url,

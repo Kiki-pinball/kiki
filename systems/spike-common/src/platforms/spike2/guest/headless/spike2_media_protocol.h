@@ -15,7 +15,7 @@ enum {
 	KIKI_MEDIA_OPEN_FD
 };
 /* Memory inputs have a 32-bit GstBuffer size. File inputs use signed 64-bit
- * offsets and do not use this limit. Neither path allocates the clip size. */
+ * offsets and do not use this limit. The host bounds in-memory staging. */
 #define KIKI_MEDIA_MAX_BYTES UINT32_MAX
 #pragma pack(push, 1)
 typedef struct kiki_media_request {
@@ -25,7 +25,7 @@ typedef struct kiki_media_request {
 } kiki_media_request_t;
 typedef struct kiki_media_info {
 	int32_t status;
-	uint32_t reserved;
+	uint16_t width, height; /* OPEN metadata, formerly reserved. */
 	int64_t duration_ns;
 } kiki_media_info_t;
 #pragma pack(pop)

@@ -1196,15 +1196,17 @@ uint64_t runtime_take_present(kiki_runtime_t *runtime, int *trace)
 	return sequence;
 }
 
-int runtime_submit_gl(
-	void *user, const uint8_t *commands, size_t command_bytes,
+static int runtime_submit_owned_gl(
+	void *user, uint8_t *commands, size_t command_bytes,
 	uint8_t **response, size_t *response_bytes)
 {
 	kiki_runtime_t *runtime = (kiki_runtime_t *)user;
-	if (!runtime || !runtime->gl_renderer)
+	if (!runtime || !runtime->gl_renderer) {
+		free(commands);
 		return -1;
+	}
 	uint64_t last_submitted_present = 0;
-	int result = kiki_gl_renderer_submit_tracked(
+	int result = kiki_gl_renderer_submit_owned(
 		runtime->gl_renderer, commands, command_bytes,
 		response, response_bytes, &last_submitted_present);
 	if (result == 0 && last_submitted_present) {
@@ -1262,6 +1264,18 @@ int runtime_submit_gl(
 #endif
 	}
 	return result;
+}
+
+/* Other machines still supply a borrowed command span. */
+int runtime_submit_gl(
+	void *user, const uint8_t *commands, size_t command_bytes,
+	uint8_t **response, size_t *response_bytes)
+{
+	if (!commands || !command_bytes) return -1;
+	uint8_t *copy = malloc(command_bytes);
+	if (!copy) return -1;
+	memcpy(copy, commands, command_bytes);
+	return runtime_submit_owned_gl(user, copy, command_bytes, response, response_bytes);
 }
 
 int runtime_submit_video(
@@ -4140,6 +4154,10 @@ int32_t KIKI_CALL kiki_runtime_start(kiki_runtime_t *runtime)
 		if (video && strcmp(video, "gstreamer") == 0 && spike2_env_count + 2u <
 		    sizeof(spike2_envp) / sizeof(spike2_envp[0]))
 			spike2_envp[spike2_env_count++] = "KIKI_SPIKE2_VIDEO=gstreamer";
+		const char *adapter = getenv("KIKI_SPIKE2_VIDEO_ADAPTER");
+		if (adapter && !strcmp(adapter, "0") && spike2_env_count + 2u <
+		    sizeof(spike2_envp) / sizeof(spike2_envp[0]))
+			spike2_envp[spike2_env_count++] = "KIKI_SPIKE2_VIDEO_ADAPTER=0";
 	}
 	/* Diagnostic override for comparing playback at unit rate. */
 	{
@@ -4239,7 +4257,7 @@ int32_t KIKI_CALL kiki_runtime_start(kiki_runtime_t *runtime)
 	linux_config.video_open_file = runtime->video_manager
 		? runtime_open_video_file : NULL;
 	linux_config.gl_user = runtime;
-	linux_config.gl_submit = runtime_submit_gl;
+	linux_config.gl_submit = runtime_submit_owned_gl;
 	linux_config.http_user = runtime;
 	linux_config.http_exchange = runtime_ic_http_exchange;
 	linux_config.local_service_user = runtime;

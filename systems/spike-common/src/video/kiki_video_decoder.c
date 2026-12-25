@@ -254,6 +254,7 @@ typedef struct kiki_media_slot {
 	int closing;
 	/* Reader fields: protected by this stream's lock. */
 	uint32_t length, received;
+	uint8_t *input_bytes;
 	FILE *spool;
 	kiki_video_media_t *media;
 	uint8_t d3d11_counted;
@@ -280,6 +281,7 @@ struct kiki_video_manager {
 	host_cond_t media_changed;
 	int media_blocked;
 	uint32_t test_media_pause_cookie, test_media_waiting_cookie;
+	uint32_t media_input_bytes; /* Compressed clips, protected by manager->lock. */
 	uint32_t media_session_count; /* Protected by the frame-store lock. */
 	uint32_t media_d3d11_session_count; /* Protected by the frame-store lock. */
 	kiki_video_rgba_cache_entry_t rgba_cache[KIKI_VIDEO_RGBA_CACHE_CAPACITY];
@@ -4397,15 +4399,32 @@ static void drain_media_locked(kiki_video_manager_t *manager)
 	}
 }
 
+/* The decoder borrows input_bytes until closed. Large or concurrent memory
+ * clips can spill to a file without growing the host's memory indefinitely. */
+#define KIKI_MEDIA_INPUT_BUDGET (64u * 1024u * 1024u)
+
+static void close_media_input(kiki_video_manager_t *manager, kiki_media_slot_t *slot)
+{
+	kiki_video_media_close(slot->media);
+	slot->media = NULL;
+	if (slot->spool) fclose(slot->spool);
+	slot->spool = NULL;
+	if (slot->input_bytes) {
+		free(slot->input_bytes);
+		slot->input_bytes = NULL;
+		host_mutex_lock(&manager->lock);
+		manager->media_input_bytes -= slot->length;
+		host_mutex_unlock(&manager->lock);
+	}
+	slot->length = slot->received = 0;
+}
+
 /* Caller has drained all admitted requests and holds media_lock. */
 static void close_all_media_locked(kiki_video_manager_t *manager)
 {
 	for (kiki_media_slot_t *slot = manager->media; slot; slot = slot->next) {
-		kiki_video_media_close(slot->media);
-		if (slot->spool) fclose(slot->spool);
-		slot->media = NULL;
-		slot->spool = NULL;
-		slot->cookie = slot->length = slot->received = 0;
+		close_media_input(manager, slot);
+		slot->cookie = 0;
 		slot->closing = 0;
 		slot->d3d11_counted = 0;
 		slot->native_failed = 0;
@@ -5239,7 +5258,7 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 	if (!request.cookie || request.reserved ||
 	    (op != KIKI_MEDIA_APPEND && bytes != sizeof(request)))
 		return KIKI_VIDEO_STATUS_PROTOCOL_ERROR;
-	kiki_media_info_t info = {-1, 0, 0};
+	kiki_media_info_t info = {.status = -1};
 	kiki_video_acquire_response_t frame_response = {0};
 	frame_response.status = KIKI_VIDEO_FRAME_RESPONSE_ERROR;
 	/* Allocate before acquiring a sentinel so allocation failure cannot pin
@@ -5304,90 +5323,56 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 			host_mutex_unlock(&manager->media_lock);
 		}
 		switch (op) {
-		case KIKI_MEDIA_BEGIN:
+		case KIKI_MEDIA_BEGIN: {
 			if (!created) break;
-			slot->spool = tmpfile();
-			if (slot->spool) {
-				slot->length = (uint32_t)request.value;
-				info.status = 0;
-			}
-			break;
-		case KIKI_MEDIA_APPEND: {
-			uint32_t count = bytes - sizeof(request);
-			if (slot->spool && !slot->media && request.value == slot->received &&
-			    count <= slot->length - slot->received) {
-				if (fwrite(payload + sizeof(request), 1, count, slot->spool) != count) {
-					/* A partial write cannot be safely retried at the old offset. */
-					fclose(slot->spool); slot->spool = NULL;
-					break;
+			uint32_t length = (uint32_t)request.value;
+			host_mutex_lock(&manager->lock);
+			int fits = length <= KIKI_MEDIA_INPUT_BUDGET - manager->media_input_bytes;
+			if (fits) manager->media_input_bytes += length;
+			host_mutex_unlock(&manager->lock);
+			if (fits) {
+				slot->input_bytes = malloc(length);
+				if (!slot->input_bytes) {
+					host_mutex_lock(&manager->lock);
+					manager->media_input_bytes -= length;
+					host_mutex_unlock(&manager->lock);
 				}
-				slot->received += count;
+			}
+			if (!slot->input_bytes) slot->spool = tmpfile();
+			if (slot->input_bytes || slot->spool) {
+				slot->length = length;
 				info.status = 0;
 			}
 			break;
 		}
-		case KIKI_MEDIA_OPEN:
-			if (slot->spool && !slot->media &&
-			    slot->received == slot->length) {
-				FILE *file = slot->spool; slot->spool = NULL;
-				void *hw_device = NULL;
-				char *render_node_copy = NULL;
-				host_mutex_lock(&manager->lock);
-				slot->native_failed = 0;
-				host_mutex_unlock(&manager->lock);
-				clear_native_failure(manager, request.cookie);
-#if defined(_WIN32)
-				if (!media_software_override_enabled()) {
-					host_mutex_lock(&manager->lock);
-					if (manager->graphics_device_kind == KIKI_VIDEO_GRAPHICS_DEVICE_D3D11 &&
-					    manager->graphics_device) {
-						hw_device = manager->graphics_device;
-						kiki_video_mf_device_retain(hw_device);
-					}
-					host_mutex_unlock(&manager->lock);
-				}
-#elif defined(KIKI_HAVE_MEDIA_VAAPI)
-				if (!media_software_override_enabled()) {
-					host_mutex_lock(&manager->lock);
-					if (manager->graphics_device_kind == KIKI_VIDEO_GRAPHICS_DEVICE_DRM_RENDER_NODE &&
-					    manager->graphics_device) {
-						render_node_copy = strdup((const char *)manager->graphics_device);
-						hw_device = render_node_copy;
-					}
-					host_mutex_unlock(&manager->lock);
-				}
-#elif defined(KIKI_HAVE_MEDIA_VIDEOTOOLBOX)
-				if (!media_software_override_enabled()) {
-					host_mutex_lock(&manager->lock);
-					if (manager->graphics_device_kind == KIKI_VIDEO_GRAPHICS_DEVICE_IOSURFACE)
-						hw_device = (void *)(uintptr_t)1u;
-					host_mutex_unlock(&manager->lock);
-				}
-#endif
-				slot->media = kiki_video_media_open_file_extent_with_device(
-					file, NULL, hw_device);
-#if defined(_WIN32)
-				kiki_video_mf_device_release(hw_device);
-#endif
-				free(render_node_copy);
-				if (slot->media) {
-					slot->last_published_native = 0;
-					slot->d3d11_counted =
-						kiki_video_media_using_d3d11(slot->media) ? 1u : 0u;
-					host_mutex_lock(&manager->lock);
-					++manager->media_session_count;
-					if (slot->d3d11_counted)
-						++manager->media_d3d11_session_count;
-					host_mutex_unlock(&manager->lock);
-				}
+		case KIKI_MEDIA_APPEND: {
+			uint32_t count = bytes - sizeof(request);
+			if (slot->media || request.value != slot->received ||
+			    count > slot->length - slot->received) break;
+			const uint8_t *data = payload + sizeof(request);
+			if (slot->input_bytes)
+				memcpy(slot->input_bytes + slot->received, data, count);
+			else if (!slot->spool || fwrite(data, 1, count, slot->spool) != count) {
+				close_media_input(manager, slot);
+				break;
 			}
-			if (slot->media) {
-				info.status = 0;
-				info.duration_ns = kiki_video_media_duration(slot->media);
-			}
+			slot->received += count;
+			info.status = 0;
 			break;
+		}
+		case KIKI_MEDIA_OPEN:
 		case KIKI_MEDIA_OPEN_FD: {
-			if (!created || !input || !*input) break;
+			FILE *file;
+			if (op == KIKI_MEDIA_OPEN_FD) {
+				if (!created || !input || !*input) break;
+				file = *input;
+				*input = NULL;
+			} else {
+				if (slot->media || (!slot->input_bytes && !slot->spool) ||
+				    slot->received != slot->length) break;
+				file = slot->spool;
+				slot->spool = NULL;
+			}
 			void *hw_device = NULL;
 			char *render_node_copy = NULL;
 			host_mutex_lock(&manager->lock);
@@ -5422,13 +5407,13 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 				host_mutex_unlock(&manager->lock);
 			}
 #endif
-			slot->media = kiki_video_media_open_file_extent_with_device(
-				*input, input_extent, hw_device);
+			slot->media = file
+				? kiki_video_media_open_file_extent_with_device(file, input_extent, hw_device)
+				: kiki_video_media_open_with_device(slot->input_bytes, slot->length, hw_device);
 #if defined(_WIN32)
 			kiki_video_mf_device_release(hw_device);
 #endif
 			free(render_node_copy);
-			*input = NULL;
 			if (slot->media) {
 				slot->last_published_native = 0;
 				slot->d3d11_counted =
@@ -5440,6 +5425,10 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 				host_mutex_unlock(&manager->lock);
 				info.status = 0;
 				info.duration_ns = kiki_video_media_duration(slot->media);
+				uint16_t width, height;
+				kiki_video_media_dimensions(slot->media, &width, &height);
+				info.width = width;
+				info.height = height;
 			}
 			break;
 		}
@@ -5581,10 +5570,7 @@ static kiki_video_status_t media_exchange(kiki_video_manager_t *manager,
 			slot->native_failed = 0;
 			host_mutex_unlock(&manager->lock);
 			clear_native_failure(manager, request.cookie);
-			kiki_video_media_close(slot->media);
-			if (slot->spool) fclose(slot->spool);
-			slot->media = NULL; slot->spool = NULL;
-			slot->length = slot->received = 0;
+			close_media_input(manager, slot);
 			clear_stream_frames(manager, request.cookie);
 			info.status = 0;
 			break;

@@ -774,6 +774,20 @@ static void load_video_plugins(void)
 	__sync_lock_release(&kiki_video_plugins_lock);
 }
 
+/* The adapter affects only object construction and plugin properties.
+ * Omitting its include restores the plugin-backed direct path. */
+struct video_adapter {
+	GstElement *(*make)(const char *factory, const char *name);
+	int (*owns)(void *object);
+	void (*set)(void *object, const char *property, va_list args);
+	char *(*location)(void *object);
+};
+#if __has_include("platforms/spike2/guest/headless/spike2_video_adapter.inc")
+#include "platforms/spike2/guest/headless/spike2_video_adapter.inc"
+#else
+static const struct video_adapter direct_adapter = {0};
+#endif
+
 /*
  * The game configures the hardware decoder immediately after constructing it.
  * Its replacement is a bin, so only the two VPU-only properties are
@@ -788,12 +802,13 @@ void g_object_set(void *object, const char *first_property_name, ...)
 	if (vpudec_substitute_property(first_property_name) &&
 	    vpudec_substitute_is_tracked(object))
 		return;
-	if (kiki_g_object_set_valist) {
-		va_list arguments;
-		va_start(arguments, first_property_name);
+	va_list arguments;
+	va_start(arguments, first_property_name);
+	if (direct_adapter.owns && direct_adapter.owns(object))
+		direct_adapter.set(object, first_property_name, arguments);
+	else if (kiki_g_object_set_valist)
 		kiki_g_object_set_valist(object, first_property_name, arguments);
-		va_end(arguments);
-	}
+	va_end(arguments);
 }
 
 #include "platforms/spike2/guest/headless/spike2_video_transport.inc"
@@ -1726,7 +1741,7 @@ int gst_element_query_position(void *element, int *format, int64_t *value)
 		if (!format || *format != 3 || !value) return 0;
 		dm_mutex_lock(p->mutex);
 		*value = p->position;
-		int opened = p->opened;
+		int opened = p->opened && !p->failed;
 		dm_mutex_unlock(p->mutex);
 		return opened;
 	}
@@ -1748,8 +1763,9 @@ int gst_element_get_state(void *element, int *state, int *pending, uint64_t time
 		dm_mutex_lock(p->mutex);
 		if (state) *state = p->state;
 		if (pending) *pending = 0;
+		int success = !p->failed;
 		dm_mutex_unlock(p->mutex);
-		return 1;
+		return success;
 	}
 	if (!kiki_real_gst_element_get_state)
 		kiki_real_gst_element_get_state = (kiki_gst_get_state_t)dlsym(
@@ -1770,6 +1786,13 @@ GstElement *gst_element_factory_make(
 	const char *factory_name, const char *element_name)
 {
 	resolve_video_symbols();
+	if (direct_enabled() && direct_adapter.make) {
+		GstElement *object = direct_adapter.make(factory_name, element_name);
+		if (object) {
+			direct_track(object, factory_name);
+			return object;
+		}
+	}
 	load_video_plugins();
 	if (!kiki_real_gst_factory_make)
 		return (GstElement *)0;

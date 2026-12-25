@@ -827,6 +827,8 @@ struct kiki_gl_renderer {
 	atomic_uint_least64_t shader_cache_hits;
 	atomic_uint_least64_t shader_cache_misses;
 	atomic_uint_least64_t shader_cache_stores;
+	uint64_t link_count;
+	uint64_t link_ns_total;
 	atomic_uint_least64_t shared_gpu_presents;
 	uint64_t main_presents;
 	uint64_t window_presents;
@@ -8380,19 +8382,20 @@ static int execute_command(
 				        (unsigned long long)(compile_ns_total /
 				                             1000000ull));
 		} else if (op == GL_OP_GL_LINK_PROGRAM) {
-			static uint64_t link_count, link_ns_total;
 			uint64_t started_ns = host_now_ns();
 			renderer->gl.glLinkProgram(value.id);
-			link_ns_total +=
-				host_now_ns() - started_ns;
-			link_count++;
-			if ((link_count & 63u) == 1u)
+			uint64_t elapsed_ns = host_now_ns() - started_ns;
+			renderer->link_ns_total += elapsed_ns;
+			renderer->link_count++;
+			if ((renderer->link_count & 63u) == 1u ||
+			    elapsed_ns >= UINT64_C(250000000))
 				kiki_run_log_fprintf(stderr, "gl_daemon.log",
 				        "[renderer] program links=%llu "
-				        "total_ms=%llu\n",
-				        (unsigned long long)link_count,
-				        (unsigned long long)(link_ns_total /
-				                             1000000ull));
+				        "total_ms=%llu last_ms=%llu blob_cache=%d\n",
+				        (unsigned long long)renderer->link_count,
+				        (unsigned long long)(renderer->link_ns_total / 1000000ull),
+				        (unsigned long long)(elapsed_ns / 1000000ull),
+				        renderer->blob_cache_attached);
 		}
 		else if (op == GL_OP_GL_VALIDATE_PROGRAM)
 			renderer->gl.glValidateProgram(value.id);
@@ -9934,6 +9937,8 @@ static void reset_run_statistics(kiki_gl_renderer_t *renderer)
 	atomic_store_explicit(&renderer->shader_cache_hits, 0, memory_order_relaxed);
 	atomic_store_explicit(&renderer->shader_cache_misses, 0, memory_order_relaxed);
 	atomic_store_explicit(&renderer->shader_cache_stores, 0, memory_order_relaxed);
+	renderer->link_count = 0;
+	renderer->link_ns_total = 0;
 	atomic_store_explicit(&renderer->shared_gpu_presents, 0, memory_order_relaxed);
 	atomic_store_explicit(
 		&renderer->test_fail_next_capture_pbo_map, 0,
@@ -10157,27 +10162,34 @@ static int renderer_submit(
 	const void *commands, size_t command_bytes,
 	uint8_t **reply, size_t *reply_bytes,
 	uint64_t *last_submitted_present,
-	int page_flip_fallback, uint64_t required_submitted_present)
+	int page_flip_fallback, uint64_t required_submitted_present,
+	uint8_t *owned)
 {
-	if (!renderer || !reply || !reply_bytes)
+	if (!renderer || !reply || !reply_bytes) {
+		free(owned);
 		return -1;
+	}
 	*reply = NULL;
 	*reply_bytes = 0;
 	if (last_submitted_present)
 		*last_submitted_present = 0;
 	int synchronous = 0;
 	if (validate_submission(
-	        (const uint8_t *)commands, command_bytes, &synchronous) != 0)
-		return -1;
-	kiki_gl_job_t *job = (kiki_gl_job_t *)calloc(1, sizeof(*job));
-	uint8_t *copy = (uint8_t *)malloc(command_bytes);
-	if (!job || !copy) {
-		free(job);
-		free(copy);
+	        (const uint8_t *)commands, command_bytes, &synchronous) != 0) {
+		free(owned);
 		return -1;
 	}
-	memcpy(copy, commands, command_bytes);
-	job->commands = copy;
+	kiki_gl_job_t *job = (kiki_gl_job_t *)calloc(1, sizeof(*job));
+	if (!job) {
+		free(owned);
+		return -1;
+	}
+	if (!owned) {
+		owned = malloc(command_bytes);
+		if (!owned) { free(job); return -1; }
+		memcpy(owned, commands, command_bytes);
+	}
+	job->commands = owned;
 	job->command_bytes = command_bytes;
 	job->synchronous = synchronous;
 	job->page_flip_fallback = page_flip_fallback;
@@ -10281,18 +10293,18 @@ int kiki_gl_renderer_submit(
 {
 	return renderer_submit(
 		renderer, commands, command_bytes, reply, reply_bytes,
-		NULL, 0, 0);
+		NULL, 0, 0, NULL);
 }
 
-int kiki_gl_renderer_submit_tracked(
+int kiki_gl_renderer_submit_owned(
 	kiki_gl_renderer_t *renderer,
-	const void *commands, size_t command_bytes,
+	uint8_t *commands, size_t command_bytes,
 	uint8_t **reply, size_t *reply_bytes,
 	uint64_t *last_submitted_present)
 {
 	return renderer_submit(
 		renderer, commands, command_bytes, reply, reply_bytes,
-		last_submitted_present, 0, 0);
+		last_submitted_present, 0, 0, commands);
 }
 
 int kiki_gl_renderer_request_page_flip_present(
@@ -10319,7 +10331,7 @@ int kiki_gl_renderer_request_page_flip_present(
 	size_t reply_bytes = 0;
 	int result = renderer_submit(
 		renderer, &command, sizeof(command), &reply, &reply_bytes,
-		NULL, 1, required_submitted_present);
+		NULL, 1, required_submitted_present, NULL);
 	free(reply);
 	return result == 0 && reply_bytes == 0 ? 0 : -1;
 }

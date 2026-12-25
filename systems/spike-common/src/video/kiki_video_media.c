@@ -12,6 +12,9 @@
 #endif
 
 #include <errno.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +45,9 @@
 struct kiki_video_media {
 	const uint8_t *bytes;
 	FILE *file;
+#ifndef _WIN32
+	int positioned;
+#endif
 	/* The clip's first byte in `file`: 0, or an archive member's offset. */
 	int64_t file_base;
 	int64_t length, offset;
@@ -143,6 +149,16 @@ static int media_read(void *opaque, uint8_t *buffer, int capacity)
 		? 65536 : m->length - m->offset);
 	if (!count) return AVERROR_EOF;
 	if (count > (size_t)capacity) count = (size_t)capacity;
+#ifndef _WIN32
+	if (m->positioned) {
+		ssize_t n;
+		do {
+			n = pread(fileno(m->file), buffer, count, m->file_base + m->offset);
+		} while (n < 0 && errno == EINTR);
+		if (n <= 0) return n ? AVERROR(EIO) : AVERROR_EOF;
+		count = (size_t)n;
+	} else
+#endif
 	if (m->file) {
 		count = fread(buffer, 1, count, m->file);
 		if (!count) return ferror(m->file) ? AVERROR(EIO) : AVERROR_EOF;
@@ -180,6 +196,9 @@ static int64_t media_seek(void *opaque, int64_t offset, int whence)
 		? (int64_t)m->offset : whence == SEEK_END ? (int64_t)m->length : -1;
 	if (base < 0 || offset < -base || offset > (int64_t)m->length - base)
 		return AVERROR(EINVAL);
+#ifndef _WIN32
+	if (!m->positioned)
+#endif
 	if (m->file && file_seek(m->file, m->file_base + base + offset, SEEK_SET) != 0)
 		return AVERROR(EIO);
 	m->offset = base + offset;
@@ -690,6 +709,8 @@ static kiki_video_media_t *media_open(kiki_video_media_t *m, void *hw_device)
 	if (m->stream < 0 || !codec) goto fail;
 	m->codec = codec;
 	const AVCodecParameters *par = m->format->streams[m->stream]->codecpar;
+	if (par->width <= 0 || par->height <= 0 ||
+	    par->width > UINT16_MAX || par->height > UINT16_MAX) goto fail;
 	m->decoder = avcodec_alloc_context3(codec);
 	if (!m->decoder || avcodec_parameters_to_context(m->decoder, par) < 0) goto fail;
 
@@ -752,15 +773,6 @@ static kiki_video_media_t *media_open(kiki_video_media_t *m, void *hw_device)
 		 * spawning extra parked worker threads per open clip. */
 		m->decoder->thread_count = (par->width > 640 || par->height > 480) ? 2 : 1;
 	}
-	if (avcodec_open2(m->decoder, codec, NULL) < 0) {
-#if defined(KIKI_HAVE_MEDIA_HW)
-		if (use_hw) {
-			if (media_open_software_decoder(m) != 0)
-				goto fail;
-		} else
-#endif
-		goto fail;
-	}
 	m->packet = av_packet_alloc();
 	m->frame = av_frame_alloc();
 	if (!m->packet || !m->frame) goto fail;
@@ -770,13 +782,27 @@ fail:
 	return NULL;
 }
 
+void kiki_video_media_dimensions(const kiki_video_media_t *m,
+	uint16_t *width, uint16_t *height)
+{
+	const AVCodecParameters *par = m->format->streams[m->stream]->codecpar;
+	*width = (uint16_t)par->width;
+	*height = (uint16_t)par->height;
+}
+
 kiki_video_media_t *kiki_video_media_open(const uint8_t *bytes, size_t length)
+{
+	return kiki_video_media_open_with_device(bytes, length, NULL);
+}
+
+kiki_video_media_t *kiki_video_media_open_with_device(
+	const uint8_t *bytes, size_t length, void *hw_device)
 {
 	if (!bytes || !length || length > INT64_MAX) return NULL;
 	kiki_video_media_t *m = calloc(1, sizeof(*m));
 	if (!m) return NULL;
 	m->bytes = bytes; m->length = (int64_t)length;
-	return media_open(m, NULL);
+	return media_open(m, hw_device);
 }
 
 kiki_video_media_t *kiki_video_media_open_file(FILE *file)
@@ -800,8 +826,14 @@ kiki_video_media_t *kiki_video_media_open_file_extent_with_device(
 	if (extent && extent->bounded) {
 		/* media_read never passes `length`, so a neighbouring member stays
 		 * unreachable. */
-		if (extent->offset > INT64_MAX || extent->length > INT64_MAX ||
-		    !extent->length || file_seek(file, (int64_t)extent->offset, SEEK_SET)) {
+#ifndef _WIN32
+		m->positioned = 1;
+#endif
+		if (extent->offset > INT64_MAX || extent->length > INT64_MAX - extent->offset ||
+#ifdef _WIN32
+		    file_seek(file, (int64_t)extent->offset, SEEK_SET) ||
+#endif
+		    !extent->length) {
 			kiki_video_media_close(m);
 			return NULL;
 		}
@@ -835,7 +867,7 @@ int kiki_video_media_seek(kiki_video_media_t *m, int64_t position_ns)
 		m->format->streams[m->stream]->time_base);
 	if (av_seek_frame(m->format, m->stream, stamp, AVSEEK_FLAG_BACKWARD) < 0)
 		return -1;
-	avcodec_flush_buffers(m->decoder);
+	if (avcodec_is_open(m->decoder)) avcodec_flush_buffers(m->decoder);
 	av_packet_unref(m->packet);
 	m->packet_pending = m->draining = 0;
 	m->seek_ns = position_ns;
@@ -897,6 +929,16 @@ static int media_receive_next_avframe(kiki_video_media_t *m, int64_t *out_pts)
 {
 	if (!m->decoder)
 		return -1;
+	/* Stream metadata is enough for OPEN. Start the codec and its internal
+	 * threads with the first NEXT on the playback worker. */
+	if (!avcodec_is_open(m->decoder) && avcodec_open2(m->decoder, m->codec, NULL) < 0) {
+#if defined(KIKI_HAVE_MEDIA_HW)
+		if (!media_has_hw_context(m) || media_open_software_decoder(m) != 0)
+			return -1;
+#else
+		return -1;
+#endif
+	}
 	for (;;) {
 		int rc = avcodec_receive_frame(m->decoder, m->frame);
 		if (rc == 0) {

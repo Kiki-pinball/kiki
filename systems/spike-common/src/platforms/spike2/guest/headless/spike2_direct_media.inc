@@ -7,7 +7,7 @@ struct direct_media {
 	void *pipeline, *source, *sink, *pad, *caps;
 	void *mutex, *condition;
 	unsigned long thread;
-	int state, quit, opened, eof, memory_source, seek_pending;
+	int state, quit, opened, eof, failed, memory_source, seek_pending;
 	int accepting_input, callback_active, control_active;
 	unsigned users;
 	int destroy_pending;
@@ -19,6 +19,7 @@ struct direct_media {
 	void *input_buffer;
 	uint32_t input_bytes;
 	int64_t duration, position, seek_position;
+	uint16_t width, height;
 	/* One atomic snapshot: zero is unavailable, otherwise duration + 1.
 	 * Queries cannot pair a new readiness flag with an old/torn duration. */
 	uint64_t published_duration __attribute__((aligned(8)));
@@ -151,6 +152,8 @@ static int direct_info(struct direct_media *p, unsigned op, int64_t value)
 	if (op == KIKI_MEDIA_OPEN || op == KIKI_MEDIA_OPEN_FD) {
 		dm_mutex_lock(p->mutex);
 		p->duration = info.duration_ns;
+		p->width = info.width;
+		p->height = info.height;
 		dm_mutex_unlock(p->mutex);
 	}
 	return 0;
@@ -180,30 +183,20 @@ static void direct_release(struct direct_media *p)
 static int direct_append(struct direct_media *p, const uint8_t *bytes, uint32_t count,
 	uint32_t offset)
 {
-	uint32_t size = sizeof(kiki_video_message_header_t) + sizeof(kiki_media_request_t) + count;
-	uint8_t *message = malloc(size);
-	if (!message) return -1;
-	kiki_video_message_header_t header = {KIKI_VIDEO_PROTOCOL_MAGIC,
-		KIKI_VIDEO_PROTOCOL_VERSION, KIKI_MEDIA_APPEND, sizeof(kiki_media_request_t) + count};
 	kiki_media_request_t request = {(uint32_t)(uintptr_t)p, 0, offset};
-	memcpy(message, &header, sizeof(header));
-	memcpy(message + sizeof(header), &request, sizeof(request));
-	memcpy(message + sizeof(header) + sizeof(request), bytes, count);
-	struct video_channel *owner;
-	int fd = video_channel_acquire(&owner);
 	kiki_media_info_t info;
-	int ok = fd >= 0 && write(fd, message, size) == (long)size &&
-		read(fd, &info, sizeof(info)) == sizeof(info) && info.status == 0;
-	video_channel_release(owner, fd, ok);
-	free(message);
-	return ok ? 0 : -1;
+	return transfer_video_message(KIKI_MEDIA_APPEND, &request, sizeof(request),
+		bytes, count, &info, sizeof(info)) || info.status ? -1 : 0;
 }
 
 static int direct_open(struct direct_media *p)
 {
 	if (!p->memory_source) {
 		char *path = (void *)0;
-		dm_get(p->source, "location", &path, (void *)0);
+		if (direct_adapter.owns && direct_adapter.owns(p->source))
+			path = direct_adapter.location(p->source);
+		else
+			dm_get(p->source, "location", &path, (void *)0);
 		/* O_LARGEFILE is needed on the ARM32 guest for large concert clips. */
 		int fd = path ? open(path, 0100000) : -1;
 		free(path);
@@ -244,15 +237,41 @@ done:
 	return result;
 }
 
-static void direct_eos(struct direct_media *p)
+/* Called with the mutex held. Publish a terminal result even during paused
+ * preroll. The bus callback may synchronously release the pipeline. */
+static void direct_finish_locked(struct direct_media *p, const char *failure)
 {
+	p->eof = 1;
+	if (failure) {
+		p->failed = 1;
+		__atomic_store_n(&p->published_duration, 0, __ATOMIC_RELEASE);
+	}
+	p->callback_active = 1;
+	p->callback_thread = dm_self();
+	dm_mutex_unlock(p->mutex);
+
 	void *(*bus_get)(void *) = dlsym((void *)(intptr_t)-1, "gst_pipeline_get_bus");
 	void *(*eos_new)(void *) = dlsym((void *)(intptr_t)-1, "gst_message_new_eos");
 	int (*post)(void *, void *) = dlsym((void *)(intptr_t)-1, "gst_bus_post");
-	if (bus_get && eos_new && post) {
-		void *bus = bus_get(p->pipeline);
-		if (bus) { post(bus, eos_new(p->pipeline)); kiki_gst_object_unref(bus); }
+	void *bus = bus_get && post ? bus_get(p->pipeline) : NULL;
+	if (bus) {
+		void *message = NULL;
+		if (failure) {
+			unsigned (*domain)(void) = dlsym((void *)(intptr_t)-1, "gst_stream_error_quark");
+			void *(*make)(unsigned, int, const char *) = dlsym((void *)(intptr_t)-1, "g_error_new_literal");
+			void (*release)(void *) = dlsym((void *)(intptr_t)-1, "g_error_free");
+			void *(*error_new)(void *, void *, const char *) = dlsym((void *)(intptr_t)-1, "gst_message_new_error");
+			if (domain && make && release && error_new) {
+				void *error = make(domain(), 1 /* GST_STREAM_ERROR_FAILED */, failure);
+				message = error_new(p->pipeline, error, NULL);
+				release(error);
+			}
+		}
+		if (!message && eos_new) message = eos_new(p->pipeline);
+		if (message) post(bus, message);
+		kiki_gst_object_unref(bus);
 	}
+	direct_callback_done(p);
 }
 
 static uint64_t direct_now_ns(void)
@@ -303,39 +322,58 @@ static void *direct_worker(void *argument)
 	uint64_t origin = 0, accounted_pause = 0;
 	int64_t base_pts = 0;
 	int rebase = 1;
+	/* Prepare exactly one frame while paused. direct_wait_time keeps it
+	 * until play, or discards it on an actual seek or stop. */
+	int preroll = 1;
 	for (;;) {
 		dm_mutex_lock(p->mutex);
-		while (!p->quit && (p->state != 4 || p->eof) && !p->seek_pending)
+		while (!p->quit && !p->seek_pending &&
+		       (p->eof || (p->state != 4 && !(preroll && p->state == 3))))
 			dm_cond_wait(p->condition, p->mutex);
 		if (p->quit) { dm_mutex_unlock(p->mutex); break; }
 		if (p->seek_pending) {
 			int64_t position = p->seek_position;
 			p->seek_pending = 0;
-			p->eof = direct_info(p, KIKI_MEDIA_SEEK, position) != 0;
+			dm_mutex_unlock(p->mutex);
+			int failed = direct_info(p, KIKI_MEDIA_SEEK, position);
+			dm_mutex_lock(p->mutex);
+			if (p->quit || p->seek_pending) {
+				dm_mutex_unlock(p->mutex);
+				continue;
+			}
+			if (failed) {
+				direct_finish_locked(p, "Video seek failed");
+				break;
+			}
+			p->eof = 0;
 			p->position = position;
 			rebase = 1;
 			dm_mutex_unlock(p->mutex);
 			continue;
 		}
+		preroll = 0;
 		double rate = p->rate;
 		dm_mutex_unlock(p->mutex);
 		kiki_video_acquire_response_t frame;
 		int rc = direct_command(p, KIKI_MEDIA_NEXT, 0, &frame, sizeof(frame));
 		if (rc || frame.status != KIKI_VIDEO_FRAME_RESPONSE_READY) {
 			dm_mutex_lock(p->mutex);
-			/* EOF follows the last frame's presentation interval, not its
-			 * start timestamp; otherwise every clip ends one frame early. */
-			int64_t end = !rc && frame.status == KIKI_VIDEO_FRAME_RESPONSE_EOF &&
-				p->duration > p->position ? p->duration : p->position;
-			int current = direct_wait_time(p, end, p->position,
-				&origin, &accounted_pause, &base_pts, &rebase, rate);
-			if (current) p->eof = 1;
-			int eos = current && !rc && frame.status == KIKI_VIDEO_FRAME_RESPONSE_EOF;
-			if (eos) { p->callback_active = 1; p->callback_thread = dm_self(); }
-			dm_mutex_unlock(p->mutex);
-			if (eos) { direct_eos(p); direct_callback_done(p); }
-			else if (current) video_trace("direct-decode-failed", (uintptr_t)p->pipeline, rc,
-				rc ? 0 : frame.status);
+			if (p->quit || p->seek_pending) {
+				dm_mutex_unlock(p->mutex);
+				continue;
+			}
+			if (rc || frame.status != KIKI_VIDEO_FRAME_RESPONSE_EOF) {
+				video_trace("direct-decode-failed", (uintptr_t)p->pipeline, rc,
+					rc ? 0 : frame.status);
+				direct_finish_locked(p, "Video decode failed");
+				break;
+			}
+			/* Only normal EOF waits for the last presentation interval. */
+			int64_t end = p->duration > p->position ? p->duration : p->position;
+			if (direct_wait_time(p, end, p->position,
+				&origin, &accounted_pause, &base_pts, &rebase, rate))
+				direct_finish_locked(p, NULL);
+			else dm_mutex_unlock(p->mutex);
 			continue;
 		}
 		dm_mutex_lock(p->mutex);
@@ -372,7 +410,7 @@ static int direct_seek(struct direct_media *p, double rate, int format,
 	dm_mutex_lock(p->mutex);
 	++p->users;
 	direct_wait_callback(p);
-	if (p->destroy_pending) {
+	if (p->destroy_pending || p->failed) {
 		direct_unlock_release(p);
 		return 0;
 	}
@@ -389,7 +427,7 @@ static int direct_transition(struct direct_media *p, int state)
 	if (state < 1 || state > 4) return 0;
 	dm_mutex_lock(p->mutex);
 	direct_wait_callback(p);
-	if (p->destroy_pending && state > 2) {
+	if ((p->destroy_pending || p->failed) && state > 2) {
 		dm_mutex_unlock(p->mutex);
 		return 0;
 	}
@@ -410,7 +448,7 @@ static int direct_transition(struct direct_media *p, int state)
 		dm_mutex_lock(p->mutex);
 		p->thread = 0;
 		p->quit = p->destroy_pending;
-		p->opened = p->eof = p->seek_pending = 0;
+		p->opened = p->eof = p->failed = p->seek_pending = 0;
 		p->clock_paused = 0; p->pause_started_ns = p->paused_ns = 0;
 		void *input = p->input_buffer;
 		p->input_buffer = (void *)0; p->input = (void *)0; p->input_bytes = 0;
@@ -441,26 +479,21 @@ static int direct_transition(struct direct_media *p, int state)
 			direct_info(p, KIKI_MEDIA_CLOSE, 0);
 			return 0;
 		}
-		kiki_video_acquire_response_t frame;
-		if (direct_command(p, KIKI_MEDIA_NEXT, 0, &frame, sizeof(frame)) || frame.status != 0) {
-			direct_info(p, KIKI_MEDIA_CLOSE, 0);
-			return 0;
-		}
+		/* OPEN already supplies format metadata. Only the delivery worker
+		 * decodes frames, starting at the current stream position. */
 		char caps[128];
 		int (*format)(char *, size_t, const char *, ...) = dlsym((void *)(intptr_t)-1, "snprintf");
-		if (!format) {
-			release_video_sentinel(frame.sentinel);
+		if (!format || !p->width || !p->height) {
 			direct_info(p, KIKI_MEDIA_CLOSE, 0);
 			return 0;
 		}
 		format(caps, sizeof(caps), "video/x-raw-yuv,format=(fourcc)I420,width=(int)%u,height=(int)%u",
-			frame.width, frame.height);
+			(unsigned)p->width, (unsigned)p->height);
 		if (p->caps) kiki_gst_caps_unref(p->caps);
 		p->caps = kiki_gst_caps_from_string(caps);
 		p->proxy.caps = p->caps;
 		if (!p->pad) p->pad = kiki_gst_element_get_static_pad(p->sink, "sink");
-		release_video_sentinel(frame.sentinel);
-		if (!p->caps || !p->pad || direct_info(p, KIKI_MEDIA_SEEK, 0)) {
+		if (!p->caps || !p->pad) {
 			direct_info(p, KIKI_MEDIA_CLOSE, 0);
 			return 0;
 		}
@@ -517,7 +550,7 @@ static int direct_state(struct direct_media *p, int state)
 	 * A settled, unchanged state needs neither a transition nor a wakeup.
 	 * Check after waiting for an active transition so concurrent callers
 	 * still observe its completed state and readiness. */
-	if (p->destroy_pending && state > 2) {
+	if ((p->destroy_pending || p->failed) && state > 2) {
 		direct_unlock_release(p);
 		return 0;
 	}
