@@ -16,8 +16,8 @@ typedef struct kiki_machine_ops {
 	const char *cpu_name;
 	const kiki_cpu_backend_t *(*cpu_backend)(void);
 	int top_down, retain_video, reports_exit;
-	/* Video wire formats this machine adds to its own decoder; may be NULL. */
-	const struct kiki_video_extension *video_extension;
+	/* Customize only this session's decoder before it is created. */
+	void (*configure_video)(kiki_video_manager_config_t *config);
 	void (*apply_audio)(const kiki_runtime_t *runtime, const int16_t *input,
 		int16_t *output, size_t frames);
 	void (*refresh_logging)(kiki_runtime_t *runtime, int8_t cached);

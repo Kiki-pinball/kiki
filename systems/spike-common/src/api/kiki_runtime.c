@@ -2699,9 +2699,8 @@ int32_t KIKI_CALL kiki_spike_create(
 	if ((runtime->flags & KIKI_RUNTIME_FLAG_VIDEO_DECODE) != 0) {
 		kiki_video_manager_config_t video_config;
 		kiki_video_manager_config_init(&video_config);
-		/* Only the session's own machine may add wire formats. */
-		if (runtime->machine)
-			video_config.extension = runtime->machine->video_extension;
+		if (runtime->machine && runtime->machine->configure_video)
+			runtime->machine->configure_video(&video_config);
 		if (kiki_video_manager_create(
 		        &video_config, &runtime->video_manager) != KIKI_VIDEO_STATUS_OK) {
 			kiki_display_frame_destroy(&runtime->display_frames);
