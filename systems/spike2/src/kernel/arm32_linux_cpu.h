@@ -642,6 +642,7 @@ int arm32_linux_init_cpu(
 	const char **error);
 
 void arm32_linux_destroy(arm32_linux_t *linux);
+void arm32_linux_drain_lock_events(arm32_linux_t *linux);
 
 /* Run the primary guest cooperatively. This call blocks on the caller's native
  * worker thread and joins every guest-created child before it returns. */

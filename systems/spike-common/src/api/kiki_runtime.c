@@ -3860,6 +3860,10 @@ static void runtime_scan_request_worker(void *argument)
 	uint64_t tracking_sequence = 0;
 	unsigned tracking_polls = 0;
 	while (runtime_worker_delay(runtime, KIKI_SCAN_REQUEST_POLL_MS)) {
+#ifndef KIKI_MACHINE_ONLY
+		if (!runtime->machine)
+			arm32_linux_drain_lock_events(&runtime->linux);
+#endif
 		if (tracking[0]) {
 			runtime_lock(runtime);
 			int consumed = runtime->qr_scan_completed_sequence == tracking_sequence;

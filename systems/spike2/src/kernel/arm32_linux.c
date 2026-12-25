@@ -779,6 +779,20 @@ typedef struct {
 	arm32_boot_wait_bucket_t wait_buckets[ARM32_BOOT_WAIT_BUCKETS];
 } arm32_boot_profile_t;
 
+enum { BQL_SLOW_MS = 250, BQL_EVENT_COUNT = 32 };
+
+typedef struct {
+	const char *site;
+	uint32_t tid, number, pc;
+	uint64_t started_ms;
+} bql_operation_t;
+
+typedef struct {
+	bql_operation_t operation;
+	uint64_t elapsed_ms;
+	int waiting;
+} bql_event_t;
+
 struct arm32_linux_impl {
 	guest_mem_t heap;
 	guest_mem_t return_trampoline;
@@ -915,6 +929,9 @@ struct arm32_linux_impl {
 	uint32_t fault_memory_lr;
 	host_mutex_t state_lock;
 	host_mutex_t bql;
+	bql_operation_t bql_owner;
+	bql_event_t bql_events[BQL_EVENT_COUNT];
+	atomic_uint bql_write, bql_read, bql_dropped;
 	host_cond_t read_done;
 	unsigned read_waiters;
 	host_cond_t execution_cond;
@@ -1332,10 +1349,66 @@ static arm32_linux_impl_t *implementation(const arm32_linux_t *linux)
 	return linux ? (arm32_linux_impl_t *)linux->implementation : NULL;
 }
 
-static void lock_guest_execution(
-	arm32_linux_impl_t *impl, arm32_linux_thread_t *thread)
+/* The BQL serializes producers. The session worker consumes copies only,
+ * so a slow log write can never delay a lock handoff. */
+static void bql_record(arm32_linux_impl_t *impl, bql_operation_t op,
+                       uint64_t now, int waiting)
 {
+	if (now < op.started_ms || now - op.started_ms < BQL_SLOW_MS) return;
+	unsigned write = atomic_load_explicit(&impl->bql_write, memory_order_relaxed);
+	if (write - atomic_load_explicit(&impl->bql_read, memory_order_acquire) >= BQL_EVENT_COUNT) {
+		atomic_fetch_add_explicit(&impl->bql_dropped, 1, memory_order_relaxed);
+		return;
+	}
+	impl->bql_events[write % BQL_EVENT_COUNT] =
+		(bql_event_t){op, now - op.started_ms, waiting};
+	atomic_store_explicit(&impl->bql_write, write + 1, memory_order_release);
+}
+
+void arm32_linux_drain_lock_events(arm32_linux_t *linux)
+{
+	arm32_linux_impl_t *impl = implementation(linux);
+	if (!impl) return;
+	unsigned read = atomic_load_explicit(&impl->bql_read, memory_order_relaxed);
+	unsigned end = atomic_load_explicit(&impl->bql_write, memory_order_acquire);
+	while (read != end) {
+		bql_event_t event = impl->bql_events[read % BQL_EVENT_COUNT];
+		atomic_store_explicit(&impl->bql_read, ++read, memory_order_release);
+		bql_operation_t op = event.operation;
+		uint64_t epoch = impl->diagnostic_epoch_ns / UINT64_C(1000000);
+		(void)kiki_run_log_printf("runtime.log",
+			"[arm32-lock] %s start_ms=%llu elapsed_ms=%llu site=%s tid=%u syscall=%d pc=0x%08x\n",
+			event.waiting ? "wait" : "hold",
+			(unsigned long long)(op.started_ms >= epoch ? op.started_ms - epoch : 0),
+			(unsigned long long)event.elapsed_ms, op.site, op.tid, (int32_t)op.number, op.pc);
+	}
+	if (atomic_load_explicit(&impl->bql_dropped, memory_order_relaxed))
+		(void)kiki_run_log_printf("runtime.log", "[arm32-lock] dropped=%u\n",
+			atomic_exchange_explicit(&impl->bql_dropped, 0, memory_order_relaxed));
+}
+
+static void bql_lock(arm32_linux_impl_t *impl, const char *site,
+                     uint32_t tid, uint32_t number, uint32_t pc)
+{
+	bql_operation_t op = {site, tid, number, pc, host_now_ms()};
 	host_mutex_lock(&impl->bql);
+	uint64_t now = host_now_ms();
+	bql_record(impl, op, now, 1);
+	op.started_ms = now;
+	impl->bql_owner = op;
+}
+
+static void bql_unlock(arm32_linux_impl_t *impl)
+{
+	bql_record(impl, impl->bql_owner, host_now_ms(), 0);
+	host_mutex_unlock(&impl->bql);
+}
+
+static void lock_guest_execution(
+	arm32_linux_impl_t *impl, arm32_linux_thread_t *thread,
+	const char *site, uint32_t number, uint32_t pc)
+{
+	bql_lock(impl, site, thread->tid, number, pc);
 	/* Linux may clear the local monitor whenever a task is rescheduled. Kiki
 	 * must do so because another CPU may have written the shared
 	 * reservation granule while this guest thread was not executing. */
@@ -1343,6 +1416,13 @@ static void lock_guest_execution(
 		(void)kiki_cpu_clear_exclusive(thread->cpu);
 		impl->last_guest_cpu = thread->cpu;
 	}
+}
+
+static void resume_guest_execution(
+	arm32_linux_impl_t *impl, arm32_linux_thread_t *thread, const char *site)
+{
+	lock_guest_execution(impl, thread, site, thread->last_syscall,
+	                     (uint32_t)thread->last_syscall_pc);
 }
 
 static int process_stopping(arm32_linux_impl_t *impl);
@@ -2408,7 +2488,7 @@ static void reacquire_guest_execution_after_explicit_wait(
 	kiki_cpu_t *saved_cpu)
 {
 	thread_begin_bql_wait(thread);
-	lock_guest_execution(impl, thread);
+	resume_guest_execution(impl, thread, __func__);
 	thread_acquired_bql(thread);
 	impl->dispatch_cpu = saved_cpu;
 	impl->dispatch_thread = thread;
@@ -2590,7 +2670,7 @@ static int wait_for_io_event(
 	impl->io_waiter_head = &waiter;
 	impl->io_waiter_mask |= wait_mask;
 	impl->io_waiters++;
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	if (!already_ready && !waiter.woken) {
 		boot_clock_maybe_advance_locked(impl, sleeping_thread, &wakes);
 		if (wakes.wake_futex || wakes.wake_uart) {
@@ -2668,7 +2748,7 @@ static int wait_for_io_event(
 		}
 	}
 	host_mutex_unlock(&impl->state_lock);
-	lock_guest_execution(impl, sleeping_thread);
+	resume_guest_execution(impl, sleeping_thread, __func__);
 	impl->dispatch_cpu = sleeping_cpu;
 	impl->dispatch_thread = sleeping_thread;
 	thread_end_explicit_wait(sleeping_thread);
@@ -3215,14 +3295,14 @@ int arm32_linux_guest_write(
 	if (!impl || !impl->main_thread || (!source && length) ||
 	    (uint64_t)address + length > (uint64_t)UINT32_MAX + 1u)
 		return -1;
-	host_mutex_lock(&impl->bql);
+	bql_lock(impl, __func__, 0, UINT32_MAX, 0);
 	topology_begin(impl);
 	int result =
 		!length || kiki_cpu_write_memory(impl->main_thread->cpu, address, source, length) ==
 			KIKI_CPU_OK
 		? 0 : -1;
 	topology_end(impl);
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	return result;
 }
 
@@ -3273,11 +3353,11 @@ int arm32_linux_guest_snapshot(
 	arm32_linux_impl_t *impl = implementation(linux);
 	if (!impl || !impl->main_thread || !snapshot)
 		return -1;
-	host_mutex_lock(&impl->bql);
+	bql_lock(impl, __func__, 0, UINT32_MAX, 0);
 	execution_quiesce_begin(impl);
 	int result = snapshot(snapshot_user, snapshot_read, impl);
 	execution_quiesce_end(impl);
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	return result;
 }
 
@@ -3288,12 +3368,12 @@ int arm32_linux_guest_mutation(
 	arm32_linux_impl_t *impl = implementation(linux);
 	if (!impl || !impl->main_thread || !mutation)
 		return -1;
-	host_mutex_lock(&impl->bql);
+	bql_lock(impl, __func__, 0, UINT32_MAX, 0);
 	topology_begin(impl);
 	int result = mutation(
 		mutation_user, snapshot_read, mutation_write, impl);
 	topology_end(impl);
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	return result;
 }
 
@@ -3406,12 +3486,12 @@ int arm32_linux_memory_regions(
 	if (!impl || !impl->main_thread || !region_count || !topology_generation ||
 	    (!regions && region_capacity))
 		return -1;
-	host_mutex_lock(&impl->bql);
+	bql_lock(impl, __func__, 0, UINT32_MAX, 0);
 	execution_quiesce_begin(impl);
 	int result = arm32_memory_regions_locked(
 		impl, regions, region_capacity, region_count, topology_generation);
 	execution_quiesce_end(impl);
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	return result;
 }
 
@@ -3434,7 +3514,7 @@ int arm32_linux_guest_compare_and_write(
 	uint8_t *observed_bytes = (uint8_t *)malloc(length);
 	if (!observed_bytes)
 		return -1;
-	host_mutex_lock(&impl->bql);
+	bql_lock(impl, __func__, 0, UINT32_MAX, 0);
 	topology_begin(impl);
 	size_t region_count = 0;
 	uint64_t generation = 0;
@@ -3483,7 +3563,7 @@ int arm32_linux_guest_compare_and_write(
 	free(regions);
 finished:
 	topology_end(impl);
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	free(observed_bytes);
 	return result;
 }
@@ -4591,7 +4671,7 @@ static host_io_wait_t begin_io_wait(arm32_linux_impl_t *impl, uint32_t kind)
 	}
 	if (wait.thread) {
 		thread_begin_explicit_wait(wait.thread, ARM32_LINUX_THREAD_WAIT_POLL);
-		host_mutex_unlock(&impl->bql);
+		bql_unlock(impl);
 	}
 	return wait;
 }
@@ -5059,8 +5139,13 @@ static int fd_ready(arm32_linux_impl_t *impl, int fd)
 	kiki_cpu_t *cpu = impl->dispatch_cpu;
 	thread_begin_explicit_wait(thread, ARM32_LINUX_THREAD_WAIT_POLL);
 	impl->read_waiters++;
+	/* The condition wait releases the BQL. Exclude sleep from both intervals. */
+	bql_operation_t owner = impl->bql_owner;
+	bql_record(impl, owner, host_now_ms(), 0);
 	while (entry->reading && entry->file_id == id)
 		host_cond_wait(&impl->read_done, &impl->bql);
+	owner.started_ms = host_now_ms();
+	impl->bql_owner = owner;
 	impl->read_waiters--;
 	impl->dispatch_thread = thread;
 	impl->dispatch_cpu = cpu;
@@ -5370,7 +5455,7 @@ static int32_t wait_for_uart_input(
 		mark_thread_waking_locked(impl, sleeping_thread);
 	}
 	host_mutex_unlock(&impl->state_lock);
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	if (wakes.wake_uart)
 		signal_uart_ready_locked(impl);
 	int skip_wait = 0;
@@ -5511,7 +5596,7 @@ static int32_t uart_write_bytes(
 		 * Lighting has no external wakeup; retry its bounded chunk promptly. */
 		uint64_t bp_uw_start = boot_profile_wait_enter(impl, !external_wait, external_wait);
 		thread_begin_explicit_wait(sleeping_thread, ARM32_LINUX_THREAD_WAIT_UART);
-		host_mutex_unlock(&impl->bql);
+		bql_unlock(impl);
 		impl->node_request_space_waiters++;
 		(void)host_cond_timedwait(&impl->node_request_space, &impl->uart_lock,
 			external_wait ? 50u : 1u);
@@ -5521,7 +5606,7 @@ static int32_t uart_write_bytes(
 			boot_profile_wait_exit(impl, sleeping_thread, ARM32_BOOT_WAIT_UART,
 				sleeping_thread ? sleeping_thread->current_pc : 0u,
 				bp_uw_start, !external_wait, external_wait, 1);
-		lock_guest_execution(impl, sleeping_thread);
+		resume_guest_execution(impl, sleeping_thread, __func__);
 		impl->dispatch_cpu = sleeping_cpu;
 		impl->dispatch_thread = sleeping_thread;
 		thread_end_explicit_wait(sleeping_thread);
@@ -6161,7 +6246,7 @@ static host_service_call_t begin_host_service(arm32_linux_impl_t *impl)
 	call.bp_start = boot_profile_wait_enter(impl, 0, 1);
 	if (call.thread) {
 		thread_begin_explicit_wait(call.thread, ARM32_LINUX_THREAD_WAIT_POLL);
-		host_mutex_unlock(&impl->bql);
+		bql_unlock(impl);
 	}
 	host_mutex_lock(&impl->service_lock);
 	if (ticket != impl->service_serving_ticket) {
@@ -6180,7 +6265,7 @@ static void end_host_service(arm32_linux_impl_t *impl, host_service_call_t call)
 			call.thread ? call.thread->current_pc : 0u,
 			call.bp_start, 0, 1, call.thread != NULL);
 	if (call.thread) {
-		lock_guest_execution(impl, call.thread);
+		resume_guest_execution(impl, call.thread, __func__);
 		impl->dispatch_cpu = call.cpu;
 		impl->dispatch_thread = call.thread;
 		thread_end_explicit_wait(call.thread);
@@ -7378,7 +7463,7 @@ static void handoff_after_spi_poll(arm32_linux_impl_t *impl)
 			polling_thread->timed_wait_deadline_ns = deadline_clock_ns;
 			polling_thread->timed_wait_cond = wait_cond;
 		}
-		host_mutex_unlock(&impl->bql);
+		bql_unlock(impl);
 		boot_clock_maybe_advance_locked(impl, polling_thread, &wakes);
 		if (wakes.wake_futex || wakes.wake_uart) {
 			host_mutex_unlock(&impl->state_lock);
@@ -7418,7 +7503,7 @@ static void handoff_after_spi_poll(arm32_linux_impl_t *impl)
 		uint64_t bp_spi_start = boot_profile_wait_enter(impl, 1, 0);
 		thread_begin_explicit_wait(
 			polling_thread, ARM32_LINUX_THREAD_WAIT_POLL);
-		host_mutex_unlock(&impl->bql);
+		bql_unlock(impl);
 		host_sleep_us(ARM32_SPI_POLL_HANDOFF_US);
 		if (bp_spi_start)
 			boot_profile_wait_exit(impl, polling_thread, ARM32_BOOT_WAIT_SPI,
@@ -7429,7 +7514,7 @@ static void handoff_after_spi_poll(arm32_linux_impl_t *impl)
 	 * the BQL fairness handoff, but retain the lock-contention duration in the
 	 * scheduler diagnostics. */
 	uint64_t bql_wait_started_ns = monotonic_nanoseconds();
-	lock_guest_execution(impl, polling_thread);
+	resume_guest_execution(impl, polling_thread, __func__);
 	thread_account_bql_wait(polling_thread, bql_wait_started_ns);
 	impl->dispatch_cpu = polling_cpu;
 	impl->dispatch_thread = polling_thread;
@@ -9930,7 +10015,7 @@ static int32_t futex_wait(
 	/* Keep futex_lock held until the BQL is released. A waker can acquire the
 	 * BQL next, but cannot inspect the queue until the condition wait atomically
 	 * releases futex_lock, so compare/enqueue/park cannot lose a wake. */
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	if (wakes.wake_futex)
 		guest_futex_broadcast_timed_locked(&impl->futex_table);
 	if (wakes.wake_uart && impl->uart_sync_initialized) {
@@ -10000,7 +10085,7 @@ static int32_t futex_wait(
 			pc, bp_futex_start, has_deadline, 0, 1);
 	/* Never reacquire the BQL while holding futex_lock: a waker owns the BQL
 	 * before it takes futex_lock. */
-	lock_guest_execution(impl, sleeping_thread);
+	resume_guest_execution(impl, sleeping_thread, __func__);
 	impl->dispatch_cpu = sleeping_cpu;
 	impl->dispatch_thread = sleeping_thread;
 	thread->checkpoint_futex_requeued = (result == -L_EINTR && was_requeued);
@@ -10245,7 +10330,7 @@ static int32_t sys_nanosleep(
 		sleeping_thread->timed_wait_deadline_ns = deadline_clock_ns;
 		sleeping_thread->timed_wait_cond = wait_cond;
 	}
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	boot_clock_maybe_advance_locked(impl, sleeping_thread, &wakes);
 	if (wakes.wake_futex || wakes.wake_uart) {
 		host_mutex_unlock(&impl->state_lock);
@@ -10286,7 +10371,7 @@ static int32_t sys_nanosleep(
 	if (bp_ns_start)
 		boot_profile_wait_exit(impl, sleeping_thread, ARM32_BOOT_WAIT_NANOSLEEP,
 			pc, bp_ns_start, 1, 0, 1);
-	lock_guest_execution(impl, sleeping_thread);
+	resume_guest_execution(impl, sleeping_thread, __func__);
 	impl->dispatch_cpu = sleeping_cpu;
 	impl->dispatch_thread = sleeping_thread;
 	thread_end_explicit_wait(sleeping_thread);
@@ -10311,9 +10396,9 @@ static int32_t sys_sched_yield(arm32_linux_impl_t *impl)
 	arm32_linux_thread_t *yielding_thread = impl->dispatch_thread;
 	/* sched_yield is an advisory handoff, but it must release the cooperative
 	 * execution lock so another guest engine can actually run in-process. */
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	host_thread_yield();
-	lock_guest_execution(impl, yielding_thread);
+	resume_guest_execution(impl, yielding_thread, __func__);
 	impl->dispatch_cpu = yielding_cpu;
 	impl->dispatch_thread = yielding_thread;
 	return 0;
@@ -14647,14 +14732,14 @@ static void futex_clear_tid_and_wake(arm32_linux_thread_t *thread)
 	arm32_linux_impl_t *impl = thread->process;
 	if (!thread->clear_tid || !impl->futex_sync_initialized)
 		return;
-	host_mutex_lock(&impl->bql);
+	bql_lock(impl, __func__, 0, UINT32_MAX, 0);
 	host_mutex_lock(&impl->futex_lock);
 	if (guest_futex_write_word_cpu(thread->cpu, thread->clear_tid, 0u) == 0)
 		(void)futex_wake_with_dependency_trace_locked(
 			impl, thread, UINT32_MAX, thread->clear_tid, 1u,
 			ARM32_FUTEX_BITSET_MATCH_ANY);
 	host_mutex_unlock(&impl->futex_lock);
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 }
 
 static void finish_thread(arm32_linux_thread_t *thread)
@@ -14717,7 +14802,7 @@ static void run_thread(arm32_linux_thread_t *thread)
 		int concurrent = impl->concurrent_execution;
 		if (!concurrent) {
 			thread_begin_bql_wait(thread);
-			lock_guest_execution(impl, thread);
+			lock_guest_execution(impl, thread, __func__, UINT32_MAX, 0);
 			thread_acquired_bql(thread);
 			thread->execution_holds_bql = 1;
 		} else {
@@ -14735,7 +14820,7 @@ static void run_thread(arm32_linux_thread_t *thread)
 				execution_leave(thread);
 			if (thread->execution_holds_bql) {
 				thread->execution_holds_bql = 0;
-				host_mutex_unlock(&impl->bql);
+				bql_unlock(impl);
 			}
 			break;
 		}
@@ -14746,7 +14831,7 @@ static void run_thread(arm32_linux_thread_t *thread)
 				execution_leave(thread);
 			if (thread->execution_holds_bql) {
 				thread->execution_holds_bql = 0;
-				host_mutex_unlock(&impl->bql);
+				bql_unlock(impl);
 			}
 			continue;
 		}
@@ -14834,7 +14919,7 @@ static void run_thread(arm32_linux_thread_t *thread)
 		if (thread->execution_holds_bql) {
 			yield_for_bql_waiter = bql_waiter_pending(impl, thread);
 			thread->execution_holds_bql = 0;
-			host_mutex_unlock(&impl->bql);
+			bql_unlock(impl);
 		}
 		if (thread->run_error != KIKI_CPU_OK) {
 			uint32_t stopped_cpsr = 0, instruction = 0;
@@ -15136,7 +15221,7 @@ static int checkpoint_begin(
 		impl->execution_waiters--;
 	}
 	host_mutex_unlock(&impl->state_lock);
-	host_mutex_lock(&impl->bql);
+	bql_lock(impl, __func__, 0, UINT32_MAX, 0);
 	return 0;
 
 refused:
@@ -15162,7 +15247,7 @@ refused:
 
 static void checkpoint_end(arm32_linux_impl_t *impl)
 {
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	host_mutex_lock(&impl->state_lock);
 	atomic_store_explicit(
 		&impl->checkpoint_requested, 0, memory_order_release);
@@ -16337,7 +16422,7 @@ static void checkpoint_retire_current_children(
 	/* Retiring workers are parked outside the process BQL. Release it while
 	 * joining so they can observe the retirement request without running guest
 	 * code or applying clear_tid/futex exit side effects to restored memory. */
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	for (arm32_linux_thread_t *thread = impl->threads; thread;
 	     thread = thread->next) {
 		if (thread->checkpoint_retire && thread->host_thread) {
@@ -16345,7 +16430,7 @@ static void checkpoint_retire_current_children(
 			thread->host_thread = NULL;
 		}
 	}
-	host_mutex_lock(&impl->bql);
+	bql_lock(impl, __func__, 0, UINT32_MAX, 0);
 
 	arm32_linux_thread_t *detached = NULL;
 	arm32_linux_thread_t *retained_head = NULL;
@@ -17976,7 +18061,7 @@ static int32_t sys_rt_sigtimedwait(
 				waiting_thread->timed_wait_cond = NULL;
 			}
 		}
-		host_mutex_unlock(&impl->bql);
+		bql_unlock(impl);
 		impl->timer_waiters++;
 		boot_clock_maybe_advance_locked(impl, waiting_thread, &wakes);
 		if (wakes.wake_futex || wakes.wake_uart) {
@@ -18611,7 +18696,7 @@ static int try_fast_arm32_syscall(
 			&cpsr, sizeof(cpsr));
 		int syscall_thumb = (cpsr & 0x20u) != 0 || thread->legacy_syscall_thumb;
 		execution_leave(thread);
-		lock_guest_execution(impl, thread);
+		lock_guest_execution(impl, thread, __func__, number, pc);
 		impl->dispatch_cpu = cpu;
 		impl->dispatch_thread = thread;
 		host_mutex_lock(&impl->state_lock);
@@ -18636,7 +18721,7 @@ static int try_fast_arm32_syscall(
 		host_mutex_unlock(&impl->state_lock);
 		if (execution_enter(thread) != 0)
 			stop_now = 1;
-		host_mutex_unlock(&impl->bql);
+		bql_unlock(impl);
 		if (stop && stop_now)
 			*stop = 1;
 	} else if (stop &&
@@ -18678,7 +18763,7 @@ static int32_t thread_dispatch(
 	int service_profile = acquired_bql && thread->service_profile;
 	uint64_t service_started = service_profile ? monotonic_nanoseconds() : 0;
 	if (acquired_bql)
-		lock_guest_execution(impl, thread);
+		lock_guest_execution(impl, thread, __func__, number, pc);
 	uint64_t service_locked = service_profile ? monotonic_nanoseconds() : 0;
 	uint64_t profile_locked = profile ? monotonic_nanoseconds() : 0;
 	if (topology)
@@ -18795,7 +18880,7 @@ static int32_t thread_dispatch(
 	if (resume_execution && execution_enter(thread) != 0 && stop)
 		*stop = 1;
 	if (acquired_bql)
-		host_mutex_unlock(&impl->bql);
+		bql_unlock(impl);
 	if (service_profile)
 		service_profile_record(thread, number, arguments[1], service_started,
 			service_locked, monotonic_nanoseconds());
@@ -18843,7 +18928,7 @@ int32_t arm32_linux_dispatch_internal(
 		if (stop) *stop = 1;
 		return -L_EINVAL;
 	}
-	lock_guest_execution(impl, thread);
+	lock_guest_execution(impl, thread, __func__, number, pc);
 	thread->execution_holds_bql = 1;
 	/* Compatibility-only recovery runs with the same registered CPU and BQL
 	 * as dispatch; canonical callers already supply architectural STATUS.T. */
@@ -18852,7 +18937,7 @@ int32_t arm32_linux_dispatch_internal(
 	int32_t result = thread_dispatch(thread, thread->cpu, number, arguments, pc, stop);
 	thread->legacy_syscall_thumb = 0;
 	thread->execution_holds_bql = 0;
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	return result;
 }
 
@@ -18892,6 +18977,9 @@ int arm32_linux_init_internal(
 	atomic_init(&impl->pause_started_host_ns, 0u);
 	atomic_init(&impl->paused_total_ns, 0u);
 	atomic_init(&impl->boot_clock_offset_ns, 0u);
+	atomic_init(&impl->bql_write, 0);
+	atomic_init(&impl->bql_read, 0);
+	atomic_init(&impl->bql_dropped, 0);
 	atomic_init(&impl->boot_ff_armed, 0);
 	atomic_init(&impl->boot_ff_disarmed, 0);
 	atomic_init(&impl->boot_startup_root_completed, 0);
@@ -19840,6 +19928,7 @@ void arm32_linux_destroy(arm32_linux_t *linux)
 	if (!impl) return;
 	arm32_linux_request_stop(linux);
 	arm32_linux_join_threads(linux);
+	arm32_linux_drain_lock_events(linux);
 	boot_profile_dump(impl);
 	if (impl->suppressed_enotdir_opens > 8u) {
 		(void)kiki_run_log_printf(
@@ -20516,13 +20605,13 @@ int arm32_linux_set_guest_tracing(arm32_linux_t *linux, int enabled)
 	if (!impl || !impl->guest_trace_point_count)
 		return -1;
 	enabled = enabled != 0;
-	host_mutex_lock(&impl->bql);
+	bql_lock(impl, __func__, 0, UINT32_MAX, 0);
 	topology_begin(impl);
 	host_mutex_lock(&impl->switch_trace_lock);
 	if (enabled == impl->guest_tracing) {
 		host_mutex_unlock(&impl->switch_trace_lock);
 		topology_end(impl);
-		host_mutex_unlock(&impl->bql);
+		bql_unlock(impl);
 		return 0;
 	}
 	if (enabled) {
@@ -20536,7 +20625,7 @@ int arm32_linux_set_guest_tracing(arm32_linux_t *linux, int enabled)
 						uninstall_guest_trace_hooks(installed);
 				host_mutex_unlock(&impl->switch_trace_lock);
 				topology_end(impl);
-				host_mutex_unlock(&impl->bql);
+				bql_unlock(impl);
 				return -1;
 			}
 		}
@@ -20550,7 +20639,7 @@ int arm32_linux_set_guest_tracing(arm32_linux_t *linux, int enabled)
 	}
 	host_mutex_unlock(&impl->switch_trace_lock);
 	topology_end(impl);
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	return 0;
 }
 
@@ -20562,13 +20651,13 @@ int arm32_linux_set_switch_translation_tracing(
 	              !impl->guest_trace_point_count))
 		return -1;
 	enabled = enabled != 0;
-	host_mutex_lock(&impl->bql);
+	bql_lock(impl, __func__, 0, UINT32_MAX, 0);
 	topology_begin(impl);
 	host_mutex_lock(&impl->switch_trace_lock);
 	if (enabled == impl->switch_translation_tracing) {
 		host_mutex_unlock(&impl->switch_trace_lock);
 		topology_end(impl);
-		host_mutex_unlock(&impl->bql);
+		bql_unlock(impl);
 		return 0;
 	}
 	if (enabled) {
@@ -20605,7 +20694,7 @@ int arm32_linux_set_switch_translation_tracing(
 					uninstall_switch_diagnostic_hooks(installed);
 				host_mutex_unlock(&impl->switch_trace_lock);
 				topology_end(impl);
-				host_mutex_unlock(&impl->bql);
+				bql_unlock(impl);
 				return -1;
 			}
 		}
@@ -20620,7 +20709,7 @@ int arm32_linux_set_switch_translation_tracing(
 				}
 				host_mutex_unlock(&impl->switch_trace_lock);
 				topology_end(impl);
-				host_mutex_unlock(&impl->bql);
+				bql_unlock(impl);
 				return -1;
 			}
 		}
@@ -20636,7 +20725,7 @@ int arm32_linux_set_switch_translation_tracing(
 	}
 	host_mutex_unlock(&impl->switch_trace_lock);
 	topology_end(impl);
-	host_mutex_unlock(&impl->bql);
+	bql_unlock(impl);
 	return 0;
 }
 
