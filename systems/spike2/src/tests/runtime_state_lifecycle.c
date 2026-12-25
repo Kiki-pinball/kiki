@@ -211,6 +211,13 @@ int main(int argc, char **argv)
 		"descriptor generation advances for an accepted start that later fails");
 	if (runtime) kiki_runtime_destroy(runtime);
 
+#if defined(_WIN32)
+	kiki_path_metadata_t shader_cache_metadata;
+	check(join_path(path, sizeof(path), state_path, "gl-shader-cache") == 0 &&
+	          kiki_path_stat(path, &shader_cache_metadata) != 0 && errno == ENOENT,
+	      "Windows startup leaves the table shader cache off disk");
+#endif
+
 	printf("\n%s\n", failures == 0 ? "RUNTIME STATE LIFECYCLE PASS" :
 	                                   "RUNTIME STATE LIFECYCLE FAIL");
 	return failures == 0 ? 0 : 1;

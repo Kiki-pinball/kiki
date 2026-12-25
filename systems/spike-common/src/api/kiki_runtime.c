@@ -367,7 +367,9 @@ static int create_runtime_state_layout(kiki_runtime_t *runtime)
 		"connectivity/dump/cores",
 		"data/nv",
 		"dev/shm",
+#if !defined(_WIN32)
 		"gl-shader-cache",
+#endif
 		"media",
 		"tmp/cache",
 		"tmp/kiki",
@@ -2695,15 +2697,20 @@ int32_t KIKI_CALL kiki_spike_create(
 			return KIKI_STATUS_INTERNAL_ERROR;
 		}
 	}
+	/* ANGLE can call the EGL blob callbacks synchronously inside glLinkProgram.
+	 * Keep table-directory I/O off the Windows render thread. The renderer
+	 * still accepts an explicit diagnostic KIKI_GL_SHADER_CACHE_DIR. */
+	const char *shader_cache_dir = NULL;
+#if !defined(_WIN32)
 	char shader_cache_path[KIKI_PATH_CAPACITY];
-	shader_cache_path[0] = '\0';
 	if (runtime->state_path[0]) {
 		int written = snprintf(
 			shader_cache_path, sizeof(shader_cache_path),
 			"%s/gl-shader-cache", runtime->state_path);
-		if (written < 0 || (size_t)written >= sizeof(shader_cache_path))
-			shader_cache_path[0] = '\0';
+		if (written > 0 && (size_t)written < sizeof(shader_cache_path))
+			shader_cache_dir = shader_cache_path;
 	}
+#endif
 	kiki_gl_renderer_config_t renderer_config = {
 		.width = display_width,
 		.height = display_height,
@@ -2730,7 +2737,7 @@ int32_t KIKI_CALL kiki_spike_create(
 		.emit_host_graphics_stats =
 			runtime->platform == KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF ? 1u : 0u,
 		.null_teximage_retains_video = runtime->machine && runtime->machine->retain_video,
-		.shader_cache_dir = shader_cache_path[0] ? shader_cache_path : NULL,
+		.shader_cache_dir = shader_cache_dir,
 	};
 	if (kiki_gl_renderer_create(
 	        &renderer_config, &runtime->gl_renderer) != 0) {
