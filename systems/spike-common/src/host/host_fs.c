@@ -2623,7 +2623,7 @@ static void probe_store_metadata(
 int kiki_host_fs_try_image_read(const kiki_host_fs_root_t *root,
 	const char *relative, kiki_host_fs_image_read_t *read)
 {
-	if (!read->now_ms || !root->initialized || root->archive || !root->cache_positives ||
+	if (!root->initialized || root->archive || !root->cache_positives ||
 	    !strcmp(relative, ".")) return 0;
 
 	/* Honour cached misses without manufacturing incomplete stat entries.
@@ -2636,9 +2636,10 @@ int kiki_host_fs_try_image_read(const kiki_host_fs_root_t *root,
 		errno = saved;
 		return -1;
 	}
-	if (!read->started_ms) read->started_ms = read->now_ms();
+	kiki_host_fs_image_read_t *timing = read->now_ms ? read : NULL;
+	if (timing && !timing->started_ms) timing->started_ms = timing->now_ms();
 	HANDLE handle = open_relative_timed(root, relative, GENERIC_READ | SYNCHRONIZE,
-		FILE_OPEN, FILE_NON_DIRECTORY_FILE, 1, read);
+		FILE_OPEN, FILE_NON_DIRECTORY_FILE, 1, timing);
 	if (handle == INVALID_HANDLE_VALUE) {
 		/* Directories and permission errors still need the normal resolver
 		 * to preserve directory opens and game-before-sysroot precedence. */
@@ -2650,7 +2651,7 @@ int kiki_host_fs_try_image_read(const kiki_host_fs_root_t *root,
 		return -1;
 	}
 	read->opened = 1;
-	read->file = stream_from_handle(handle, "rb", 0, read);
+	read->file = stream_from_handle(handle, "rb", 0, timing);
 	return 1;
 }
 #endif

@@ -4,6 +4,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Gadget Global Debug and VPX Debug both set this host flag. Cache it at
+ * session start for hot paths. It does not enable developer overrides. */
+static inline int kiki_debug_logs_enabled(void)
+{
+	const char *value = getenv("KIKI_LOG_NODEBUS");
+	return value && value[0] && strcmp(value, "0") != 0;
+}
+
 /* Developer diagnostics and tuning read from the environment: traces,
  * profiles, pacing and backend overrides. They are honoured only when the
  * process also has KIKI_DIAGNOSTICS=1, so a variable left in a user's

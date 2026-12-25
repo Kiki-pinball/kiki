@@ -827,8 +827,8 @@ struct kiki_gl_renderer {
 	atomic_uint_least64_t shader_cache_hits;
 	atomic_uint_least64_t shader_cache_misses;
 	atomic_uint_least64_t shader_cache_stores;
-	uint64_t link_count;
-	uint64_t link_ns_total;
+	uint64_t compile_count, compile_ns_total;
+	uint64_t link_count, link_ns_total;
 	atomic_uint_least64_t shared_gpu_presents;
 	uint64_t main_presents;
 	uint64_t window_presents;
@@ -838,6 +838,7 @@ struct kiki_gl_renderer {
 	uint32_t boot_trace_remaining_frames;
 	atomic_int boot_present_trace;
 	int video_request_trace;
+	int debug_logs;
 	int work_profile;
 	kiki_gl_work_profile_t work;
 	size_t work_queue_depth_max;
@@ -1049,6 +1050,7 @@ static void renderer_trace_video_request(
 static void renderer_log_present_fps(
 	kiki_gl_renderer_t *renderer, uint32_t read_fbo)
 {
+	if (!renderer->debug_logs) return;
 	uint64_t now = monotonic_microseconds();
 	if (!renderer->present_last_us) {
 		renderer->present_last_us = now;
@@ -8363,39 +8365,29 @@ static int execute_command(
 		else if (op == GL_OP_GL_DELETE_PROGRAM)
 			renderer->gl.glDeleteProgram(value.id);
 		else if (op == GL_OP_GL_COMPILE_SHADER) {
-			/* Boot-phase diagnostic: a guest may recompile its
-			 * whole shader set every boot (a cache in volatile
-			 * /tmp), and ANGLE's GLSL->D3D compile is a suspected
-			 * load-phase cost. Always-on: two counters and one
-			 * summary line per 64 compiles are effectively free. */
-			static uint64_t compile_count, compile_ns_total;
-			uint64_t started_ns = host_now_ns();
+			uint64_t start = renderer->debug_logs ? host_now_ns() : 0;
 			renderer->gl.glCompileShader(value.id);
-			compile_ns_total +=
-				host_now_ns() - started_ns;
-			compile_count++;
-			if ((compile_count & 63u) == 1u)
-				kiki_run_log_fprintf(stderr, "gl_daemon.log",
-				        "[renderer] shader compiles=%llu "
-				        "total_ms=%llu\n",
-				        (unsigned long long)compile_count,
-				        (unsigned long long)(compile_ns_total /
-				                             1000000ull));
+			if (renderer->debug_logs) {
+				renderer->compile_ns_total += host_now_ns() - start;
+				if ((++renderer->compile_count & 63u) == 1u)
+					kiki_run_log_fprintf(stderr, "gl_daemon.log",
+						"[renderer] shader compiles=%llu total_ms=%llu\n",
+						(unsigned long long)renderer->compile_count,
+						(unsigned long long)(renderer->compile_ns_total / 1000000ull));
+			}
 		} else if (op == GL_OP_GL_LINK_PROGRAM) {
-			uint64_t started_ns = host_now_ns();
+			uint64_t start = renderer->debug_logs ? host_now_ns() : 0;
 			renderer->gl.glLinkProgram(value.id);
-			uint64_t elapsed_ns = host_now_ns() - started_ns;
-			renderer->link_ns_total += elapsed_ns;
-			renderer->link_count++;
-			if ((renderer->link_count & 63u) == 1u ||
-			    elapsed_ns >= UINT64_C(250000000))
-				kiki_run_log_fprintf(stderr, "gl_daemon.log",
-				        "[renderer] program links=%llu "
-				        "total_ms=%llu last_ms=%llu blob_cache=%d\n",
-				        (unsigned long long)renderer->link_count,
-				        (unsigned long long)(renderer->link_ns_total / 1000000ull),
-				        (unsigned long long)(elapsed_ns / 1000000ull),
-				        renderer->blob_cache_attached);
+			if (renderer->debug_logs) {
+				uint64_t elapsed = host_now_ns() - start;
+				renderer->link_ns_total += elapsed;
+				if ((++renderer->link_count & 63u) == 1u || elapsed >= UINT64_C(250000000))
+					kiki_run_log_fprintf(stderr, "gl_daemon.log",
+						"[renderer] program links=%llu total_ms=%llu last_ms=%llu blob_cache=%d\n",
+						(unsigned long long)renderer->link_count,
+						(unsigned long long)(renderer->link_ns_total / 1000000ull),
+						(unsigned long long)(elapsed / 1000000ull), renderer->blob_cache_attached);
+			}
 		}
 		else if (op == GL_OP_GL_VALIDATE_PROGRAM)
 			renderer->gl.glValidateProgram(value.id);
@@ -9937,6 +9929,8 @@ static void reset_run_statistics(kiki_gl_renderer_t *renderer)
 	atomic_store_explicit(&renderer->shader_cache_hits, 0, memory_order_relaxed);
 	atomic_store_explicit(&renderer->shader_cache_misses, 0, memory_order_relaxed);
 	atomic_store_explicit(&renderer->shader_cache_stores, 0, memory_order_relaxed);
+	renderer->compile_count = 0;
+	renderer->compile_ns_total = 0;
 	renderer->link_count = 0;
 	renderer->link_ns_total = 0;
 	atomic_store_explicit(&renderer->shared_gpu_presents, 0, memory_order_relaxed);
@@ -9995,7 +9989,8 @@ int kiki_gl_renderer_create(
 	renderer->video_request_trace =
 		kiki_diagnostic_getenv("KIKI_GL_VIDEO_REQUEST_TRACE") != NULL;
 	const char *work_profile = kiki_diagnostic_getenv("KIKI_GL_WORK_PROFILE");
-	renderer->work_profile = !work_profile || strcmp(work_profile, "0") != 0;
+	renderer->work_profile = work_profile && !strcmp(work_profile, "1");
+	renderer->debug_logs = kiki_debug_logs_enabled() || renderer->work_profile;
 	/* The op table is logged with the work profile; a failed allocation only
 	 * leaves the diagnostic off. */
 	if (renderer->work_profile && kiki_diagnostic_getenv("KIKI_GL_OP_PROFILE"))

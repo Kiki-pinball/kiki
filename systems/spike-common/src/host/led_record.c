@@ -1,4 +1,5 @@
 #include "host/led_record.h"
+#include "host/diagnostic_env.h"
 #include "host/run_log.h"
 
 #include <stdio.h>
@@ -28,12 +29,6 @@ void kiki_led_record_context(kiki_led_record_t *record,
 	record->optional_mask_valid = optional_mask_valid;
 	record->optional_mask = optional_mask;
 	record->processing_disabled = processing_disabled;
-}
-
-static int led_record_env_enabled(void)
-{
-	const char *enabled = getenv("KIKI_LOG_NODEBUS");
-	return enabled && enabled[0] && strcmp(enabled, "0") != 0;
 }
 
 void kiki_nodebus_record_always(const char *platform, const char *profile_id,
@@ -66,7 +61,7 @@ void kiki_nodebus_record(const char *platform, const char *profile_id,
 	const char *domain, const char *stage, int slot, int command,
 	const uint8_t *bytes, size_t length)
 {
-	if (!led_record_env_enabled())
+	if (!kiki_debug_logs_enabled())
 		return;
 	kiki_nodebus_record_always(
 		platform, profile_id, domain, stage, slot, command, bytes, length);
@@ -83,7 +78,7 @@ kiki_led_record_t *kiki_led_record_begin_always(void)
 
 kiki_led_record_t *kiki_led_record_begin(void)
 {
-	if (!led_record_env_enabled())
+	if (!kiki_debug_logs_enabled())
 		return NULL;
 	return kiki_led_record_begin_always();
 }
@@ -112,7 +107,7 @@ void kiki_nodebus_input_record(const char *platform, const char *profile_id,
 	uint8_t slot, uint8_t command, const uint8_t *payload, size_t length,
 	uint8_t optional_valid, uint64_t optional_mask, int processing_disabled)
 {
-	if (!led_record_env_enabled())
+	if (!kiki_debug_logs_enabled())
 		return;
 	kiki_nodebus_input_record_always(
 		platform, profile_id, slot, command, payload, length,
@@ -197,7 +192,7 @@ void kiki_switch_input_record(const char *platform, const char *profile_id,
 	const char *address, const char *manual_id, const char *name,
 	uint8_t channel, uint8_t bit_index, int closed)
 {
-	if (!led_record_env_enabled())
+	if (!kiki_debug_logs_enabled())
 		return;
 	kiki_switch_input_record_always(
 		platform, profile_id, address, manual_id, name,

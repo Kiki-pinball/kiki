@@ -163,7 +163,7 @@ FILE *kiki_host_fs_open_extent(
 	const kiki_host_fs_root_t *root, const char *relative, int follow_links,
 	const char *mode, kiki_host_fs_extent_t *extent);
 /* A caller opening an immutable image may take the stream during lookup.
- * Timings accumulate across game and sysroot candidates. */
+ * When now_ms is set, timings accumulate across game and sysroot candidates. */
 typedef struct {
 	FILE *file;
 	int opened;

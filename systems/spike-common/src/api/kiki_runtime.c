@@ -24,17 +24,11 @@ static void runtime_end_device_access(kiki_runtime_t *runtime);
 static void runtime_begin_device_checkpoint(kiki_runtime_t *runtime);
 static void runtime_end_device_checkpoint(kiki_runtime_t *runtime);
 
-static uint8_t runtime_env_flag_enabled(const char *name)
-{
-	const char *value = getenv(name);
-	return value && value[0] && strcmp(value, "0") != 0 ? 1u : 0u;
-}
-
 void runtime_refresh_logging_flags(kiki_runtime_t *runtime)
 {
 	if (!runtime)
 		return;
-	runtime->log_nodebus = runtime_env_flag_enabled("KIKI_LOG_NODEBUS");
+	runtime->log_nodebus = kiki_debug_logs_enabled();
 	const char *boot_trace = kiki_diagnostic_getenv("KIKI_BOOT_PRESENT_TRACE");
 	runtime->boot_present_trace =
 		boot_trace && boot_trace[0] && strcmp(boot_trace, "0") != 0 ? 1u : 0u;
@@ -4158,7 +4152,7 @@ int32_t KIKI_CALL kiki_runtime_start(kiki_runtime_t *runtime)
 		if (video && strcmp(video, "gstreamer") == 0 && spike2_env_count + 2u <
 		    sizeof(spike2_envp) / sizeof(spike2_envp[0]))
 			spike2_envp[spike2_env_count++] = "KIKI_SPIKE2_VIDEO=gstreamer";
-		const char *adapter = getenv("KIKI_SPIKE2_VIDEO_ADAPTER");
+		const char *adapter = kiki_diagnostic_getenv("KIKI_SPIKE2_VIDEO_ADAPTER");
 		if (adapter && !strcmp(adapter, "0") && spike2_env_count + 2u <
 		    sizeof(spike2_envp) / sizeof(spike2_envp[0]))
 			spike2_envp[spike2_env_count++] = "KIKI_SPIKE2_VIDEO_ADAPTER=0";

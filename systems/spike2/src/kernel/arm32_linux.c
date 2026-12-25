@@ -793,6 +793,14 @@ typedef struct {
 	int waiting;
 } bql_event_t;
 
+typedef struct {
+	const char *reason;
+	int32_t result;
+	uint32_t flags;
+	uint64_t repeats;
+	char paths[512]; /* normalized path, then original path, both NUL-terminated */
+} open_failure_t;
+
 struct arm32_linux_impl {
 	guest_mem_t heap;
 	guest_mem_t return_trampoline;
@@ -884,7 +892,7 @@ struct arm32_linux_impl {
 	uint64_t uart_write_log_count;
 	uint64_t uart_read_log_count;
 	int uart_trace_enabled;
-	int nodebus_log_enabled;
+	int debug_logs;
 	uint64_t stdio_tap_calls[2];
 	uint64_t stdio_tap_bytes[2];
 	uint64_t diagnostic_epoch_ns;
@@ -1162,6 +1170,8 @@ struct arm32_linux_impl {
 	uint64_t guest_trace_point_hits[
 		ARM32_LINUX_GUEST_TRACE_POINT_CAPACITY];
 	uint64_t suppressed_enotdir_opens;
+	open_failure_t open_failures[64];
+	unsigned next_open_failure;
 	/* Always-maintained occupancy counters under state_lock so both boot
 	 * profiling and boot virtual-clock fast-forwarding share one truth. */
 	uint32_t sched_bql_waiters;
@@ -1368,7 +1378,7 @@ static void bql_record(arm32_linux_impl_t *impl, bql_operation_t op,
 void arm32_linux_drain_lock_events(arm32_linux_t *linux)
 {
 	arm32_linux_impl_t *impl = implementation(linux);
-	if (!impl) return;
+	if (!impl || !impl->debug_logs) return;
 	unsigned read = atomic_load_explicit(&impl->bql_read, memory_order_relaxed);
 	unsigned end = atomic_load_explicit(&impl->bql_write, memory_order_acquire);
 	while (read != end) {
@@ -1390,6 +1400,10 @@ void arm32_linux_drain_lock_events(arm32_linux_t *linux)
 static void bql_lock(arm32_linux_impl_t *impl, const char *site,
                      uint32_t tid, uint32_t number, uint32_t pc)
 {
+	if (!impl->debug_logs) {
+		host_mutex_lock(&impl->bql);
+		return;
+	}
 	bql_operation_t op = {site, tid, number, pc, host_now_ms()};
 	host_mutex_lock(&impl->bql);
 	uint64_t now = host_now_ms();
@@ -1400,7 +1414,8 @@ static void bql_lock(arm32_linux_impl_t *impl, const char *site,
 
 static void bql_unlock(arm32_linux_impl_t *impl)
 {
-	bql_record(impl, impl->bql_owner, host_now_ms(), 0);
+	if (impl->debug_logs)
+		bql_record(impl, impl->bql_owner, host_now_ms(), 0);
 	host_mutex_unlock(&impl->bql);
 }
 
@@ -2778,10 +2793,7 @@ static int checkpoint_trace_enabled(void)
 
 static int conagent_trace_enabled(const arm32_linux_impl_t *impl)
 {
-	if (impl)
-		return impl->nodebus_log_enabled;
-	const char *value = getenv("KIKI_LOG_NODEBUS");
-	return value && value[0] && strcmp(value, "0") != 0;
+	return impl ? impl->debug_logs : kiki_debug_logs_enabled();
 }
 
 static int guest_read(
@@ -4634,14 +4646,48 @@ static int32_t sys_rename(
 	return 0;
 }
 
-static int32_t log_open_failure(
+static void summarize_open_failure(const open_failure_t *entry)
+{
+	if (entry->repeats)
+		(void)kiki_run_log_printf("open_failures.log",
+			"[open-failures] suppressed %llu repeats of %s (%d) guest=[%s] raw=[%s] flags=0x%x\n",
+			(unsigned long long)entry->repeats, entry->reason, entry->result,
+			entry->paths, entry->paths + strlen(entry->paths) + 1, entry->flags);
+}
+
+static int32_t log_open_failure(arm32_linux_impl_t *impl,
 	const char *guest, const char *raw, uint32_t flags,
 	const char *reason, int32_t result)
 {
+	if (!impl->debug_logs) return result;
+	/* Under the guest lock. Only collapse exact repeats, never the open itself.
+	 * Oversized paths bypass the cache rather than matching on a prefix. */
+	size_t g = strlen(guest) + 1, r = strlen(raw) + 1;
+	if (g + r <= sizeof(impl->open_failures[0].paths)) {
+		const unsigned capacity = sizeof(impl->open_failures) / sizeof(impl->open_failures[0]);
+		for (unsigned i = 0; i < capacity; ++i) {
+			open_failure_t *prior = &impl->open_failures[i];
+			if (!prior->reason) break;
+			if (prior->flags == flags && prior->result == result &&
+			    !strcmp(prior->reason, reason) && !strcmp(prior->paths, guest) &&
+			    !strcmp(prior->paths + g, raw)) {
+				prior->repeats++;
+				return result;
+			}
+		}
+		open_failure_t *entry = &impl->open_failures[impl->next_open_failure++ % capacity];
+		summarize_open_failure(entry);
+		entry->reason = reason;
+		entry->flags = flags;
+		entry->result = result;
+		entry->repeats = 0;
+		memcpy(entry->paths, guest, g);
+		memcpy(entry->paths + g, raw, r);
+	}
 	(void)kiki_run_log_printf(
 		"open_failures.log",
 		"FAIL %s (%d) guest=[%s] raw=[%s] flags=0x%x\n",
-		reason, result, guest ? guest : "", raw ? raw : "", flags);
+		reason, result, guest, raw, flags);
 	return result;
 }
 
@@ -4694,13 +4740,13 @@ static FILE *finish_read_open(const guest_vfs_t *vfs, const char *resolved,
 	read_open_times_t *times)
 {
 	if (*origin == HOST_FS_STATE) {
-		times->lookup_done = host_now_ms();
+		if (times->image.now_ms) times->lookup_done = host_now_ms();
 		return guest_vfs_open_state_read(vfs, resolved, metadata, extent);
 	}
-	times->image.now_ms = host_now_ms;
 	const char *relative = guest_vfs_resolve_image_read(
 		vfs, resolved, host, capacity, metadata, origin, &times->image);
-	times->lookup_done = times->image.started_ms ? times->image.started_ms : host_now_ms();
+	if (times->image.now_ms)
+		times->lookup_done = times->image.started_ms ? times->image.started_ms : host_now_ms();
 	if (times->image.opened) return times->image.file;
 	if (!relative || metadata->is_directory)
 		return NULL;
@@ -4775,7 +4821,7 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 		    ((flags & 3u) != 0 ||
 		     (flags & (0100u | 01000u | 02000u)) != 0)) {
 			free(proc_buffer);
-			return log_open_failure(
+			return log_open_failure(impl,
 				guest, raw, flags, "EROFS(virtual-read-only)", -L_EROFS);
 		}
 		impl->fds[fd].type = FD_PROC_TEXT;
@@ -4793,7 +4839,7 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 	}
 	if (is_virtual_directory_path(guest)) {
 		if ((flags & 3u) != 0 || (flags & (0100u | 01000u | 02000u)) != 0)
-			return log_open_failure(
+			return log_open_failure(impl,
 				guest, raw, flags, "EISDIR(virtual-directory)", -L_EISDIR);
 		arm32_directory_t *directory = NULL;
 		int32_t result = guest_vfs_empty_directory(guest, &directory);
@@ -4830,13 +4876,13 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 			if (fs_trace_enabled())
 				fprintf(stderr, "[arm32-fs] open raw=%s guest=%s flags=0x%x -> -ENOENT cwd=%s\n",
 				        raw, guest, flags, impl->vfs.cwd);
-			return log_open_failure(
+			return log_open_failure(impl,
 				guest, raw, flags, "ENOENT(writable-create)", -L_ENOENT);
 		}
 		if (fs_trace_enabled())
 			fprintf(stderr, "[arm32-fs] open raw=%s guest=%s flags=0x%x -> -EROFS\n",
 			        raw, guest, flags);
-		return log_open_failure(
+		return log_open_failure(impl,
 			guest, raw, flags, "EROFS(read-only-fs)", -L_EROFS);
 	}
 	uint64_t bp_resolve_start = bp_open_start ? monotonic_nanoseconds() : 0u;
@@ -4866,10 +4912,10 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 			&metadata, &origin, resolved) >= 0;
 		if (exists) {
 			host_io_wait_t wait = begin_io_wait(impl, ARM32_BOOT_WAIT_IO_INDEF);
-			times->io_start = host_now_ms();
+			if (impl->debug_logs) times->io_start = host_now_ms();
 			file = finish_read_open(&impl->vfs, resolved, host, sizeof(host),
 				&metadata, &origin, &extent, times);
-			times->open_done = host_now_ms();
+			if (impl->debug_logs) times->open_done = host_now_ms();
 			end_io_wait(impl, wait);
 			exists = origin != HOST_FS_NONE;
 			/* Another worker could have allocated our tentative slot. */
@@ -4892,7 +4938,7 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 			if (fs_trace_enabled())
 				fprintf(stderr, "[arm32-fs] open raw=%s guest=%s flags=0x%x -> -ENOENT cwd=%s\n",
 				        raw, guest, flags, impl->vfs.cwd);
-			int32_t rc = log_open_failure(
+			int32_t rc = log_open_failure(impl,
 				guest, raw, flags, "ENOENT(readonly)", -L_ENOENT);
 			if (bp_open_start) {
 				uint64_t now = monotonic_nanoseconds();
@@ -4904,7 +4950,7 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 		}
 	} else if (metadata.is_directory) {
 		if (writable)
-			return log_open_failure(
+			return log_open_failure(impl,
 				guest, raw, flags, "EISDIR(writable-dir)", -L_EISDIR);
 		arm32_directory_t *directory = NULL;
 		int32_t result = open_directory(
@@ -4930,10 +4976,11 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 		return fd;
 	}
 	if (flags & ARM32_O_DIRECTORY) {
+		if (!impl->debug_logs && !bp_open_start) return -L_ENOTDIR;
 		uint64_t bp_log_start = bp_open_start ? monotonic_nanoseconds() : 0u;
 		int32_t rc = -L_ENOTDIR;
 		if (impl->suppressed_enotdir_opens < 8u) {
-			rc = log_open_failure(
+			rc = log_open_failure(impl,
 				guest, raw, flags, "ENOTDIR(O_DIRECTORY)", -L_ENOTDIR);
 		}
 		impl->suppressed_enotdir_opens++;
@@ -5000,7 +5047,7 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 		if (fs_trace_enabled())
 			fprintf(stderr, "[arm32-fs] open raw=%s guest=%s host=%s flags=0x%x -> %d\n",
 			        raw, guest, host, flags, result);
-		return log_open_failure(
+		return log_open_failure(impl,
 			guest, raw, flags, "host_open_failed", result);
 	}
 	uint32_t effective_mode = exists ? metadata.mode :
@@ -5067,6 +5114,9 @@ static int32_t sys_open(arm32_linux_impl_t *impl, uint32_t path_address,
 
 	/* Keep ordinary opens silent and only record the guest-side name. */
 	read_open_times_t times = {0};
+	if (!impl->debug_logs)
+		return open_guest_path(impl, raw, guest, flags, requested_mode, &times);
+	times.image.now_ms = host_now_ms;
 	const uint64_t started = host_now_ms();
 	int32_t result = open_guest_path(impl, raw, guest, flags, requested_mode, &times);
 	const uint64_t finished = host_now_ms();
@@ -5141,11 +5191,13 @@ static int fd_ready(arm32_linux_impl_t *impl, int fd)
 	impl->read_waiters++;
 	/* The condition wait releases the BQL. Exclude sleep from both intervals. */
 	bql_operation_t owner = impl->bql_owner;
-	bql_record(impl, owner, host_now_ms(), 0);
+	if (impl->debug_logs) bql_record(impl, owner, host_now_ms(), 0);
 	while (entry->reading && entry->file_id == id)
 		host_cond_wait(&impl->read_done, &impl->bql);
-	owner.started_ms = host_now_ms();
-	impl->bql_owner = owner;
+	if (impl->debug_logs) {
+		owner.started_ms = host_now_ms();
+		impl->bql_owner = owner;
+	}
 	impl->read_waiters--;
 	impl->dispatch_thread = thread;
 	impl->dispatch_cpu = cpu;
@@ -6139,7 +6191,7 @@ static int32_t sys_kiki_video_write(
 	size_t response_bytes = 0;
 	uint64_t exchange = begin_device_exchange(impl, entry);
 	host_io_wait_t wait = begin_io_wait(impl, ARM32_BOOT_WAIT_VIDEO);
-	uint64_t started = host_now_ms();
+	uint64_t started = impl->debug_logs ? host_now_ms() : 0;
 	int error = 0;
 	if (open_media) {
 		FILE *file = media_reader(media_pin, &extent);
@@ -6155,7 +6207,7 @@ static int32_t sys_kiki_video_write(
 	}
 	free(request);
 	/* Only record outliers, while the guest execution lock is released. */
-	uint64_t elapsed = host_now_ms() - started;
+	uint64_t elapsed = impl->debug_logs ? host_now_ms() - started : 0;
 	if (elapsed >= 100) {
 		const char *operation = "exchange";
 		switch (media_header.op) {
@@ -19016,11 +19068,7 @@ int arm32_linux_init_internal(
 				atomic_init(&impl->boot_profile->startup_hook_hits, 0u);
 		}
 	}
-	{
-		const char *nodebus = getenv("KIKI_LOG_NODEBUS");
-		impl->nodebus_log_enabled =
-			nodebus && nodebus[0] && strcmp(nodebus, "0") != 0;
-	}
+	impl->debug_logs = kiki_debug_logs_enabled();
 	linux->implementation = impl;
 	dependency_trace_configure(impl);
 	host_mutex_init(&impl->state_lock);
@@ -19930,7 +19978,9 @@ void arm32_linux_destroy(arm32_linux_t *linux)
 	arm32_linux_join_threads(linux);
 	arm32_linux_drain_lock_events(linux);
 	boot_profile_dump(impl);
-	if (impl->suppressed_enotdir_opens > 8u) {
+	for (size_t i = 0; i < sizeof(impl->open_failures) / sizeof(impl->open_failures[0]); ++i)
+		summarize_open_failure(&impl->open_failures[i]);
+	if (impl->debug_logs && impl->suppressed_enotdir_opens > 8u) {
 		(void)kiki_run_log_printf(
 			"open_failures.log",
 			"[open-failures] suppressed %llu additional ENOTDIR(O_DIRECTORY) probes\n",
