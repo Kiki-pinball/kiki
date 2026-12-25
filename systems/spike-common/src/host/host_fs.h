@@ -162,6 +162,21 @@ FILE *kiki_host_fs_open(
 FILE *kiki_host_fs_open_extent(
 	const kiki_host_fs_root_t *root, const char *relative, int follow_links,
 	const char *mode, kiki_host_fs_extent_t *extent);
+/* A caller opening an immutable image may take the stream during lookup.
+ * Timings accumulate across game and sysroot candidates. */
+typedef struct {
+	FILE *file;
+	int opened;
+	uint64_t (*now_ms)(void);
+	uint64_t started_ms;
+	uint64_t create_ms, root_ms, path_ms, fallback_ms, descriptor_ms, stream_ms;
+} kiki_host_fs_image_read_t;
+
+#ifdef _WIN32
+/* 1: opened, 0: use normal metadata lookup, -1: missing. */
+int kiki_host_fs_try_image_read(const kiki_host_fs_root_t *root,
+	const char *relative, kiki_host_fs_image_read_t *read);
+#endif
 int kiki_host_fs_stream_identity(FILE *stream, uint64_t *identity);
 int kiki_host_fs_stream_metadata(
 	FILE *stream, kiki_host_fs_metadata_t *metadata);

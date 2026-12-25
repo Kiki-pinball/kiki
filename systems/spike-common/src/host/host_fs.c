@@ -179,11 +179,27 @@ typedef struct {
 	wchar_t filesystem_name[64];
 } kiki_file_fs_attribute_information_t;
 
+static INIT_ONCE nt_once = INIT_ONCE_STATIC_INIT;
+static kiki_nt_create_file_t nt_create;
+static kiki_rtl_status_to_dos_error_t nt_to_dos;
+
+static BOOL CALLBACK resolve_nt_files(PINIT_ONCE once, PVOID parameter, PVOID *context)
+{
+	(void)once;
+	(void)parameter;
+	(void)context;
+	HMODULE module = GetModuleHandleW(L"ntdll.dll");
+	if (module) {
+		nt_create = (kiki_nt_create_file_t)(void *)GetProcAddress(module, "NtCreateFile");
+		nt_to_dos = (kiki_rtl_status_to_dos_error_t)(void *)GetProcAddress(module, "RtlNtStatusToDosError");
+	}
+	return TRUE;
+}
+
 static kiki_nt_create_file_t nt_create_file(void)
 {
-	HMODULE module = GetModuleHandleW(L"ntdll.dll");
-	return module ? (kiki_nt_create_file_t)(void *)
-		GetProcAddress(module, "NtCreateFile") : NULL;
+	InitOnceExecuteOnce(&nt_once, resolve_nt_files, NULL, NULL);
+	return nt_create;
 }
 
 static void windows_errno(DWORD error)
@@ -283,28 +299,29 @@ static int windows_metadata_from_handle(
 
 static int nt_status_errno(NTSTATUS status)
 {
-	HMODULE module = GetModuleHandleW(L"ntdll.dll");
-	kiki_rtl_status_to_dos_error_t convert = module
-		? (kiki_rtl_status_to_dos_error_t)(void *)
-			GetProcAddress(module, "RtlNtStatusToDosError")
-		: NULL;
-	ULONG error = convert ? convert(status) : ERROR_ACCESS_DENIED;
+	InitOnceExecuteOnce(&nt_once, resolve_nt_files, NULL, NULL);
+	ULONG error = nt_to_dos ? nt_to_dos(status) : ERROR_ACCESS_DENIED;
 	windows_errno((DWORD)error);
 	return -1;
 }
 
-static wchar_t *relative_wide(const char *relative)
+static wchar_t *relative_wide(const char *relative, UNICODE_STRING *name)
 {
 	if (!valid_relative(relative)) return NULL;
 	wchar_t *wide = kiki_utf8_windows(relative);
 	if (!wide) return NULL;
-	for (wchar_t *cursor = wide; *cursor; cursor++)
+	wchar_t *cursor = wide;
+	for (; *cursor; cursor++)
 		if (*cursor == L'/') *cursor = L'\\';
-	if (wcslen(wide) > UINT16_MAX / sizeof(wchar_t)) {
+	size_t length = (size_t)(cursor - wide);
+	if (length > UINT16_MAX / sizeof(wchar_t)) {
 		free(wide);
 		errno = ENAMETOOLONG;
 		return NULL;
 	}
+	name->Buffer = wide;
+	name->Length = (USHORT)(length * sizeof(wchar_t));
+	name->MaximumLength = name->Length;
 	return wide;
 }
 
@@ -340,18 +357,24 @@ static wchar_t *final_path(HANDLE handle)
 	return path;
 }
 
-static int handle_beneath_root(
-	const kiki_host_fs_root_t *root, HANDLE handle)
+static int check_open_path(
+	const kiki_host_fs_root_t *root, HANDLE handle, kiki_host_fs_image_read_t *read)
 {
 	/* Resolve both live handles on every open, including after a rename.
 	 * Most paths fit on the stack. Asking for NT device names also avoids
 	 * translating the same volume to a drive letter for every asset. */
 	wchar_t root_name[512], object_name[512];
 	const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
+	uint64_t start = read ? read->now_ms() : 0;
 	DWORD root_length = GetFinalPathNameByHandleW(
 		(HANDLE)root->handle, root_name, ARRAYSIZE(root_name), flags);
+	uint64_t root_done = read ? read->now_ms() : 0;
 	DWORD object_length = GetFinalPathNameByHandleW(
 		handle, object_name, ARRAYSIZE(object_name), flags);
+	if (read) {
+		read->root_ms += root_done - start;
+		read->path_ms += read->now_ms() - root_done;
+	}
 	if (root_length && root_length < ARRAYSIZE(root_name) &&
 	    object_length && object_length < ARRAYSIZE(object_name)) {
 		int beneath = path_beneath(root_name, object_name);
@@ -360,8 +383,10 @@ static int handle_beneath_root(
 	}
 	/* Long paths and providers without NT names use the original pair of
 	 * dynamically sized queries. Never compare different name formats. */
+	if (read) start = read->now_ms();
 	wchar_t *root_path = final_path((HANDLE)root->handle);
 	wchar_t *object_path = final_path(handle);
+	if (read) read->fallback_ms += read->now_ms() - start;
 	int beneath = root_path && object_path &&
 		path_beneath(root_path, object_path);
 	free(object_path);
@@ -370,13 +395,20 @@ static int handle_beneath_root(
 	return beneath;
 }
 
-static HANDLE open_relative(
+static int handle_beneath_root(const kiki_host_fs_root_t *root, HANDLE handle)
+{
+	return check_open_path(root, handle, NULL);
+}
+
+static HANDLE open_relative_timed(
 	const kiki_host_fs_root_t *root, const char *relative,
-	ACCESS_MASK access, ULONG disposition, ULONG options, int follow_links)
+	ACCESS_MASK access, ULONG disposition, ULONG options, int follow_links,
+	kiki_host_fs_image_read_t *read)
 {
 	if (!root || !root->initialized)
 		return INVALID_HANDLE_VALUE;
-	wchar_t *wide = relative_wide(relative);
+	UNICODE_STRING name;
+	wchar_t *wide = relative_wide(relative, &name);
 	if (!wide) return INVALID_HANDLE_VALUE;
 	kiki_nt_create_file_t create = nt_create_file();
 	if (!create) {
@@ -384,10 +416,6 @@ static HANDLE open_relative(
 		errno = ENOSYS;
 		return INVALID_HANDLE_VALUE;
 	}
-	UNICODE_STRING name;
-	name.Buffer = wide;
-	name.Length = (USHORT)(wcslen(wide) * sizeof(wchar_t));
-	name.MaximumLength = name.Length;
 	OBJECT_ATTRIBUTES attributes;
 	InitializeObjectAttributes(
 		&attributes, &name,
@@ -395,6 +423,7 @@ static HANDLE open_relative(
 		(HANDLE)root->handle, NULL);
 	IO_STATUS_BLOCK status_block;
 	HANDLE handle = INVALID_HANDLE_VALUE;
+	uint64_t start = read ? read->now_ms() : 0;
 	NTSTATUS status = create(
 		&handle, access, &attributes, &status_block, NULL,
 		FILE_ATTRIBUTE_NORMAL,
@@ -403,6 +432,7 @@ static HANDLE open_relative(
 		options | FILE_SYNCHRONOUS_IO_NONALERT |
 			(follow_links ? 0 : FILE_OPEN_REPARSE_POINT),
 		NULL, 0);
+	if (read) read->create_ms += read->now_ms() - start;
 	if (status < 0) {
 		free(wide);
 		nt_status_errno(status);
@@ -410,7 +440,9 @@ static HANDLE open_relative(
 	}
 	free(wide);
 	FILE_BASIC_INFO basic;
-	if (!windows_basic_info(handle, &basic)) {
+	/* Following links checks the final handle below. Only no-follow opens
+	 * consume the reparse bit. */
+	if (!follow_links && !windows_basic_info(handle, &basic)) {
 		DWORD error = GetLastError();
 		CloseHandle(handle);
 		windows_errno(error);
@@ -421,11 +453,18 @@ static HANDLE open_relative(
 		errno = ELOOP;
 		return INVALID_HANDLE_VALUE;
 	}
-	if (!handle_beneath_root(root, handle)) {
+	if (!check_open_path(root, handle, read)) {
 		CloseHandle(handle);
 		return INVALID_HANDLE_VALUE;
 	}
 	return handle;
+}
+
+static HANDLE open_relative(
+	const kiki_host_fs_root_t *root, const char *relative,
+	ACCESS_MASK access, ULONG disposition, ULONG options, int follow_links)
+{
+	return open_relative_timed(root, relative, access, disposition, options, follow_links, NULL);
 }
 
 static HANDLE open_nofollow_final_access(
@@ -458,7 +497,8 @@ static HANDLE open_nofollow_final_access(
 			return INVALID_HANDLE_VALUE;
 		close_parent = 1;
 	}
-	wchar_t *wide = relative_wide(name);
+	UNICODE_STRING unicode_name;
+	wchar_t *wide = relative_wide(name, &unicode_name);
 	kiki_nt_create_file_t create = nt_create_file();
 	if (!wide || !create) {
 		free(wide);
@@ -466,10 +506,6 @@ static HANDLE open_nofollow_final_access(
 		if (!create) errno = ENOSYS;
 		return INVALID_HANDLE_VALUE;
 	}
-	UNICODE_STRING unicode_name;
-	unicode_name.Buffer = wide;
-	unicode_name.Length = (USHORT)(wcslen(wide) * sizeof(wchar_t));
-	unicode_name.MaximumLength = unicode_name.Length;
 	OBJECT_ATTRIBUTES attributes;
 	InitializeObjectAttributes(
 		&attributes, &unicode_name,
@@ -811,6 +847,28 @@ int host_fs_readlink_uncached(
 	return result;
 }
 
+static FILE *stream_from_handle(HANDLE handle, const char *mode, int write,
+	kiki_host_fs_image_read_t *read)
+{
+	uint64_t start = read ? read->now_ms() : 0;
+	int descriptor = _open_osfhandle(
+		(intptr_t)handle, (write ? _O_RDWR : _O_RDONLY) | _O_BINARY);
+	if (read) read->descriptor_ms += read->now_ms() - start;
+	if (descriptor < 0) { CloseHandle(handle); return NULL; }
+	char stream_mode[16];
+	size_t stream_length = 0;
+	for (const char *cursor = mode; *cursor; cursor++)
+		if (*cursor != 'x' && stream_length + 1u < sizeof(stream_mode))
+			stream_mode[stream_length++] = *cursor;
+	stream_mode[stream_length] = '\0';
+	if (read) start = read->now_ms();
+	FILE *file = _fdopen(descriptor, stream_mode);
+	if (read) read->stream_ms += read->now_ms() - start;
+	if (!file) { _close(descriptor); return NULL; }
+	if (strchr(mode, 'a')) (void)_fseeki64(file, 0, SEEK_END);
+	return file;
+}
+
 FILE *host_fs_open_uncached(
 	const kiki_host_fs_root_t *root, const char *relative, int follow_links,
 	const char *mode)
@@ -856,19 +914,7 @@ FILE *host_fs_open_uncached(
 			return NULL;
 		}
 	}
-	int descriptor = _open_osfhandle(
-		(intptr_t)handle, (write ? _O_RDWR : _O_RDONLY) | _O_BINARY);
-	if (descriptor < 0) { CloseHandle(handle); return NULL; }
-	char stream_mode[16];
-	size_t stream_length = 0;
-	for (const char *cursor = mode; *cursor; cursor++)
-		if (*cursor != 'x' && stream_length + 1u < sizeof(stream_mode))
-			stream_mode[stream_length++] = *cursor;
-	stream_mode[stream_length] = '\0';
-	FILE *file = _fdopen(descriptor, stream_mode);
-	if (!file) { _close(descriptor); return NULL; }
-	if (strchr(mode, 'a')) (void)_fseeki64(file, 0, SEEK_END);
-	return file;
+	return stream_from_handle(handle, mode, write, NULL);
 }
 
 int kiki_host_fs_stream_identity(FILE *stream, uint64_t *identity)
@@ -2572,6 +2618,42 @@ static void probe_store_metadata(
 	}
 	probe_unlock();
 }
+
+#ifdef _WIN32
+int kiki_host_fs_try_image_read(const kiki_host_fs_root_t *root,
+	const char *relative, kiki_host_fs_image_read_t *read)
+{
+	if (!read->now_ms || !root->initialized || root->archive || !root->cache_positives ||
+	    !strcmp(relative, ".")) return 0;
+
+	/* Honour cached misses without manufacturing incomplete stat entries.
+	 * A successful non-directory open already tells us the file type. */
+	int result;
+	int32_t saved;
+	int cached = probe_lookup_metadata(root, HOST_FS_PROBE_METADATA_FOLLOW,
+		relative, NULL, &result, &saved);
+	if (cached && result != 0) {
+		errno = saved;
+		return -1;
+	}
+	if (!read->started_ms) read->started_ms = read->now_ms();
+	HANDLE handle = open_relative_timed(root, relative, GENERIC_READ | SYNCHRONIZE,
+		FILE_OPEN, FILE_NON_DIRECTORY_FILE, 1, read);
+	if (handle == INVALID_HANDLE_VALUE) {
+		/* Directories and permission errors still need the normal resolver
+		 * to preserve directory opens and game-before-sysroot precedence. */
+		if (cached || (errno != ENOENT && errno != ENOTDIR)) return 0;
+		saved = errno;
+		probe_store_metadata(root, HOST_FS_PROBE_METADATA_FOLLOW, relative,
+			-1, saved, NULL);
+		errno = saved;
+		return -1;
+	}
+	read->opened = 1;
+	read->file = stream_from_handle(handle, "rb", 0, read);
+	return 1;
+}
+#endif
 
 /* The stamp write serializes under the probe lock; the root object is owned
  * by a single runtime but its const-qualified pointer flows through every

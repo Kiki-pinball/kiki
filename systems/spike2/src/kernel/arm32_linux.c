@@ -347,6 +347,8 @@ typedef struct {
 	 * member of a ROM-set archive. Use the fd_stream_* helpers, never the
 	 * FILE position or size directly. */
 	kiki_host_fs_extent_t file_extent;
+	int reading;
+	uint64_t file_id;
 	/* For a bounded stream, the member's metadata as stat reported it at
 	 * open; the FILE's own metadata describes the whole archive. */
 	guest_vfs_metadata_t file_metadata;
@@ -583,6 +585,7 @@ typedef struct arm32_linux_thread {
 	uint64_t last_slice_ns;
 	uint64_t max_slice_ns;
 	uint32_t slice_blocks;
+	uint8_t *read_scratch;
 	int boot_waking;
 	uint32_t timed_wait_kind;
 	uint64_t timed_wait_deadline_ns;
@@ -911,6 +914,8 @@ struct arm32_linux_impl {
 	uint32_t fault_memory_lr;
 	host_mutex_t state_lock;
 	host_mutex_t bql;
+	host_cond_t read_done;
+	unsigned read_waiters;
 	host_cond_t execution_cond;
 	host_cond_t io_ready_cond;
 	host_cond_t timer_ready_cond;
@@ -1020,6 +1025,7 @@ struct arm32_linux_impl {
 	uint32_t uart_modem_bits;
 	uint8_t uart_serial[60];
 	arm32_fd_t fds[ARM32_LINUX_FD_MAX];
+	uint64_t next_file_id;
 	uint64_t next_gl_exchange;
 	arm32_eventfd_t eventfds[ARM32_LINUX_FD_MAX];
 	arm32_mapping_t mappings[ARM32_LINUX_MAP_MAX];
@@ -1138,7 +1144,6 @@ struct arm32_linux_impl {
 	uint64_t guest_trace_point_hits[
 		ARM32_LINUX_GUEST_TRACE_POINT_CAPACITY];
 	uint64_t suppressed_enotdir_opens;
-	uint8_t *read_scratch;
 	/* Always-maintained occupancy counters under state_lock so both boot
 	 * profiling and boot virtual-clock fast-forwarding share one truth. */
 	uint32_t sched_bql_waiters;
@@ -4560,45 +4565,72 @@ static int32_t log_open_failure(
 }
 
 typedef struct {
-	uint64_t image_start, lookup_done, open_done;
-} image_open_times_t;
+	uint64_t io_start, lookup_done, open_done;
+	kiki_host_fs_image_read_t image;
+} read_open_times_t;
 
-/* The caller has resolved the mutable overlay under the BQL. Only immutable
- * roots and this worker's buffers are used while other guests can run. */
-static FILE *open_game_image(arm32_linux_impl_t *impl, const char *resolved,
+typedef struct {
+	kiki_cpu_t *cpu;
+	arm32_linux_thread_t *thread;
+	uint64_t started;
+	uint32_t kind;
+} host_io_wait_t;
+
+static host_io_wait_t begin_io_wait(arm32_linux_impl_t *impl, uint32_t kind)
+{
+	host_io_wait_t wait = {impl->dispatch_cpu, impl->dispatch_thread,
+		boot_profile_wait_enter(impl, 0, 1), kind};
+	arm32_boot_profile_t *bp = impl->boot_profile;
+	if (bp && bp->start_ns && wait.started) {
+		uint64_t us = (wait.started - bp->start_ns) / UINT64_C(1000);
+		if (kind == ARM32_BOOT_WAIT_VIDEO && !bp->first_video_write_us)
+			bp->first_video_write_us = us;
+		if (kind == ARM32_BOOT_WAIT_GL && !bp->first_gl_submit_us)
+			bp->first_gl_submit_us = us;
+	}
+	if (wait.thread) {
+		thread_begin_explicit_wait(wait.thread, ARM32_LINUX_THREAD_WAIT_POLL);
+		host_mutex_unlock(&impl->bql);
+	}
+	return wait;
+}
+
+static void end_io_wait(arm32_linux_impl_t *impl, host_io_wait_t wait)
+{
+	int saved = errno;
+	boot_profile_wait_exit(impl, wait.thread, wait.kind,
+		wait.thread ? wait.thread->current_pc : 0u, wait.started, 0, 1, wait.thread != NULL);
+	if (wait.thread)
+		reacquire_guest_execution_after_explicit_wait(impl, wait.thread, wait.cpu);
+	errno = saved;
+}
+
+/* The caller resolved aliases and writable overrides under the guest lock.
+ * Use stable roots and private buffers while other guest threads run. */
+static FILE *finish_read_open(const guest_vfs_t *vfs, const char *resolved,
 	char *host, size_t capacity, host_metadata_t *metadata,
 	enum host_fs_origin *origin, kiki_host_fs_extent_t *extent,
-	image_open_times_t *times)
+	read_open_times_t *times)
 {
-	arm32_linux_thread_t *thread = impl->dispatch_thread;
-	kiki_cpu_t *cpu = impl->dispatch_cpu;
-	uint64_t wait = boot_profile_wait_enter(impl, 0, 1);
-	thread_begin_explicit_wait(thread, ARM32_LINUX_THREAD_WAIT_POLL);
-	host_mutex_unlock(&impl->bql);
-
-	times->image_start = host_now_ms();
-	const char *relative = guest_vfs_resolve_image(
-		&impl->vfs, resolved, host, capacity, metadata, origin);
-	times->lookup_done = host_now_ms();
-	FILE *file = NULL;
-	if (relative && !metadata->is_directory) {
-		const kiki_host_fs_root_t *root = *origin == HOST_FS_GAME
-			? &impl->vfs.game_fs : &impl->vfs.sysroot_fs;
-		file = kiki_host_fs_open_extent(root, relative, 1, "rb", extent);
+	if (*origin == HOST_FS_STATE) {
+		times->lookup_done = host_now_ms();
+		return guest_vfs_open_state_read(vfs, resolved, metadata, extent);
 	}
-	int saved = errno;
-	times->open_done = host_now_ms();
-
-	boot_profile_wait_exit(impl, thread, ARM32_BOOT_WAIT_IO_INDEF,
-		thread->current_pc, wait, 0, 1, 1);
-	reacquire_guest_execution_after_explicit_wait(impl, thread, cpu);
-	errno = saved;
-	return file;
+	times->image.now_ms = host_now_ms;
+	const char *relative = guest_vfs_resolve_image_read(
+		vfs, resolved, host, capacity, metadata, origin, &times->image);
+	times->lookup_done = times->image.started_ms ? times->image.started_ms : host_now_ms();
+	if (times->image.opened) return times->image.file;
+	if (!relative || metadata->is_directory)
+		return NULL;
+	const kiki_host_fs_root_t *root = *origin == HOST_FS_GAME
+		? &vfs->game_fs : &vfs->sysroot_fs;
+	return kiki_host_fs_open_extent(root, relative, 1, "rb", extent);
 }
 
 static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 	const char *guest, uint32_t flags, uint32_t requested_mode,
-	image_open_times_t *times)
+	read_open_times_t *times)
 {
 	char host[ARM32_LINUX_PATH_MAX];
 	host_metadata_t metadata;
@@ -4700,10 +4732,10 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 	uint32_t access_mode = flags & 3u;
 	int writable = access_mode != 0 ||
 	               (flags & (0100u | 01000u | 02000u)) != 0;
-	int mutable_path = mutable_state_path(
+	int mutable_path = writable && mutable_state_path(
 		impl, guest, host, sizeof(host)) == 0;
 	char mutable_relative[ARM32_LINUX_PATH_MAX];
-	int has_mutable_relative = mutable_state_relative(
+	int has_mutable_relative = writable && mutable_state_relative(
 		guest, mutable_relative, sizeof(mutable_relative)) == 0;
 	if (writable && !mutable_path) {
 		if (!(flags & 0100u) &&
@@ -4731,7 +4763,6 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 	enum host_fs_origin origin = HOST_FS_NONE;
 	kiki_host_fs_extent_t extent = {0};
 	FILE *file = NULL;
-	int image_read = 0;
 	if (writable) {
 		exists = resolve_existing(
 			impl, guest, host, sizeof(host), &metadata, &origin) == 0;
@@ -4745,20 +4776,22 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 				return linux_host_error();
 		}
 		origin = HOST_FS_STATE;
-	} else if (impl->dispatch_thread && !(flags & ARM32_O_DIRECTORY) &&
-	           impl->vfs.game_fs.initialized &&
-	           guest_vfs_path_has_prefix_component(guest, impl->vfs.game_guest_root)) {
+	} else if (flags & ARM32_O_DIRECTORY) {
+		exists = resolve_existing(
+			impl, guest, host, sizeof(host), &metadata, &origin) == 0;
+	} else {
 		char resolved[GUEST_VFS_PATH_MAX];
-		int overlay = guest_vfs_resolve_overlay(
-			&impl->vfs, guest, host, sizeof(host), &metadata, &origin, resolved);
-		exists = overlay == 0;
-		if (overlay > 0) {
-			image_read = 1;
-			file = open_game_image(impl, resolved, host, sizeof(host),
+		exists = guest_vfs_prepare_read(&impl->vfs, guest, host, sizeof(host),
+			&metadata, &origin, resolved) >= 0;
+		if (exists) {
+			host_io_wait_t wait = begin_io_wait(impl, ARM32_BOOT_WAIT_IO_INDEF);
+			times->io_start = host_now_ms();
+			file = finish_read_open(&impl->vfs, resolved, host, sizeof(host),
 				&metadata, &origin, &extent, times);
+			times->open_done = host_now_ms();
+			end_io_wait(impl, wait);
 			exists = origin != HOST_FS_NONE;
-			/* The earlier free slot was never reserved. A sibling may
-			 * have taken it while this worker was in the host filesystem. */
+			/* Another worker could have allocated our tentative slot. */
 			if (exists && impl->fds[fd].type != FD_UNUSED) {
 				fd = allocate_fd(impl);
 				if (fd < 0) {
@@ -4767,9 +4800,6 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 				}
 			}
 		}
-	} else {
-		exists = resolve_existing(
-			impl, guest, host, sizeof(host), &metadata, &origin) == 0;
 	}
 	uint64_t bp_resolve_end = bp_resolve_start ? monotonic_nanoseconds() : 0u;
 	if (!exists) {
@@ -4839,7 +4869,7 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 		}
 		return rc;
 	}
-	int nv_regular = is_nv_regular_path(guest);
+	int nv_regular = writable && is_nv_regular_path(guest);
 	if (exists && nv_regular && (flags & 0100u) && access_mode != 0 &&
 	    (metadata.mode & 0222u) == 0) {
 		/* Stern SafeFile create calls do not reliably carry their variadic mode
@@ -4878,11 +4908,8 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 	    guest_vfs_prepare_new_mutable_path(
 	        &impl->vfs, guest, 0) != 0)
 		return linux_host_error();
-	if (!image_read)
-		file = writable
-			? kiki_host_fs_open(
-				&impl->vfs.state_fs, mutable_relative, 0, mode)
-			: open_existing(impl, guest, origin, mode, &extent);
+	if (writable)
+		file = kiki_host_fs_open(&impl->vfs.state_fs, mutable_relative, 0, mode);
 	if (!file && !exists && (flags & 02000u))
 		file = kiki_host_fs_open(
 			&impl->vfs.state_fs, mutable_relative, 0,
@@ -4923,6 +4950,7 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 	}
 	impl->fds[fd].type = FD_HOST_FILE;
 	impl->fds[fd].file = file;
+	impl->fds[fd].file_id = ++impl->next_file_id;
 	impl->fds[fd].file_extent = extent;
 	if (extent.bounded)
 		impl->fds[fd].file_metadata = metadata;
@@ -4934,10 +4962,14 @@ static int32_t open_guest_path(arm32_linux_impl_t *impl, const char *raw,
 	impl->fds[fd].inode = inode_for_path(guest);
 	impl->fds[fd].mode = effective_mode;
 	copy_text(impl->fds[fd].guest_path, sizeof(impl->fds[fd].guest_path), guest);
-	if (fs_trace_enabled())
+	if (fs_trace_enabled()) {
+		kiki_host_fs_metadata_t info;
+		if (times->image.opened && !kiki_host_fs_stream_metadata(file, &info))
+			metadata.size = info.size;
 		fprintf(stderr, "[arm32-fs] open raw=%s guest=%s host=%s flags=0x%x -> fd=%d size=%llu\n",
 		        raw, guest, host, flags, fd,
 		        (unsigned long long)(exists ? metadata.size : 0));
+	}
 	if (bp_open_start)
 		impl->boot_profile->open_ns += monotonic_nanoseconds() - bp_open_start;
 	return fd;
@@ -4953,7 +4985,7 @@ static int32_t sys_open(arm32_linux_impl_t *impl, uint32_t path_address,
 		return -L_ENAMETOOLONG;
 
 	/* Keep ordinary opens silent and only record the guest-side name. */
-	image_open_times_t times = {0};
+	read_open_times_t times = {0};
 	const uint64_t started = host_now_ms();
 	int32_t result = open_guest_path(impl, raw, guest, flags, requested_mode, &times);
 	const uint64_t finished = host_now_ms();
@@ -4964,14 +4996,19 @@ static int32_t sys_open(arm32_linux_impl_t *impl, uint32_t path_address,
 			if ((unsigned char)*p < 0x20) *p = '?';
 		(void)kiki_run_log_printf("runtime.log",
 			"[arm32-open] slow elapsed_ms=%llu result=%d flags=0x%x guest=[%s] "
-			"tid=%u unlocked=%d before_ms=%llu lookup_ms=%llu open_ms=%llu finish_ms=%llu\n",
+			"tid=%u unlocked=%d before_ms=%llu lookup_ms=%llu open_ms=%llu finish_ms=%llu "
+			"nt_create_ms=%llu root_path_ms=%llu file_path_ms=%llu fallback_path_ms=%llu "
+			"osfhandle_ms=%llu fdopen_ms=%llu\n",
 			(unsigned long long)elapsed, result, flags, guest,
 			impl->dispatch_thread ? impl->dispatch_thread->tid : 0u,
-			times.image_start != 0,
-			(unsigned long long)(times.image_start ? times.image_start - started : elapsed),
-			(unsigned long long)(times.lookup_done - times.image_start),
+			times.io_start != 0 && impl->dispatch_thread != NULL,
+			(unsigned long long)(times.io_start ? times.io_start - started : elapsed),
+			(unsigned long long)(times.lookup_done - times.io_start),
 			(unsigned long long)(times.open_done - times.lookup_done),
-			(unsigned long long)(times.open_done ? finished - times.open_done : 0));
+			(unsigned long long)(times.open_done ? finished - times.open_done : 0),
+			(unsigned long long)times.image.create_ms, (unsigned long long)times.image.root_ms,
+			(unsigned long long)times.image.path_ms, (unsigned long long)times.image.fallback_ms,
+			(unsigned long long)times.image.descriptor_ms, (unsigned long long)times.image.stream_ms);
 		errno = saved;
 	}
 	return result;
@@ -5009,9 +5046,30 @@ static void release_gl_response(arm32_fd_t *entry)
 
 static void release_http_stream(arm32_fd_t *entry);
 
+/* read/pread own the stream until the last copy (and pread's rewind).
+ * Only users of that descriptor wait. Waiting releases the BQL too. */
+static int fd_ready(arm32_linux_impl_t *impl, int fd)
+{
+	if ((unsigned)fd >= ARM32_LINUX_FD_MAX) return 0;
+	arm32_fd_t *entry = &impl->fds[fd];
+	if (!entry->reading) return entry->type != FD_UNUSED;
+	uint64_t id = entry->file_id;
+	arm32_linux_thread_t *thread = impl->dispatch_thread;
+	kiki_cpu_t *cpu = impl->dispatch_cpu;
+	thread_begin_explicit_wait(thread, ARM32_LINUX_THREAD_WAIT_POLL);
+	impl->read_waiters++;
+	while (entry->reading && entry->file_id == id)
+		host_cond_wait(&impl->read_done, &impl->bql);
+	impl->read_waiters--;
+	impl->dispatch_thread = thread;
+	impl->dispatch_cpu = cpu;
+	thread_end_explicit_wait(thread);
+	return entry->type == FD_HOST_FILE && entry->file_id == id;
+}
+
 static int32_t sys_close(arm32_linux_impl_t *impl, int fd)
 {
-	if (fd < 0 || fd >= ARM32_LINUX_FD_MAX || impl->fds[fd].type == FD_UNUSED)
+	if (!fd_ready(impl, fd))
 		return -L_EBADF;
 	if (fd < 3)
 		return 0;
@@ -6567,10 +6625,74 @@ static int32_t sys_local_stream_write(
 	return (int32_t)written;
 }
 
+/* Guest memory and the descriptor table stay under the BQL. The host
+ * stream reads into a private buffer, never directly into guest memory. */
+static int32_t read_file(arm32_linux_impl_t *impl, arm32_fd_t *entry,
+	uint32_t address, uint32_t length, int64_t offset)
+{
+	uint8_t local[16384];
+	uint8_t *buffer = local;
+	size_t capacity = sizeof(local);
+	arm32_linux_thread_t *thread = impl->dispatch_thread;
+	if (length > capacity && thread) {
+		if (!thread->read_scratch)
+			thread->read_scratch = (uint8_t *)malloc(131072u);
+		if (thread->read_scratch) {
+			buffer = thread->read_scratch;
+			capacity = 131072u;
+		}
+	}
+	int64_t saved = -1;
+	if (offset >= 0) {
+		saved = fd_stream_tell(entry);
+		if (saved < 0) return -L_ESPIPE;
+		if (fd_stream_seek(entry, offset, SEEK_SET) != 0) {
+			(void)fd_stream_seek(entry, saved, SEEK_SET);
+			return -L_EINVAL;
+		}
+	}
+	uint64_t started = impl->boot_profile ? monotonic_nanoseconds() : 0;
+	uint32_t total = 0;
+	int error = 0;
+	entry->reading = thread && (entry->flags & 3u) == 0;
+	while (total < length) {
+		size_t chunk = length - total;
+		if (chunk > capacity) chunk = capacity;
+		if (chunk > sizeof(local) &&
+		    (!impl->dispatch_cpu ||
+		     kiki_cpu_check_memory(impl->dispatch_cpu, (uint64_t)address + total,
+		         chunk, KIKI_CPU_WRITE) != KIKI_CPU_OK))
+			chunk = sizeof(local);
+		int failed = 0;
+		host_io_wait_t wait = {0};
+		if (entry->reading) wait = begin_io_wait(impl, ARM32_BOOT_WAIT_IO_INDEF);
+		size_t count = fd_stream_read(entry, buffer, chunk, &failed);
+		if (entry->reading) end_io_wait(impl, wait);
+		if (count && guest_write(impl, address + total, buffer, count) != 0) {
+			error = -L_EFAULT;
+			break;
+		}
+		total += (uint32_t)count;
+		if (failed) error = -L_EIO;
+		if (count < chunk) break;
+	}
+	int32_t result = total ? (int32_t)total : error;
+	if (saved >= 0 && fd_stream_seek(entry, saved, SEEK_SET) != 0 && result >= 0)
+		result = -L_EIO;
+	entry->reading = 0;
+	if (impl->read_waiters) host_cond_broadcast(&impl->read_done);
+	if (started) {
+		impl->boot_profile->read_calls++;
+		impl->boot_profile->read_bytes += total;
+		impl->boot_profile->read_ns += monotonic_nanoseconds() - started;
+	}
+	return result;
+}
+
 static int32_t sys_read(arm32_linux_impl_t *impl, int fd, uint32_t address,
                         uint32_t length)
 {
-	if (fd < 0 || fd >= ARM32_LINUX_FD_MAX || impl->fds[fd].type == FD_UNUSED)
+	if (!fd_ready(impl, fd))
 		return -L_EBADF;
 	if (length > INT32_MAX)
 		return -L_EINVAL;
@@ -6594,72 +6716,30 @@ static int32_t sys_read(arm32_linux_impl_t *impl, int fd, uint32_t address,
 		return sys_local_stream_read(impl, fd, address, length, 0);
 	if (impl->fds[fd].type == FD_HOST_DIRECTORY)
 		return -L_EISDIR;
-	uint8_t stack_buffer[16384];
-	uint8_t *buffer = stack_buffer;
-	size_t buffer_cap = sizeof(stack_buffer);
-	if (length > sizeof(stack_buffer) && impl->fds[fd].type == FD_HOST_FILE) {
-		if (!impl->read_scratch)
-			impl->read_scratch = (uint8_t *)malloc(131072u);
-		if (impl->read_scratch) {
-			buffer = impl->read_scratch;
-			buffer_cap = 131072u;
-		}
-	}
+	if (impl->fds[fd].type == FD_HOST_FILE)
+		return read_file(impl, &impl->fds[fd], address, length, -1);
+	if (impl->fds[fd].type == FD_STDIN || impl->fds[fd].type == FD_NULL)
+		return 0;
+	uint8_t buffer[16384];
 	uint32_t total = 0;
-	uint64_t bp_read_start = impl->boot_profile &&
-		impl->fds[fd].type == FD_HOST_FILE ? monotonic_nanoseconds() : 0u;
 	while (total < length) {
 		size_t chunk = length - total;
-		if (chunk > buffer_cap) chunk = buffer_cap;
-		if (chunk > sizeof(stack_buffer) &&
-		    (!impl->dispatch_cpu ||
-		     kiki_cpu_check_memory(
-			     impl->dispatch_cpu, (uint64_t)address + total,
-			     chunk, KIKI_CPU_WRITE) != KIKI_CPU_OK))
-			chunk = sizeof(stack_buffer);
-		size_t count = 0;
+		if (chunk > sizeof(buffer)) chunk = sizeof(buffer);
 		switch (impl->fds[fd].type) {
-		case FD_HOST_FILE: {
-			/* VFS-backed host files are regular files. Keep the BQL while using
-			 * the FILE*: another guest thread may close or reuse this descriptor
-			 * as soon as the lock is released. */
-			int stream_error = 0;
-			count = fd_stream_read(&impl->fds[fd], buffer, chunk, &stream_error);
-			if (!count && stream_error)
-				return total ? (int32_t)total : -L_EIO;
-			break;
-		}
-		case FD_STDIN:
-			/* The console has no interactive input in the in-process runtime.
-			 * Report end-of-input immediately instead of blocking on fread: a
-			 * real terminal would otherwise stall the guest boot forever (and,
-			 * before this, deadlock the whole emulator by holding the BQL across
-			 * the read). A redirected/backgrounded stdin is already EOF, so this
-			 * makes an interactive launch behave identically. */
-			count = 0;
-			break;
 		case FD_ZERO:
-			memset(buffer, 0, chunk); count = chunk; break;
+			memset(buffer, 0, chunk); break;
 		case FD_RANDOM:
 			for (size_t index = 0; index < chunk; index++) {
 				if ((index & 3u) == 0) next_random(impl);
 				buffer[index] = (uint8_t)(impl->random_state >> ((index & 3u) * 8u));
 			}
-			count = chunk; break;
-		case FD_NULL:
-			count = 0; break;
+			break;
 		default:
 			return -L_EBADF;
 		}
-		if (count && guest_write(impl, address + total, buffer, count) != 0)
+		if (guest_write(impl, address + total, buffer, chunk) != 0)
 			return total ? (int32_t)total : -L_EFAULT;
-		total += (uint32_t)count;
-		if (count < chunk) break;
-	}
-	if (bp_read_start) {
-		impl->boot_profile->read_calls++;
-		impl->boot_profile->read_bytes += total;
-		impl->boot_profile->read_ns += monotonic_nanoseconds() - bp_read_start;
+		total += (uint32_t)chunk;
 	}
 	return (int32_t)total;
 }
@@ -6667,7 +6747,7 @@ static int32_t sys_read(arm32_linux_impl_t *impl, int fd, uint32_t address,
 static int32_t sys_write(arm32_linux_impl_t *impl, int fd, uint32_t address,
 	                     uint32_t length)
 {
-	if (fd < 0 || fd >= ARM32_LINUX_FD_MAX || impl->fds[fd].type == FD_UNUSED)
+	if (!fd_ready(impl, fd))
 		return -L_EBADF;
 	if (length > INT32_MAX)
 		return -L_EINVAL;
@@ -6962,7 +7042,7 @@ static int32_t sys_recvfrom(
 
 static int32_t sys_lseek(arm32_linux_impl_t *impl, int fd, int32_t offset, int whence)
 {
-	if (fd < 0 || fd >= ARM32_LINUX_FD_MAX || impl->fds[fd].type == FD_UNUSED)
+	if (!fd_ready(impl, fd))
 		return -L_EBADF;
 	if (impl->fds[fd].type == FD_HOST_DIRECTORY) {
 		arm32_directory_t *directory = impl->fds[fd].directory;
@@ -7007,8 +7087,7 @@ static int32_t sys_llseek(
 	arm32_linux_impl_t *impl, int fd, uint32_t offset_high,
 	uint32_t offset_low, uint32_t result_address, int whence)
 {
-	if (fd < 0 || fd >= ARM32_LINUX_FD_MAX ||
-	    impl->fds[fd].type == FD_UNUSED)
+	if (!fd_ready(impl, fd))
 		return -L_EBADF;
 	if (impl->fds[fd].type == FD_HOST_DIRECTORY) {
 		arm32_directory_t *directory = impl->fds[fd].directory;
@@ -7071,8 +7150,7 @@ static int32_t sys_pread64(
 	arm32_linux_impl_t *impl, int fd, uint32_t address, uint32_t length,
 	uint32_t offset_low, uint32_t offset_high)
 {
-	if (fd < 0 || fd >= ARM32_LINUX_FD_MAX ||
-	    impl->fds[fd].type == FD_UNUSED)
+	if (!fd_ready(impl, fd))
 		return -L_EBADF;
 	if (impl->fds[fd].type == FD_PROC_TEXT ||
 	    impl->fds[fd].type == FD_GPIO_SYSFS) {
@@ -7101,39 +7179,7 @@ static int32_t sys_pread64(
 	if (encoded_offset > INT64_MAX)
 		return -L_EINVAL;
 
-	arm32_fd_t *entry = &impl->fds[fd];
-	int64_t saved_position = fd_stream_tell(entry);
-	if (saved_position < 0)
-		return -L_ESPIPE;
-	if (fd_stream_seek(entry, (int64_t)encoded_offset, SEEK_SET) != 0) {
-		(void)fd_stream_seek(entry, saved_position, SEEK_SET);
-		return -L_EINVAL;
-	}
-
-	uint8_t buffer[16384];
-	uint32_t total = 0;
-	int32_t result = 0;
-	while (total < length) {
-		size_t chunk = length - total;
-		if (chunk > sizeof(buffer))
-			chunk = sizeof(buffer);
-		int stream_error = 0;
-		size_t count = fd_stream_read(entry, buffer, chunk, &stream_error);
-		if (count &&
-		    guest_write(impl, address + total, buffer, count) != 0) {
-			result = total ? (int32_t)total : -L_EFAULT;
-			break;
-		}
-		total += (uint32_t)count;
-		if (count < chunk) {
-			result = stream_error && !total ? -L_EIO : (int32_t)total;
-			break;
-		}
-		result = (int32_t)total;
-	}
-	if (fd_stream_seek(entry, saved_position, SEEK_SET) != 0 && result >= 0)
-		result = -L_EIO;
-	return result;
+	return read_file(impl, &impl->fds[fd], address, length, (int64_t)encoded_offset);
 }
 
 static int32_t sys_pwrite64(
@@ -7810,7 +7856,7 @@ static int32_t sys_stat64(arm32_linux_impl_t *impl, uint32_t path_address,
 
 static int32_t sys_fstat64(arm32_linux_impl_t *impl, int fd, uint32_t status_address)
 {
-	if (fd < 0 || fd >= ARM32_LINUX_FD_MAX || impl->fds[fd].type == FD_UNUSED)
+	if (!fd_ready(impl, fd))
 		return -L_EBADF;
 	host_metadata_t metadata;
 	memset(&metadata, 0, sizeof(metadata));
@@ -8807,8 +8853,7 @@ static int32_t sys_mmap2(arm32_linux_impl_t *impl, const uint32_t arguments[7])
 	int anonymous = (flags & 0x20u) != 0;
 	if (fixed && (requested & (ARM32_PAGE_SIZE - 1u)))
 		return -L_EINVAL;
-	if (!anonymous && (fd < 0 || fd >= ARM32_LINUX_FD_MAX ||
-	                   impl->fds[fd].type != FD_HOST_FILE))
+	if (!anonymous && (!fd_ready(impl, fd) || impl->fds[fd].type != FD_HOST_FILE))
 		return -L_EBADF;
 	if (anonymous) fd = -1;
 
@@ -14304,6 +14349,8 @@ static void uninstall_thread_hooks(arm32_linux_thread_t *thread)
 		thread->stop_hook_installed = 0;
 	}
 	arm32_eabi_cpu_uninstall(&thread->eabi);
+	free(thread->read_scratch);
+	thread->read_scratch = NULL;
 	free(thread->block_profile);
 	thread->block_profile = NULL;
 	if (thread->service_profile) {
@@ -18889,6 +18936,7 @@ int arm32_linux_init_internal(
 	dependency_trace_configure(impl);
 	host_mutex_init(&impl->state_lock);
 	host_mutex_init(&impl->bql);
+	host_cond_init(&impl->read_done);
 	host_mutex_init(&impl->service_lock);
 	host_cond_init(&impl->service_cond);
 	host_cond_init(&impl->execution_cond);
@@ -19798,8 +19846,6 @@ void arm32_linux_destroy(arm32_linux_t *linux)
 			"[open-failures] suppressed %llu additional ENOTDIR(O_DIRECTORY) probes\n",
 			(unsigned long long)(impl->suppressed_enotdir_opens - 8u));
 	}
-	free(impl->read_scratch);
-	impl->read_scratch = NULL;
 	free(impl->boot_profile);
 	impl->boot_profile = NULL;
 	dependency_trace_dump_and_destroy(impl);
@@ -19875,6 +19921,7 @@ void arm32_linux_destroy(arm32_linux_t *linux)
 		host_cond_destroy(&impl->execution_cond);
 		host_cond_destroy(&impl->service_cond);
 		host_mutex_destroy(&impl->service_lock);
+		host_cond_destroy(&impl->read_done);
 		host_mutex_destroy(&impl->bql);
 		host_mutex_destroy(&impl->state_lock);
 	}

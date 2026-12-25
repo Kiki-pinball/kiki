@@ -1184,6 +1184,17 @@ static int remove_mode_record(guest_vfs_t *vfs, const char *guest)
 	return kiki_host_fs_unlink(&vfs->state_fs, record);
 }
 
+static uint32_t cached_mode(
+	const guest_vfs_t *vfs, const char *guest, uint32_t fallback)
+{
+	for (size_t index = 0; index < GUEST_VFS_MODE_MAX; index++) {
+		const guest_vfs_mutable_mode_t *entry = &vfs->mutable_modes[index];
+		if (entry->active && strcmp(entry->guest_path, guest) == 0)
+			return entry->mode;
+	}
+	return fallback;
+}
+
 int guest_vfs_load_mutable_mode(
 	const guest_vfs_t *vfs, const char *guest, uint32_t fallback,
 	uint32_t *mode)
@@ -1200,14 +1211,7 @@ int guest_vfs_load_mutable_mode(
 	}
 	if (loaded < 0)
 		return -1;
-	for (size_t index = 0; index < GUEST_VFS_MODE_MAX; index++) {
-		const guest_vfs_mutable_mode_t *entry = &vfs->mutable_modes[index];
-		if (entry->active && strcmp(entry->guest_path, guest) == 0) {
-			*mode = entry->mode;
-			return 0;
-		}
-	}
-	*mode = fallback;
+	*mode = cached_mode(vfs, guest, fallback);
 	return 0;
 }
 
@@ -1298,6 +1302,19 @@ int guest_vfs_resolve_overlay(
 	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin,
 	char resolved[GUEST_VFS_PATH_MAX])
 {
+	int result = guest_vfs_prepare_read(
+		vfs, guest, host, capacity, metadata, origin, resolved);
+	if (result == 0 && !metadata->is_directory &&
+	    read_mode_record(vfs, resolved, &metadata->mode) < 0)
+		return -1;
+	return result;
+}
+
+int guest_vfs_prepare_read(
+	const guest_vfs_t *vfs, const char *guest, char *host, size_t capacity,
+	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin,
+	char resolved[GUEST_VFS_PATH_MAX])
+{
 	if (!vfs || vfs->transaction_blocked) {
 		errno = EIO;
 		if (origin) *origin = HOST_FS_NONE;
@@ -1324,9 +1341,12 @@ int guest_vfs_resolve_overlay(
 	    guest_vfs_mutable_state_relative(guest, relative, sizeof(relative)) == 0 &&
 	    guest_vfs_rooted_metadata(&vfs->state_fs, relative, 0, metadata) == 0) {
 		(void)guest_vfs_mutable_state_path(vfs, guest, host, capacity);
-		if (guest_vfs_load_mutable_mode(
-		        vfs, guest, metadata->mode, &metadata->mode) != 0)
-			return -1;
+		if (metadata->is_directory) {
+			if (guest_vfs_load_mutable_mode(vfs, guest, metadata->mode, &metadata->mode) != 0)
+				return -1;
+		} else {
+			metadata->mode = cached_mode(vfs, guest, metadata->mode);
+		}
 		if (origin) *origin = HOST_FS_STATE;
 		return 0;
 	}
@@ -1339,17 +1359,65 @@ int guest_vfs_resolve_overlay(
 	return 1;
 }
 
+FILE *guest_vfs_open_state_read(
+	const guest_vfs_t *vfs, const char *resolved,
+	guest_vfs_metadata_t *metadata, kiki_host_fs_extent_t *extent)
+{
+	char relative[GUEST_VFS_PATH_MAX];
+	if (metadata->is_directory ||
+	    guest_vfs_mutable_state_relative(resolved, relative, sizeof(relative)) != 0 ||
+	    read_mode_record(vfs, resolved, &metadata->mode) < 0)
+		return NULL;
+	FILE *file = kiki_host_fs_open_extent(&vfs->state_fs, relative, 0, "rb", extent);
+	/* A rename while the game lock was released must not pair the new
+	 * file with the old file's metadata. */
+	uint64_t identity;
+	if (file && (kiki_host_fs_stream_identity(file, &identity) != 0 ||
+	             identity != metadata->identity)) {
+		fclose(file);
+		errno = EAGAIN;
+		return NULL;
+	}
+	return file;
+}
+
 const char *guest_vfs_resolve_image(
 	const guest_vfs_t *vfs, const char *guest, char *host, size_t capacity,
 	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin)
+{
+	return guest_vfs_resolve_image_read(vfs, guest, host, capacity, metadata, origin, NULL);
+}
+
+static int image_entry(const kiki_host_fs_root_t *root, const char *relative,
+	guest_vfs_metadata_t *metadata, kiki_host_fs_image_read_t *read)
+{
+#ifdef _WIN32
+	if (read) {
+		int result = kiki_host_fs_try_image_read(root, relative, read);
+		if (result < 0) return -1;
+		if (result > 0) {
+			memset(metadata, 0, sizeof(*metadata));
+			return 0;
+		}
+	}
+#else
+	(void)read;
+#endif
+	return guest_vfs_rooted_metadata(root, relative, 1, metadata);
+}
+
+const char *guest_vfs_resolve_image_read(
+	const guest_vfs_t *vfs, const char *guest, char *host, size_t capacity,
+	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin,
+	kiki_host_fs_image_read_t *read)
 {
 	if (vfs->game_fs.initialized &&
 	    guest_vfs_path_has_prefix_component(guest, vfs->game_guest_root)) {
 		const char *game_relative = guest + strlen(vfs->game_guest_root);
 		while (*game_relative == '/') game_relative++;
 		if (!*game_relative) game_relative = ".";
-		if (guest_vfs_rooted_metadata(&vfs->game_fs, game_relative, 1, metadata) == 0 &&
-		    guest_vfs_join_host_path(vfs->game_root, game_relative, host, capacity) == 0) {
+		if (guest_vfs_join_host_path(vfs->game_root, game_relative, host, capacity) == 0 &&
+		    image_entry(&vfs->game_fs, game_relative, metadata, read) == 0) {
 			readonly_metadata(metadata);
 			if (origin) *origin = HOST_FS_GAME;
 			return game_relative;
@@ -1357,8 +1425,8 @@ const char *guest_vfs_resolve_image(
 	}
 	const char *sysroot_relative = guest[0] == '/' ? guest + 1 : guest;
 	if (!*sysroot_relative) sysroot_relative = ".";
-	if (guest_vfs_rooted_metadata(&vfs->sysroot_fs, sysroot_relative, 1, metadata) == 0 &&
-	    guest_vfs_join_host_path(vfs->sysroot, sysroot_relative, host, capacity) == 0) {
+	if (guest_vfs_join_host_path(vfs->sysroot, sysroot_relative, host, capacity) == 0 &&
+	    image_entry(&vfs->sysroot_fs, sysroot_relative, metadata, read) == 0) {
 		readonly_metadata(metadata);
 		if (origin) *origin = HOST_FS_SYSROOT;
 		return sysroot_relative;

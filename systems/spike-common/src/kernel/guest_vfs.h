@@ -188,10 +188,26 @@ int guest_vfs_resolve_overlay(
 	const guest_vfs_t *vfs, const char *guest, char *host, size_t capacity,
 	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin,
 	char resolved[GUEST_VFS_PATH_MAX]);
+/* Like resolve_overlay, but snapshot only the in-memory mode fallback.
+ * Finish a regular state open (including its mode record) without touching
+ * mutable VFS tables, or resolve the image if the result was 1. */
+int guest_vfs_prepare_read(
+	const guest_vfs_t *vfs, const char *guest, char *host, size_t capacity,
+	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin,
+	char resolved[GUEST_VFS_PATH_MAX]);
+FILE *guest_vfs_open_state_read(
+	const guest_vfs_t *vfs, const char *resolved,
+	guest_vfs_metadata_t *metadata, kiki_host_fs_extent_t *extent);
 /* Returns the root-relative path within resolved (or "."), NULL on failure. */
 const char *guest_vfs_resolve_image(
 	const guest_vfs_t *vfs, const char *resolved, char *host, size_t capacity,
 	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin);
+/* As above, but an extracted regular file may already be open on return.
+ * Its mode is known. Full stat data comes from the stream on demand. */
+const char *guest_vfs_resolve_image_read(
+	const guest_vfs_t *vfs, const char *resolved, char *host, size_t capacity,
+	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin,
+	kiki_host_fs_image_read_t *read);
 int guest_vfs_resolve_nofollow(
 	const guest_vfs_t *vfs, const char *guest, char *host, size_t capacity,
 	guest_vfs_metadata_t *metadata, enum host_fs_origin *origin);
