@@ -451,8 +451,16 @@ static int runtime_i2c_load(
 	}
 	FILE *file = kiki_host_fs_open(&runtime->state_fs, path, 0, "rb");
 	if (!file) {
+		/* Never hand an erased image to a running SPIKE 3 guest when
+		 * an existing save was inaccessible. A missing chip is normal. */
+		int open_error = errno;
+		if (runtime->machine && open_error != ENOENT) {
+			EEPROM_LOG(stderr, "[eeprom_%02x] failed to open %s: %s\n",
+				(unsigned)slave, path, strerror(open_error));
+			return -1;
+		}
 		if (getenv("KIKI_LOG_NODEBUS")) {
-			if (errno == ENOENT)
+			if (open_error == ENOENT)
 				EEPROM_LOG(
 					stderr,
 					"[eeprom_%02x] no prior file at %s; "
@@ -463,12 +471,14 @@ static int runtime_i2c_load(
 					stderr,
 					"[eeprom_%02x] load FALLBACK at %s: %s; "
 					"starting blank\n",
-					(unsigned)slave, path, strerror(errno));
+					(unsigned)slave, path, strerror(open_error));
 		}
 		return 0;
 	}
 	size_t count = fread(destination, 1, capacity, file);
-	int failed = ferror(file) != 0 || fclose(file) != 0;
+	int failed = ferror(file) != 0;
+	if (fclose(file) != 0)
+		failed = 1;
 	if (failed) {
 		if (getenv("KIKI_LOG_NODEBUS"))
 			EEPROM_LOG(
