@@ -585,6 +585,9 @@ static const char *const dungeons_and_dragons_le_1_11_0_rest_closed_switch_ids[]
     "45",
     "46",
     "51",
+    /* The chest starts shut. The host's first position report must not
+     * create a switch transition that cancels boot fast-forward. */
+    "T3",
     "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8",
     NULL,
 };
