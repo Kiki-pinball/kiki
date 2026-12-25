@@ -3858,6 +3858,8 @@ static void runtime_scan_request_worker(void *argument)
 		if (!runtime->machine)
 			arm32_linux_drain_lock_events(&runtime->linux);
 #endif
+		if (runtime->run_log_acquired)
+			kiki_run_log_drain(runtime);
 		if (tracking[0]) {
 			runtime_lock(runtime);
 			int consumed = runtime->qr_scan_completed_sequence == tracking_sequence;
@@ -3922,22 +3924,24 @@ static void runtime_scan_request_worker(void *argument)
 
 static void runtime_start_scan_request_worker(kiki_runtime_t *runtime)
 {
-	if (!runtime->state_fs.initialized)
+	if (!runtime->state_fs.initialized && !runtime->run_log_acquired)
 		return;
-	/* A request left behind by an earlier session must not log a player in
-	 * at boot; only requests written while this session polls count. A
-	 * request the host wrote during this boot is discarded too, so log the
-	 * discard to keep an unexpectedly ignored login diagnosable. */
-	FILE *stale = kiki_host_fs_open(
-		&runtime->state_fs, KIKI_SCAN_REQUEST_FILE, 0, "rb");
-	if (stale) {
-		(void)fclose(stale);
-		runtime_shim_log_always(
-			"[qr] discarded a host scan request present at start; "
-			"it predates this game session");
+	if (runtime->state_fs.initialized) {
+		/* A request left behind by an earlier session must not log a player in
+		 * at boot; only requests written while this session polls count. A
+		 * request the host wrote during this boot is discarded too, so log the
+		 * discard to keep an unexpectedly ignored login diagnosable. */
+		FILE *stale = kiki_host_fs_open(
+			&runtime->state_fs, KIKI_SCAN_REQUEST_FILE, 0, "rb");
+		if (stale) {
+			(void)fclose(stale);
+			runtime_shim_log_always(
+				"[qr] discarded a host scan request present at start; "
+				"it predates this game session");
+		}
+		runtime_unlink_state_file(runtime, KIKI_SCAN_REQUEST_FILE);
+		runtime_unlink_state_file(runtime, KIKI_SCAN_REQUEST_CLAIM_FILE);
 	}
-	runtime_unlink_state_file(runtime, KIKI_SCAN_REQUEST_FILE);
-	runtime_unlink_state_file(runtime, KIKI_SCAN_REQUEST_CLAIM_FILE);
 	runtime_lock(runtime);
 	host_thread_t *worker = runtime->scan_request_worker;
 	if (!worker) {
@@ -3948,8 +3952,8 @@ static void runtime_start_scan_request_worker(kiki_runtime_t *runtime)
 	runtime_unlock(runtime);
 	if (!worker)
 		runtime_shim_log_always(
-			"[qr] host scan request poller not started; file "
-			"requests are unavailable this session");
+			"[runtime] background worker unavailable; file requests disabled "
+			"and buffered logs deferred until shutdown");
 }
 
 static int diagnostic_recorder_enabled(void)
@@ -5400,6 +5404,8 @@ void KIKI_CALL kiki_runtime_stop(kiki_runtime_t *runtime)
 				"Failed to save Spike 2 EEPROM. Recent progress may be missing.");
 	}
 #endif
+	if (runtime->run_log_acquired)
+		kiki_run_log_drain(runtime);
 }
 
 void KIKI_CALL kiki_runtime_destroy(kiki_runtime_t *runtime)

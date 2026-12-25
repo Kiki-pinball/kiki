@@ -25,6 +25,15 @@ typedef struct {
 	uint64_t flushed_ms;
 } run_log_file_t;
 static run_log_file_t run_log_files[KIKI_RUN_LOG_FILE_CAPACITY];
+/* One producer batch and one in flight. Records contain a payload length,
+ * a NUL-terminated filename and the exact bytes to append. */
+typedef struct {
+	size_t used;
+	uint64_t dropped;
+	unsigned char data[1024u * 1024u];
+} log_batch_t;
+static log_batch_t batches[2];
+static unsigned active_batch;
 static const void *run_log_owner;
 static char run_log_directory[KIKI_RUN_LOG_PATH_CAPACITY];
 static atomic_int run_log_console = 1;
@@ -148,16 +157,14 @@ int kiki_run_log_acquire_directory(const void *owner, const char *directory)
 	    strlen(directory) >= sizeof(run_log_directory))
 		return -1;
 	lock_run_log();
-	if (run_log_owner && run_log_owner != owner) {
+	if (run_log_owner) {
+		int same = run_log_owner == owner && !strcmp(run_log_directory, directory);
 		unlock_run_log();
-		return -1;
+		return same ? 0 : -1;
 	}
-	if (!run_log_owner || strcmp(run_log_directory, directory) != 0) {
-		close_files_unlocked();
-		atomic_store_explicit(&fallback_epoch, 0, memory_order_release);
-		(void)snprintf(run_log_directory, sizeof(run_log_directory), "%s",
-			directory);
-	}
+	close_files_unlocked();
+	atomic_store_explicit(&fallback_epoch, 0, memory_order_release);
+	(void)snprintf(run_log_directory, sizeof(run_log_directory), "%s", directory);
 	run_log_owner = owner;
 	if (ensure_standard_logs_unlocked() != 0) {
 		close_files_unlocked();
@@ -174,6 +181,8 @@ void kiki_run_log_release_directory(const void *owner)
 {
 	if (!owner)
 		return;
+	/* The session has joined its worker and all log producers. */
+	kiki_run_log_drain(owner);
 	lock_run_log();
 	if (run_log_owner == owner) {
 		close_files_unlocked();
@@ -271,7 +280,7 @@ static uint64_t run_log_now_ms(void)
 #endif
 }
 
-static size_t append_unlocked(const char *name, const char *prefix,
+static size_t write_to_file(const char *name, const char *prefix,
 	size_t prefix_length, const void *bytes, size_t length, uint64_t now)
 {
 	char path[KIKI_RUN_LOG_PATH_CAPACITY];
@@ -295,6 +304,69 @@ static size_t append_unlocked(const char *name, const char *prefix,
 		}
 	}
 	return written;
+}
+
+/* Called under run_log_lock. Runtime producers never wait for the disk.
+ * Standalone tools without a session worker retain direct file semantics. */
+static size_t append_unlocked(const char *name, const char *prefix,
+	size_t prefix_length, const void *bytes, size_t length, uint64_t now)
+{
+	if (!run_log_owner)
+		return write_to_file(name, prefix, prefix_length, bytes, length, now);
+	if (!bytes || (!length && !prefix_length) || !valid_log_name(name))
+		return 0;
+
+	log_batch_t *batch = &batches[active_batch];
+	size_t name_size = strlen(name) + 1;
+	size_t available = sizeof(batch->data) - batch->used;
+	size_t header = sizeof(uint32_t) + name_size;
+	if (header > available || prefix_length > available - header ||
+	    length > available - header - prefix_length) {
+		batch->dropped++;
+		return 0;
+	}
+	uint32_t size = (uint32_t)(prefix_length + length);
+	unsigned char *p = batch->data + batch->used;
+	memcpy(p, &size, sizeof(size));
+	memcpy(p + sizeof(size), name, name_size);
+	if (prefix_length) memcpy(p + header, prefix, prefix_length);
+	memcpy(p + header + prefix_length, bytes, length);
+	batch->used += header + size;
+	return size;
+}
+
+/* Exactly one consumer per directory. Only the consumer touches FILEs while
+ * the session is active. The next batch can fill while this one drains. */
+void kiki_run_log_drain(const void *owner)
+{
+	lock_run_log();
+	log_batch_t *batch = &batches[active_batch];
+	if (!owner || owner != run_log_owner || (!batch->used && !batch->dropped)) {
+		unlock_run_log();
+		return;
+	}
+	active_batch ^= 1u;
+	unlock_run_log();
+
+	uint64_t now = run_log_now_ms();
+	for (size_t offset = 0; offset < batch->used;) {
+		uint32_t size;
+		memcpy(&size, batch->data + offset, sizeof(size));
+		const char *name = (const char *)batch->data + offset + sizeof(size);
+		offset += sizeof(size) + strlen(name) + 1;
+		if (write_to_file(name, NULL, 0, batch->data + offset, size, now) != size)
+			batch->dropped++;
+		offset += size;
+	}
+	if (batch->dropped) {
+		char warning[96];
+		int length = snprintf(warning, sizeof(warning),
+			"[run-log] dropped %llu records\n", (unsigned long long)batch->dropped);
+		if (length > 0)
+			(void)write_to_file("runtime.log", NULL, 0, warning, (size_t)length, now);
+	}
+	batch->used = 0;
+	batch->dropped = 0;
 }
 
 size_t kiki_run_log_write(

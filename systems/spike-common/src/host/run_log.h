@@ -10,7 +10,7 @@ extern "C" {
 
 /*
  * Append bytes to a named file in the run directory. log_name must be one
- * filename, never a path. Returns the number of bytes written, or zero when
+ * filename, never a path. Returns the number of bytes accepted, or zero when
  * no run directory is configured or the append fails. The run directory is
  * the programmatic directory when one is set, otherwise KIKI_RUN_DIR.
  */
@@ -81,6 +81,8 @@ int kiki_run_log_evidence_dump(const char *directory_utf8, const char *reason);
  * existing environment-based callers remain the fallback when no owner is
  * active. */
 int kiki_run_log_acquire_directory(const void *owner, const char *directory);
+/* Called by the session worker, or after joining it during shutdown. */
+void kiki_run_log_drain(const void *owner);
 void kiki_run_log_release_directory(const void *owner);
 
 #ifdef __cplusplus
