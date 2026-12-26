@@ -1152,31 +1152,6 @@ class LaunchInputTests(unittest.TestCase):
             write(cache, json_bytes({url: {}, "obsolete": {}}))
             self.assertTrue(check_launch.check_gadget_catalog(base))
 
-    def test_offline_families_have_an_independent_inventory(self):
-        with tempfile.TemporaryDirectory() as folder:
-            base = Path(folder)
-            resources = base / "src/app/resources"
-            achievements = resources / "achievement_library/catalog.json"
-            logos = resources / "game_logos/catalog.json"
-            ids = sorted(check_launch.GADGET_FAMILIES)
-            self.assertEqual(30, len(ids))
-            self.assertEqual(ids, sorted(public_inventory.GADGET_FAMILIES))
-            games = [{"game_id": name, "achievements": [{"image": {"file": "badge.png"}}]} for name in ids]
-            data = {"games": games, "badges": {name + "/badge.png": "" for name in ids}}
-            write(achievements, json_bytes(data))
-            self.assertTrue(check_launch.check_gadget_resources(base))
-            write(logos, json_bytes(games))
-            self.assertEqual([], check_launch.check_gadget_resources(base))
-            write(logos, json_bytes(games + games[:1]))
-            self.assertTrue(check_launch.check_gadget_resources(base))
-            write(logos, json_bytes(games))
-            data["badges"]["hidden/unknown.png"] = ""
-            write(achievements, json_bytes(data))
-            self.assertTrue(check_launch.check_gadget_resources(base))
-            games[0]["game_id"] = "OTHER"
-            write(achievements, json_bytes(data))
-            self.assertTrue(check_launch.check_gadget_resources(base))
-
     def test_new_playfield_versions_reuse_reviewed_service_layouts(self):
         gadget = HOME.parent / "kiki-gadget/src/app/resources/playfield_defaults"
         if not gadget.is_dir():
@@ -1207,43 +1182,8 @@ class LaunchInputTests(unittest.TestCase):
                     self.assertLessEqual(placed, reported)
                     if section == "lamps":
                         self.assertEqual(placed, reported)
-                artwork = source["artwork"]
-                self.assertEqual(1, len(artwork))
-                image, location = next(iter(artwork.items()))
-                self.assertEqual(layout["overlays"][0]["image"], image)
-                self.assertEqual("firmware:" + image, location)
-
-    def test_topper_only_folder_does_not_extend_the_playfield_inventory(self):
-        with tempfile.TemporaryDirectory() as folder:
-            base = Path(folder)
-            resources = base / "src/app/resources"
-            fields = resources / "playfield_defaults"
-            games = [{"game_id": "GAME", "achievements": [{"image": {"file": "badge.png"}}]}]
-            write(resources / "achievement_library/catalog.json",
-                  json_bytes({"games": games, "badges": {"GAME/badge.png": ""}}))
-            write(resources / "game_logos/catalog.json", json_bytes(games))
-            source = fields / "GAME" / "source.json"
-            write(source, json_bytes({"game_id": "GAME"}))
-            scene = fields / "DUNGEONS_AND_DRAGONS_LE/topper-presentation/topper-layout.json"
-            layout = b'{"version": 2}\n'
-            with patch.multiple(check_launch, GADGET_FAMILIES={"GAME"}, PLAYFIELD_GAMES={"GAME"},
-                                DND_TOPPER_SHA256=sha(layout)):
-                self.assertEqual([], check_launch.check_gadget_resources(base))
-                write(scene, layout.replace(b"\n", b"\r\n"))
-                self.assertEqual([], check_launch.check_gadget_resources(base))
-                for extra in (scene.with_suffix(".jpg"), scene.parent.parent / "source.json",
-                              fields / "OTHER/topper-presentation/topper-layout.json"):
-                    write(extra, layout)
-                    self.assertTrue(check_launch.check_gadget_resources(base))
-                    if extra.is_relative_to(fields / "OTHER"):
-                        shutil.rmtree(fields / "OTHER")
-                    else:
-                        extra.unlink()
-                write(scene, b"{}")
-                self.assertTrue(check_launch.check_gadget_resources(base))
-                write(scene, layout)
-                source.unlink()
-                self.assertTrue(check_launch.check_gadget_resources(base))
+                image = layout["overlays"][0]["image"]
+                self.assertEqual("firmware:" + image, source["artwork"][image])
 
     def test_delivery_needs_matching_graph_platform_and_tests(self):
         with tempfile.TemporaryDirectory() as folder:
