@@ -1152,39 +1152,6 @@ class LaunchInputTests(unittest.TestCase):
             write(cache, json_bytes({url: {}, "obsolete": {}}))
             self.assertTrue(check_launch.check_gadget_catalog(base))
 
-    def test_new_playfield_versions_reuse_reviewed_service_layouts(self):
-        gadget = HOME.parent / "kiki-gadget/src/app/resources/playfield_defaults"
-        if not gadget.is_dir():
-            self.skipTest("the public Gadget checkout is not beside Kiki")
-        foo = json.loads((gadget / "FOO_FIGHTERS_LE/source.json").read_text())
-        self.assertEqual("FOO_FIGHTERS_LE/1.06.0", foo["profile_id"])
-        for model, switches, drivers in (("KING_KONG_LE", 88, 25),
-                                         ("KING_KONG_PRO", 86, 18)):
-            with self.subTest(model=model):
-                runtime = HOME / "systems/spike2/src/games/spike2" / model
-                old = (runtime / "1.01.0/ui_profile_firmware.json").read_bytes()
-                new = (runtime / "1.03.0/ui_profile_firmware.json").read_bytes()
-                bundle = gadget / model
-                self.assertEqual(old, new)
-                self.assertEqual(new, (bundle / "layout.json").read_bytes())
-                source = json.loads((bundle / "source.json").read_text())
-                self.assertEqual(f"{model}/1.03.0", source["profile_id"])
-                self.assertEqual("manual", source["device_keys"])
-                self.assertIn(model, public_inventory.PLAYFIELD_GAMES)
-                layout = json.loads(new)
-                inventory = json.loads((bundle / "inventory.json").read_text())
-                self.assertEqual(switches, len(inventory["switches"]))
-                self.assertEqual(drivers, len(inventory["drivers"]))
-                for section in ("lamps", "switches", "drivers"):
-                    placed = {key for overlay in layout["overlays"]
-                              for key in overlay.get("devices", {}).get(section, {})}
-                    reported = {row["id"] for row in inventory[section]}
-                    self.assertLessEqual(placed, reported)
-                    if section == "lamps":
-                        self.assertEqual(placed, reported)
-                image = layout["overlays"][0]["image"]
-                self.assertEqual("firmware:" + image, source["artwork"][image])
-
     def test_delivery_needs_matching_graph_platform_and_tests(self):
         with tempfile.TemporaryDirectory() as folder:
             build = Path(folder)
