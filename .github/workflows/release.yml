@@ -11,7 +11,7 @@ name: Public release
 # Started by hand, it releases only what the push of that tag would have: the
 # tagged tree's check-tag repeats the checks and compares the tag with the locked
 # Gadget version, and a published release is never replaced.
-# candidate builds and tests unsigned binaries. sign_windows signs only the four
+# candidate builds and tests unsigned binaries. sign_windows signs only the three
 # release copies. finalize verifies them and produces the sole publishable
 # candidate. signer builds only the feed signer from the locked Gadget
 # source, read-only and without the signing key or
