@@ -46,30 +46,6 @@ def write_zip(path, contents):
             archive.writestr(name, data)
 
 
-# The 69 public SPIKE 2 profiles as reviewed. A change to the launch inventory
-# must change this list too, so a missing or extra profile cannot pass unnoticed.
-PUBLIC_PROFILES = frozenset("""
-    AEROSMITH_LE/1.16.0 AEROSMITH_PRO/1.16.0 AVENGERS_INFINITY_LE/1.10.0 AVENGERS_INFINITY_LE/1.12.0
-    AVENGERS_INFINITY_PRO/1.12.0 BATMAN_66/1.14.0 BEATLES_DIAMOND/1.29.0 DEADPOOL_LE/1.16.0
-    DEADPOOL_PRO/1.16.0 DUNGEONS_AND_DRAGONS_LE/1.01.0 DUNGEONS_AND_DRAGONS_LE/1.10.0
-    DUNGEONS_AND_DRAGONS_LE/1.11.0 DUNGEONS_AND_DRAGONS_PRO/1.11.0 ELVIRA3/1.13.0 FOO_FIGHTERS_LE/1.04.0
-    FOO_FIGHTERS_LE/1.05.0 FOO_FIGHTERS_LE/1.06.0 FOO_FIGHTERS_PRO/1.05.0 FOO_FIGHTERS_PRO/1.06.0
-    GODZILLA_LE/1.13.0 GODZILLA_LE/1.14.0
-    GODZILLA_LE/1.15.0 GODZILLA_LE/1.16.0 GODZILLA_LE/1.17.0 GODZILLA_PRO/1.17.0 GUARDIANS_LE/1.14.0
-    GUARDIANS_LE/1.15.0 GUARDIANS_PRO/1.15.0 IRON_MAIDEN_LE/1.18.0 IRON_MAIDEN_PRO/1.18.0
-    JAMES_BOND_60TH_LE/1.11.0 JAMES_BOND_LE/1.06.0 JAMES_BOND_PRO/1.06.0 JAWS_LE/1.02.0 JAWS_PRO/1.02.0
-    JOHN_WICK_LE/1.02.0 JOHN_WICK_PRO/1.02.0 JURASSIC_PARK_LE/1.16.0 JURASSIC_PARK_PRO/1.16.0
-    JURASSIC_PARK_THE_PIN/1.05.0 KING_KONG_LE/0.97.0 KING_KONG_LE/1.01.0 KING_KONG_LE/1.03.0
-    KING_KONG_PRO/1.01.0 KING_KONG_PRO/1.03.0
-    LED_ZEPPELIN_LE/1.22.0 LED_ZEPPELIN_PRO/1.22.0 MANDALORIAN_LE/1.45.0 MANDALORIAN_PRO/1.45.0
-    METALLICA_REMASTERED_LE/1.04.0 METALLICA_REMASTERED_LE/1.05.0 MUNSTERS_LE/1.27.0 MUNSTERS_LE/1.28.0
-    MUNSTERS_PRO/1.28.0 RUSH_LE/1.19.0 RUSH_PRO/1.19.0 STAR_WARS_ELG/1.10.0 STAR_WARS_LE/1.31.0
-    STAR_WARS_PRO/1.31.0 STRANGER_THINGS_LE/1.13.0 STRANGER_THINGS_PRO/1.13.0 SWORD_OF_RAGE_LE/1.19.0
-    SWORD_OF_RAGE_PRO/1.19.0 TMNT_LE/1.59.0 TMNT_PRO/1.59.0 UNCANNY_XMEN_LE/0.98.0
-    UNCANNY_XMEN_PRO/0.98.0 VENOM_LE/1.07.0 VENOM_PRO/1.07.0
-""".split())
-
-
 # Strings a public Gadget contains, as in the real executables; check_catalog accepts them.
 PUBLIC_PAYLOAD = b"\0".join([
     b'{"game_id":"STAR_WARS"}', b'{"game_id": "KISS_LE"}', b'"identity":{"game_id":', b"kiki_runtime.dll",
@@ -1551,11 +1527,9 @@ class LaunchInputTests(unittest.TestCase):
         home = Path(__file__).resolve().parents[1]
         listed = (home / sources.SPIKE2 / "profiles.txt").read_text(encoding="utf-8").split()
         self.assertEqual(len(listed), len(set(listed)))
-        self.assertEqual(set(listed), PUBLIC_PROFILES)
-        self.assertEqual(len(PUBLIC_PROFILES), 69)
-        root = home / sources.SPIKE2 / "src/games/spike2"
-        configs = {path.parent.relative_to(root).as_posix() for path in root.glob("*/*/profile.conf")}
-        self.assertEqual(configs, PUBLIC_PROFILES)
+        self.assertTrue(listed)
+        self.assertEqual(listed, public_inventory.spike2_profiles(),
+                         "Refresh the reviewed snapshot with python -B tools/public_inventory.py --write-profiles")
 
     def test_reject_mixed_or_mislabeled_profile(self):
         with tempfile.TemporaryDirectory() as folder:

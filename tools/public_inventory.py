@@ -309,3 +309,21 @@ def export_errors(data, declared=None):
 
 def declared_exports(catalog):
     return re.findall(r"^KIKI_HOST_API int32_t KIKI_HOST_CALL (kiki_host_\w+)\(", catalog, re.M)
+
+
+def spike2_profiles():
+    """The same directory keys that KikiCatalog.cmake compiles into the SDK."""
+    root = HOME / "systems/spike2/src/games/spike2"
+    return sorted(path.parent.relative_to(root).as_posix()
+                  for path in root.glob("*/*/profile.conf"))
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Refresh the Public profile snapshot for review.")
+    parser.add_argument("--write-profiles", action="store_true", required=True)
+    parser.parse_args()
+    profiles = spike2_profiles()
+    if not profiles:
+        parser.error("No SPIKE 2 profiles found")
+    (HOME / "systems/spike2/profiles.txt").write_bytes(("\n".join(profiles) + "\n").encode())

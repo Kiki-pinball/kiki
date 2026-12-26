@@ -40,6 +40,10 @@ installed Gadget accepts, so tag creation is restricted (see the one-time setup)
 
 ## Two layers of checks
 
+After a SPIKE 2 profile change, run `python -B tools/public_inventory.py --write-profiles`
+and review the generated `systems/spike2/profiles.txt` diff with the profile changes.
+Members inherits that exact snapshot. No separate SPIKE 2 list is needed there.
+
 The checks in this repository compare what a release contains with an approved
 public inventory: the launch profiles and their pairs in the SDK, the runtime's
 CPU frontend, library name and exported host API, the public cache keys (through

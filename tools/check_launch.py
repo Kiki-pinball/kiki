@@ -258,7 +258,7 @@ def compiled_profiles(build, *, composed=False):
     inventory = f"{SPIKE2}/profiles.txt" if composed else "tools/launch/profiles.txt"
     expected = (source / inventory).read_text(encoding="utf-8").splitlines()
     generated = (build / "generated/kiki_profile_manifest_ids.inc").read_text(encoding="utf-8")
-    # The inventory file decides; tests/test_release.py holds its independently reviewed copy.
+    # The release test also compares this reviewed snapshot with every source profile.
     if (not expected or len(set(expected)) != len(expected) or
             any(not re.fullmatch(r"[A-Z0-9_]+/[0-9]+(?:\.[0-9]+)+", name) for name in expected) or
             sorted(line.strip() for line in generated.splitlines()) != sorted(f'"{name}",' for name in expected)):
