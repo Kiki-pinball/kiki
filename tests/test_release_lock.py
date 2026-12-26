@@ -371,7 +371,7 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertLess(windows.index("azure/artifact-signing-action@"), windows.index("TimeStamperCertificate"))
         self.assertLess(windows.index("TimeStamperCertificate"), windows.index("upload-artifact@"))
         self.assertEqual(re.findall(r"^ +\${{ github.workspace }}\\images\\(\S+)$", windows, re.M),
-                         ["kiki-gadget.exe", "kiki-gadget-lite.exe", "kiki-plugin.dll", "kiki_runtime.dll"])
+                         ["kiki-gadget.exe", "kiki-plugin.dll", "kiki_runtime.dll"])
         self.assertIn("needs: [gate, candidate, sign_windows]", finalize)
         self.assertLess(finalize.index("tools/candidate.py --finalize"), finalize.index("candidate/candidate.json"))
         self.assertIn("needs.candidate.outputs.unsigned", finalize)
@@ -433,14 +433,10 @@ class ReleaseLockTests(unittest.TestCase):
         # rebuild ignores the stored runtime and stores nothing.
         self.assertIn("if: ${{ !inputs.rehearsal && !inputs.rebuild }}", steps["Restore the runtime SDK of this runtime revision"])
         self.assertIn("&& !inputs.rebuild && !inputs.rehearsal", steps["Save the runtime SDK of this runtime revision"])
-        # Both editions are waited for by their own process IDs; wait -n is never trusted for that.
-        editions = steps["Build Full and Lite with the public GitHub feed"]
-        self.assertNotIn("wait -n", editions)
-        self.assertIn('wait "$pid" || status=$?', editions)
         # Native steps use the pinned toolchain where setup-msys2 put it, never a preinstalled MSYS2.
         self.assertNotIn("C:\\msys64", workflow)
         self.assertIn("MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}",
-                      steps["Test both editions outside the MSYS shell and verify the candidate"])
+                      steps["Test Gadget outside the MSYS shell and verify the candidate"])
         # A run without an FFmpeg folder in the compiler cache still decides whether to save it.
         stats = steps["Show what the compiler cache answered"]
         self.assertLess(build.index("key: compiler-cache-candidate-"), build.index("ccache --zero-stats"))
@@ -460,7 +456,7 @@ class ReleaseLockTests(unittest.TestCase):
         compiler = build.index("key: compiler-cache-candidate-")
         self.assertLess(install, compiler)
         self.assertLess(compiler, build.index("bash build.sh"))
-        self.assertLess(build.index("cmake --install lite/build/windows"), build.rindex("actions/cache/save@"))
+        self.assertLess(build.index("build/package/kiki-gadget.exe --check-release-config"), build.rindex("actions/cache/save@"))
         self.assertIn("run: bash tools/msys2_toolchain.sh ccache\n", build)
         self.assertIn("run: bash tools/msys2_toolchain.sh\n", signer)
         self.assertNotIn("ccache", signer)

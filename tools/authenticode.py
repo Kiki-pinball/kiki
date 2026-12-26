@@ -8,11 +8,11 @@ import struct
 import subprocess
 import tempfile
 
-from desktop import APP, LITE_APP
+from desktop import APP
 from sources import TARGETS
 
 
-FILES = (APP, LITE_APP, *TARGETS.values())
+FILES = (APP, *TARGETS.values())
 
 
 def sha(data):
@@ -23,7 +23,7 @@ def hashes(text):
     values = json.loads(text)
     if (not isinstance(values, dict) or set(values) != set(FILES)
             or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in values.values())):
-        raise ValueError("Expected four Windows signing digests")
+        raise ValueError("Expected three Windows signing digests")
     return values
 
 

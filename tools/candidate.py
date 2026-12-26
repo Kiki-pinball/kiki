@@ -128,7 +128,7 @@ def check_package(path, record):
 
 def images(folder, record):
     with ZipFile(folder / package_name(record)) as package:
-        return {**{name: (folder / name).read_bytes() for name in desktop.asset_names(record)},
+        return {APP: (folder / APP).read_bytes(),
                 **{name: package.read("kiki/" + name) for name in TARGETS.values()}}
 
 
@@ -148,21 +148,16 @@ def check_candidate(folder, run, home, legacy=False, *, signed_hashes=None, inve
     package = folder / package_name(record)
     files = [package, folder / SOURCE]
     if record["kind"] == "combined":
-        files = [folder / APP, package, folder / APP_NOTICE, folder / SOURCE,
-                 folder / desktop.asset_names(record)[1]]
+        files = [folder / APP, package, folder / APP_NOTICE, folder / SOURCE]
     if {p.name for p in folder.iterdir()} != {inventory, *(p.name for p in files)}:
         raise ValueError("Unexpected candidate contents")
     if record["sha256"] != {p.name: digest(p) for p in files}:
         raise ValueError("Candidate checksums differ")
     if record["kind"] == "combined":
         desktop.check_apps(folder, record)
-        def check_application(binary, name, *, full):
-            check_guest_images(binary, name)
-            desktop.check_catalog(binary, name, full=full)
-
-        check_application((folder / APP).read_bytes(), APP, full=True)
-        lite = desktop.asset_names(record)[1]
-        check_application((folder / lite).read_bytes(), lite, full=False)
+        binary = (folder / APP).read_bytes()
+        check_guest_images(binary, APP)
+        desktop.check_catalog(binary, APP)
     binaries, linked_runtime = check_package(package, record)
     if signed_hashes is not None or "authenticode" in record:
         if record["kind"] != "combined" or "authenticode" not in record:
@@ -211,7 +206,7 @@ def plugin_version(header: str) -> str:
 
 
 def stage_signing(folder, target, run, home):
-    """Copy only the four verified release images, never an SDK or build tree."""
+    """Copy only the three verified release images, never an SDK or build tree."""
     record, _ = check_candidate(folder, run, home, inventory="build.json")
     if record["kind"] != "combined" or "authenticode" in record:
         raise ValueError("Expected the unsigned combined build")
@@ -254,10 +249,8 @@ def finalize(unsigned, signed, out, gadget, *, run, home, unsigned_sha256, signe
     out.mkdir()
     del record["sha256"]
     record["authenticode"] = evidence
-    for name in desktop.asset_names(record):
-        (out / name).write_bytes(copies[name])
+    (out / APP).write_bytes(copies[APP])
     shutil.copyfile(unsigned / APP_NOTICE, out / APP_NOTICE)
-    record["lite_sha256"] = digest(out / desktop.LITE_APP)
 
     package = package_name(record)
     entries, _ = check_package(unsigned / package, record)

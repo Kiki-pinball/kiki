@@ -217,13 +217,13 @@ jobs:
             build/runtime
             build/runtime-record.json
           key: ${{ steps.runtime.outputs.key }}
-      - name: Allocate one public build number for both Windows editions
+      - name: Allocate the Windows Gadget build number
         shell: pwsh
         run: |
           $number = python -B -c "import os, sys; sys.path.insert(0, 'tools'); from desktop import public_number; print(public_number(os.environ['GITHUB_RUN_NUMBER']))"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           "GADGET_BUILD=$number" >> $env:GITHUB_ENV
-          "Full and Lite Windows build $number" >> $env:GITHUB_STEP_SUMMARY
+          "Gadget Windows build $number" >> $env:GITHUB_STEP_SUMMARY
       - name: Build, test and stage the Kiki runtime SDK
         if: ${{ steps.sdk.outputs.cache-hit != 'true' }}
         shell: msys2 {0}
@@ -292,7 +292,7 @@ jobs:
         with:
           path: plugin/external/windows-mingw-x64/archives
           key: ${{ steps.archives.outputs.cache-primary-key }}
-      - name: Build Full and Lite with the public GitHub feed
+      - name: Build Gadget with the public GitHub feed
         shell: msys2 {0}
         env:
           # Rehearse the standalone edition. The caller passes no secrets.
@@ -301,8 +301,6 @@ jobs:
         run: |
           set -euo pipefail
           sdk="$PWD/build/sdk" runtime=$(python -B tools/runtime_revision.py) checker="$PWD/runtime/cmake/KikiSdk.cmake"
-          logs="$(cygpath -u "$RUNNER_TEMP")/editions"
-          mkdir -p "$logs"
           cd gadget
           args=()
           if [[ -n "${LIBRARY_HOST:-}" ]]; then
@@ -315,36 +313,10 @@ jobs:
           common=(-C tools/project-services.cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
                   "-DKIKI_HOST_BUILD_DIR=$sdk" "-Dexpected_sdk_revision=$runtime" "-DKIKI_TRUSTED_SDK_CHECK=$checker"
                   -DKIKI_BUILD_RUN_NUMBER="${GADGET_BUILD:?}" -DKIKI_BUILD_ORIGIN= -DKIKI_RUNTIME_FEED=)
-          full() {
-            cmake -S . -B build/windows "${common[@]}" "${args[@]}"
-            cmake --build build/windows --parallel 4
-            bash platforms/build-runnable-windows-package.sh build/windows build/package
-            build/package/kiki-gadget.exe --check-release-config
-          }
-          lite() {
-            cmake -S lite -B lite/build/windows "${common[@]}" -DKIKI_LITE_PUBLIC_RELEASES=ON
-            cmake --build lite/build/windows --parallel 4
-            cmake --install lite/build/windows --component Lite --prefix lite/build/portable
-          }
-          # The two editions build side by side in separate folders, both through the
-          # compiler cache. Each is waited for by its own process ID and its log shown then;
-          # either failure fails the step.
-          full > "$logs/Full.log" 2>&1 &
-          full_pid=$!
-          lite > "$logs/Lite.log" 2>&1 &
-          lite_pid=$!
-          failed=0
-          for edition in Full Lite; do
-            pid=$full_pid
-            [[ $edition == Full ]] || pid=$lite_pid
-            status=0
-            wait "$pid" || status=$?
-            echo "::group::$edition (exit status $status)"
-            cat "$logs/$edition.log"
-            echo "::endgroup::"
-            [[ $status -eq 0 ]] || { echo "::error::$edition failed"; failed=1; }
-          done
-          [[ $failed -eq 0 ]]
+          cmake -S . -B build/windows "${common[@]}" "${args[@]}"
+          cmake --build build/windows --parallel 4
+          bash platforms/build-runnable-windows-package.sh build/windows build/package
+          build/package/kiki-gadget.exe --check-release-config
           cd ..
           for input in . gadget plugin; do
             test -z "$(git -C "$input" status --porcelain)" || { echo "Modified input: $input"; exit 1; }
@@ -384,7 +356,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/ccache
           key: compiler-cache-candidate-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Test both editions outside the MSYS shell and verify the candidate
+      - name: Test Gadget outside the MSYS shell and verify the candidate
         shell: pwsh
         env:
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
@@ -395,14 +367,11 @@ jobs:
           # tools/candidate.py keeps running with the runner's Python, as before.
           $python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
           $env:PATH = "$bin;$env:PATH"
-          # The two test runs only read the Gadget builds, and tools/candidate.py writes only
-          # unsigned/ and scratch folders, so the three run side by side. Each log is shown
-          # when its run ends.
+          # Gadget tests and candidate verification can read the build in parallel.
           $logs = Join-Path $env:RUNNER_TEMP verification
           New-Item -ItemType Directory -Force $logs | Out-Null
           $runs = @(
             @{ Name = "Full tests"; File = "ctest"; Arguments = "--test-dir gadget/build/windows --parallel 4 --output-on-failure --no-tests=error" },
-            @{ Name = "Lite tests"; File = "ctest"; Arguments = "--test-dir gadget/lite/build/windows --parallel 4 --output-on-failure --no-tests=error" },
             @{ Name = "Source revisions, package dependencies and binaries"; File = $python; Arguments = "-B tools/candidate.py --build-inputs" }
           )
           foreach ($run in $runs) {

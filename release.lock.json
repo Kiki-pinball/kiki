@@ -3,6 +3,6 @@
   "minimum_gadget_version": "1.0.0-alpha9.4",
   "repositories": {
     "kiki-vpx-plugin": "53b5378ca3c5f8a019cf4876d2fa0f839537691b",
-    "kiki-gadget": "0bc6ff02fdbe4d4c3a004a070967f784577d8972"
+    "kiki-gadget": "367d43173fc622ab82d0ea618b058ba7ceb45463"
   }
 }

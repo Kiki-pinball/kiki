@@ -13,8 +13,6 @@ on:
         value: ${{ jobs.sign_windows.outputs.signed }}
       full:
         value: ${{ jobs.sign_windows.outputs.full }}
-      lite:
-        value: ${{ jobs.sign_windows.outputs.lite }}
       plugin:
         value: ${{ jobs.sign_windows.outputs.plugin }}
       runtime:
@@ -41,7 +39,6 @@ jobs:
     outputs:
       signed: ${{ steps.verify.outputs.signed }}
       full: ${{ steps.proof.outputs.full }}
-      lite: ${{ steps.proof.outputs.lite }}
       plugin: ${{ steps.proof.outputs.plugin }}
       runtime: ${{ steps.proof.outputs.runtime }}
     steps:
@@ -50,7 +47,7 @@ jobs:
         with:
           name: signing-rehearsal
           path: ${{ runner.temp }}/handoff
-      - name: Isolate the four rehearsal images from the unopened packaging inputs
+      - name: Isolate the three rehearsal images from the unopened packaging inputs
         if: inputs.rehearsal
         shell: pwsh
         run: |
@@ -83,8 +80,8 @@ jobs:
           }
           $expected = $env:EXPECTED | ConvertFrom-Json -AsHashtable
           $files = @(Get-ChildItem -LiteralPath images -Force)
-          $names = @('kiki-gadget.exe','kiki-gadget-lite.exe','kiki-plugin.dll','kiki_runtime.dll')
-          if ($files.Count -ne 4 -or $expected.Count -ne 4) { throw 'Unexpected signing inventory' }
+          $names = @('kiki-gadget.exe','kiki-plugin.dll','kiki_runtime.dll')
+          if ($files.Count -ne $names.Count -or $expected.Count -ne $names.Count) { throw 'Unexpected signing inventory' }
           foreach ($file in $files) {
             if ($file.PSIsContainer -or $file.LinkType -or $file.Name -cnotin $names -or
                 $file.Length -le 0 -or $file.Length -gt 256MB -or
@@ -99,7 +96,7 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Sign the four release copies
+      - name: Sign the three release copies
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
@@ -107,7 +104,6 @@ jobs:
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE_NAME }}
           files: |-
             ${{ github.workspace }}\images\kiki-gadget.exe
-            ${{ github.workspace }}\images\kiki-gadget-lite.exe
             ${{ github.workspace }}\images\kiki-plugin.dll
             ${{ github.workspace }}\images\kiki_runtime.dll
           file-digest: SHA256
@@ -122,7 +118,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $hashes = @{}
-          foreach ($name in 'kiki-gadget.exe','kiki-gadget-lite.exe','kiki-plugin.dll','kiki_runtime.dll') {
+          foreach ($name in 'kiki-gadget.exe','kiki-plugin.dll','kiki_runtime.dll') {
             $file = Join-Path images $name
             $signature = Get-AuthenticodeSignature -LiteralPath $file
             if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
@@ -134,13 +130,13 @@ jobs:
           "signed=$($hashes | ConvertTo-Json -Compress)" >> $env:GITHUB_OUTPUT
       # The rehearsal never uploads a signed executable. Return only the
       # updated checksum and WIN_CERTIFICATE for reconstruction on a fresh host.
-      - name: Return the four timestamped certificate tables for verification
+      - name: Return the three timestamped certificate tables for verification
         id: proof
         if: inputs.rehearsal
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $names = @{full='kiki-gadget.exe'; lite='kiki-gadget-lite.exe'; plugin='kiki-plugin.dll'; runtime='kiki_runtime.dll'}
+          $names = @{full='kiki-gadget.exe'; plugin='kiki-plugin.dll'; runtime='kiki_runtime.dll'}
           foreach ($key in $names.Keys) {
             $file = Join-Path images $names[$key]
             $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $file).Path)

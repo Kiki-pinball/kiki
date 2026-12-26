@@ -140,7 +140,6 @@ jobs:
           UNSIGNED_SHA256: ${{ needs.candidate.outputs.unsigned }}
           SIGNED_SHA256: ${{ needs.sign_windows.outputs.signed }}
           FULL_PROOF: ${{ needs.sign_windows.outputs.full }}
-          LITE_PROOF: ${{ needs.sign_windows.outputs.lite }}
           PLUGIN_PROOF: ${{ needs.sign_windows.outputs.plugin }}
           RUNTIME_PROOF: ${{ needs.sign_windows.outputs.runtime }}
         run: python -B tools/signing_rehearsal.py verify

@@ -17,7 +17,7 @@ import release_lock
 import runtime_revision
 from sources import TARGETS
 
-PROOFS = {desktop.APP: "FULL_PROOF", desktop.LITE_APP: "LITE_PROOF",
+PROOFS = {desktop.APP: "FULL_PROOF",
           TARGETS["plugin"]: "PLUGIN_PROOF", TARGETS["runtime"]: "RUNTIME_PROOF"}
 
 
@@ -78,7 +78,7 @@ def verify(unsigned, gadget, env):
             if authenticode.sha(data) != expected[name]:
                 raise ValueError(f"Signing proof differs from the verified job output for {name}")
             (signed / name).write_bytes(data)
-        # Production validates all four original hashes, Windows trust, both
+        # Production validates all three original hashes, Windows trust, both
         # packages, the locked Gadget verifier and the final sealed candidate.
         candidate.finalize(unsigned, signed, out, gadget, run=run, home=commit,
                            unsigned_sha256=env["UNSIGNED_SHA256"], signed_hashes=expected)

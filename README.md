@@ -28,10 +28,6 @@ Guided Setup downloads the matching plugin and runtime. If you already have
 the ZIP and want Gadget to install it, save `kiki-stable-feed.json` from the
 same release beside the ZIP. In **Installations**, choose **Install plugin from ZIP**.
 
-If you used Gadget Lite on Windows, run `kiki-gadget.exe` and select your
-existing VPX installation. Keep your game and save folders. The final
-Windows Lite update only displays a retirement notice.
-
 ## Linux and macOS (experimental)
 
 The [latest release](https://github.com/Kiki-pinball/kiki/releases/latest)
@@ -104,7 +100,7 @@ bash kiki-vpx-plugin/build.sh --local --sdk "$PWD/kiki/build/local/sdk"
 
 The plugin output is in `kiki-vpx-plugin/build/local/stage/`. On Windows,
 put `kiki-gadget` alongside `kiki` and run the following command from the
-same parent folder to build Gadget and the Windows Lite retirement notice.
+same parent folder to build Gadget.
 
 ```bash
 bash kiki-gadget/build.sh --local --sdk "$PWD/kiki/build/local/sdk"

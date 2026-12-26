@@ -59,7 +59,7 @@ def repositories(record):
         raise ValueError("Unexpected release components")
     if record["kind"] == "combined":
         return {**REPOS, "gadget": "kiki-gadget"}
-    if record["kind"] != "vpx" or {"gadget", "gadget_version", "gadget_build", "lite_sha256"}.intersection(record):
+    if record["kind"] != "vpx" or {"gadget", "gadget_version", "gadget_build"}.intersection(record):
         raise ValueError("Unexpected release components")
     return REPOS
 

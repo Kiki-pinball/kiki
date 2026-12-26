@@ -36,7 +36,7 @@ from zipfile import ZipFile
 
 import authenticode
 from candidate import check_candidate, digest, host_abi, package_name
-from desktop import APP, LITE_APP, asset_names
+from desktop import APP, check_build
 import release_lock
 import lite_assets
 import runtime_revision
@@ -210,11 +210,11 @@ def published_releases():
 def application_version(release):
     """Sort key of the version an installed Gadget reads from a release, or None.
 
-    Count partial pairs too, including historical releases with two ZIPs.
+    Include the original versioned Gadget archive for older releases.
     """
     tag = release["tag_name"]
     key = release_lock.updater_key(tag[1:]) if tag.startswith("v") and len(tag) <= 33 else None
-    names = {APP, LITE_APP, f"kiki-{tag}-x64.zip", f"kiki-lite-{tag}-x64.zip"}
+    names = {APP, f"kiki-{tag}-x64.zip"}
     if key is None or not any(asset["name"] in names for asset in release["assets"]):
         return None
     return key
@@ -294,10 +294,8 @@ def verify_public_sources(record):
 
 
 def check_channel(record, releases=None):
-    # Installed Gadgets order public releases by version. Both clients
-    # fetch the signed runtime feed through releases/latest, including Lite.
     if record["kind"] == "vpx":
-        raise ValueError("The coordinated launch requires both Gadget editions and the signed feed")
+        raise ValueError("The coordinated launch requires Gadget and the signed feed")
     if releases is None:
         releases = published_releases()
     newest = release_lock.version_key(record["gadget_version"])
@@ -321,13 +319,12 @@ def verify_assets(release, files, tag):
 def release_notes(summary, record):
     product = f"VPX plugin {record['plugin_version']}, SPIKE runtime ABI {record['abi']}."
     if record["kind"] == "combined":
-        full, lite = asset_names(record)
+        check_build(record)
         tag = tag_for(record["gadget_version"])
         plugin = package_name(record)
         product = (f"Gadget {record['gadget_version']} (build {record['gadget_build']}), "
                    f"{product}\n\nWindows x64 downloads\n\n"
-                   f"- **[Gadget for Windows]({asset_url(tag, full)})** - Run the EXE directly for Guided Setup.\n"
-                   f"- [Windows Lite retirement notice]({asset_url(tag, lite)}) - This update only shows how to switch to Gadget. It cannot run games.\n"
+                   f"- **[Gadget for Windows]({asset_url(tag, APP)})** - Run the EXE directly for Guided Setup.\n"
                    f"- [VPX plugin and runtime]({asset_url(tag, plugin)}) - For manual setup in Gadget, save "
                    f"[{FEED}]({asset_url(tag, FEED)}) beside the ZIP and choose Install plugin from ZIP.")
     else:

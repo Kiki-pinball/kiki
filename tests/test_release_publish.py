@@ -17,7 +17,7 @@ from zipfile import ZipFile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import release
 from candidate import package_name
-from desktop import APP, APP_NOTICE, asset_names
+from desktop import APP, APP_NOTICE
 from sources import SOURCE
 
 PLUGIN, GADGET, HOME, RUNTIME = "2" * 40, "4" * 40, "1" * 40, "6" * 40
@@ -225,9 +225,9 @@ class AcceptedHashes(unittest.TestCase):
     def test_only_an_archive_of_the_own_tag_makes_a_gadget_release(self):
         other = published("v0.292", {"kiki-v9.0.0-x64.zip": "sha256:" + "b" * 64})
         self.assertEqual(release.accepted_hashes(TAG, [other]), [])
-        lite = published("v0.292", {"kiki-lite-v0.292-x64.zip": "sha256:" + "b" * 64})
+        legacy = published("v0.292", {"kiki-v0.292-x64.zip": "sha256:" + "b" * 64})
         with self.assertRaisesRegex(ValueError, "without kiki-gadget.exe"):
-            release.accepted_hashes(TAG, [lite])
+            release.accepted_hashes(TAG, [legacy])
 
     def test_missing_digest_is_a_stop(self):
         for value in (None, "", "md5:00", "sha256:" + "A" * 64):
@@ -249,8 +249,7 @@ class Candidate:
         with ZipFile(package, "w") as archive:
             archive.writestr("kiki/SHA256SUMS", f"{'1' * 64}  kiki-plugin.dll\n{'2' * 64}  plugin.cfg\n"
                                                 f"{'3' * 64}  kiki_runtime.dll\n")
-        self.files = [self.folder / APP, package, self.folder / APP_NOTICE, self.folder / SOURCE,
-                      self.folder / asset_names(self.record)[1]]
+        self.files = [self.folder / APP, package, self.folder / APP_NOTICE, self.folder / SOURCE]
         for path in self.files:
             if not path.exists():
                 path.write_bytes(path.name.encode())
@@ -448,7 +447,6 @@ class Publish(unittest.TestCase):
             self.assertIn(f"/releases/download/{TAG}/{name}", final["body"])
 
         self.assertIn(f"[Gadget for Windows]({release.asset_url(TAG, release.APP)})", final["body"])
-        self.assertIn(f"[Windows Lite retirement notice]({release.asset_url(TAG, release.LITE_APP)})", final["body"])
         self.assertIn("matching VPX plugin and runtime", final["body"])
         self.assertIn("macOS (experimental)", final["body"])
         self.assertIn("not notarized", final["body"])

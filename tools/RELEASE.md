@@ -1,7 +1,7 @@
 # Windows release procedure
 
 A public release includes Authenticode-signed Windows copies of the VPX plugin,
-SPIKE 2 runtime, Gadget and the legacy Windows Lite download, plus a separately signed update feed.
+SPIKE 2 runtime and Gadget, plus a separately signed update feed.
 Pushing a tag `v<VERSION>` releases the tagged
 commit: `.github/workflows/tag.yml` starts the release workflow on `main` with
 the tag as its input, which builds, tests, signs and publishes with no manual step.
@@ -243,9 +243,9 @@ reviewer or Azure authorization boundary.
    `unsigned/` and `to-sign/` from this run. The checkout-free Windows job in
    `windows-sign.yml` receives only `id-token: write` in `release`. It moves
    just `to-sign/` into the signing workspace, leaves the validation packages
-   unopened and checks the same four names, original hashes, Azure profile,
+   unopened and checks the same three names, original hashes, Azure profile,
    signatures and timestamps as production.
-3. The signer returns the four signed digests, PE checksums, certificate tables
+3. The signer returns the three signed digests, PE checksums, certificate tables
    and certificate fingerprints as job outputs. No signed binary is uploaded.
    A certificate table over 24,000 bytes fails the rehearsal. The verification
    job reconstructs each image, matches the signer's SHA-256, and runs
@@ -294,11 +294,11 @@ the owner alone for as long as the real key is stored this way.
 ### Smoke-test a private release in Windows Sandbox
 
 Use a fresh folder for each tag. On the signed-in host, set `$tag` to the
-approved rehearsal tag and download just the four test files with PowerShell.
+approved rehearsal tag and download just the three test files with PowerShell.
 
 ```powershell
 $folder = Join-Path $env:TEMP ("kiki-smoke-" + [guid]::NewGuid())
-$assets = @("kiki-gadget.exe", "kiki-gadget-lite.exe",
+$assets = @("kiki-gadget.exe",
             "kiki-vpx-plugin-$tag-windows-x64.zip", "kiki-stable-feed.json")
 $repo = "Kiki-pinball/kiki"
 $release = gh api "repos/$repo/releases/tags/$tag" | ConvertFrom-Json
@@ -319,7 +319,7 @@ Copy the files into a writable guest folder. Run Gadget alone first and check
 **Open Library** with no runtime. Select a compatible VPX 10.9 installation.
 In **Installations**, choose **Install plugin from ZIP** with the signed feed
 beside the ZIP. Check that a mismatched ZIP fails before any installation,
-then install the matching pair and verify Ready. For the transition release, launch the legacy Windows Lite EXE separately and verify that it shows the retirement notice. A private repository cannot exercise anonymous GitHub downloads.
+then install the matching pair and verify Ready. A private repository cannot exercise anonymous GitHub downloads.
 Repeat Guided Setup with just the EXE and test both updaters after publication.
 
 Before the repositories become public: let every rehearsal run finish or cancel
@@ -373,11 +373,11 @@ tag must point at the checked-out commit, that commit must be on `main`, and the
 must equal `v<VERSION>`. It then builds and stages the SDK from this commit, or
 takes the one kept for its runtime revision, configures both hosts with that
 runtime revision as `expected_sdk_revision`, builds and tests the plugin, and
-builds Gadget and the legacy Windows Lite EXE side by side. `tools/candidate.py` verifies the unsigned
+builds Gadget. `tools/candidate.py` verifies the unsigned
 build including both relocated relink kits and the reproducibly stripped
 runtime. Its intermediate `unsigned/build.json` inventory and validation ZIPs travel in
 `windows-unsigned`. After the tests and a remote tag and version check,
-`--stage-signing` copies just the four checked images into `windows-to-sign`.
+`--stage-signing` copies just the three checked images into `windows-to-sign`.
 The inventory digest and individual input SHA-256 values pass as job outputs.
 This job also uses the repository secret `KIKI_GOOGLE_CLIENT_JSON` for Gadget's
 Desktop registration, never the signing key.
@@ -396,9 +396,9 @@ a predecessor, and rejects a feed under another key), deletes the keys, and uplo
 the gate, candidate and feed signer. It has no checkout, project scripts, caches,
 feed key or repository write token. It validates the exact unsigned inventory
 before Azure login. The pinned signing action uses SHA-256 with an RFC 3161
-timestamp on the four explicit paths. The job requires trusted embedded
+timestamp on the three explicit paths. The job requires trusted embedded
 signatures and timestamps before uploading `windows-signed` and passing the
-four signed SHA-256 values separately. Missing configuration, a partial result
+three signed SHA-256 values separately. Missing configuration, a partial result
 or an invalid signature stops the release. There is no unsigned fallback.
 
 **finalize** (Windows, `contents: read`) verifies both handoffs before packaging.
@@ -408,9 +408,9 @@ certificate. It rechecks Windows trust. The SDK, build tree, cached outputs,
 ANGLE files and relink manifests stay unchanged. It updates the runtime digest
 in `kiki/runtime-source.json`, then the DLL and metadata rows in `kiki/SHA256SUMS`,
 then builds the final plugin ZIP and runs Gadget's package verifier on it.
-It updates `lite_sha256` and records the original PE evidence in
+It records the original PE evidence in
 `Kiki-Dependencies.zip/versions.json` and `candidate.json`. Only then does it
-seal the five assets, check the complete candidate again and upload
+seal the four assets, check the complete candidate again and upload
 `windows-candidate` with the inventory digest as a job output.
 
 **publish** (environment `release`, `contents: write`, Windows for CNG, one
@@ -455,7 +455,7 @@ Where the inputs come from:
 - minimum Gadget version: `minimum_gadget_version` in `release.lock.json`;
 - accepted installed Gadgets (`from_sha256`): GitHub's SHA-256 digest of the bytes
   currently attached as `kiki-gadget.exe` to every earlier published,
-  non-prerelease release. A published release with Lite or older Gadget ZIPs but no
+  non-prerelease release. A published release with older Gadget ZIPs but no
   `kiki-gadget.exe` stops the release; plugin-only releases are skipped. The first
   release has none; its feed carries an empty list, which the publisher and Gadget
   accept. Installed Gadgets do not consult this list.
@@ -493,26 +493,23 @@ before delivery. Verify that Gadget on Windows can use its offline copy and that
 `#convert/startup` link opens the website's configured start topic.
 Newer website editions can ship independently of the desktop apps.
 
-The product version comes from Gadget's `VERSION` file and never increments during packaging. Installed Gadgets order public releases by this version: they read the tag `v<VERSION>` of each stable release and take the newest one that carries both Windows applications below. The publish step rejects a version that is not above every stable public release. Pre-release identifiers follow Semantic Versioning, so one that contains a letter is ordered as text: `alpha10` sorts below `alpha2`, while `alpha.10` sorts above `alpha.2`.
+The product version comes from Gadget's `VERSION` file and never increments during packaging. Installed Gadgets order public releases by this version: they read the tag `v<VERSION>` of each stable release and take the newest one that carries the Windows application below. The publish step rejects a version that is not above every stable public release. Pre-release identifiers follow Semantic Versioning, so one that contains a letter is ordered as text: `alpha10` sorts below `alpha2`, while `alpha.10` sorts above `alpha.2`.
 
-The public build number is the fixed floor 14 plus the release workflow run number. The floor is a code constant in `tools/desktop.py` and reads no repository setting. A rerun keeps its number. It is compiled into both applications and shown in the release notes; it no longer appears in a file name.
+The public build number is the fixed floor 14 plus the release workflow run number. The floor is a code constant in `tools/desktop.py` and reads no repository setting. A rerun keeps its number. It is compiled into Gadget and shown in the release notes; it no longer appears in a file name.
 
 Install the first Windows x64 release in this format manually once. Builds
 through alpha6 expect two older ZIPs and cannot update to this format. Leave published assets intact. Before tagging,
 pin the new Gadget revision in `release.lock.json` and verify the tag matches
-the new Gadget version. A build with the old Lite filename fails packaging.
+the new Gadget version.
 
 - `kiki-gadget.exe` is Gadget for Windows. Run it directly. This same file is the update payload.
-- `kiki-gadget-lite.exe` is for existing Windows Lite clients. Before shipping the retirement notice, pin and verify a Gadget revision that includes it.
 - `kiki-vpx-plugin-<tag>-windows-x64.zip` contains the matched plugin and runtime.
 - `kiki-stable-feed.json` signs the Gadget and plugin download information.
 - `THIRD_PARTY_COMPONENTS-kiki-gadget.md` and `Kiki-Dependencies.zip` provide
   notices, sources and relinking materials.
 
 Here `<tag>` includes the leading `v`. Website links can use
-`releases/latest/download/<filename>` for either Windows EXE. Both Windows
-updaters use the exact tag shown to the user and check the corresponding EXE
-against its GitHub asset digest. Both use the signed feed for runtime updates.
+`releases/latest/download/<filename>` for Gadget. Its updater checks the EXE against the GitHub asset digest and uses the signed feed for runtime updates.
 
 ### Optional Linux and macOS downloads
 

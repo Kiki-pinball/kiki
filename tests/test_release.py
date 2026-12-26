@@ -185,10 +185,8 @@ class CandidateTests(unittest.TestCase):
                   "KIKI_BUILD_RUN_NUMBER:STRING=16\nKIKI_BUILD_ORIGIN:STRING=\n"
                   f"expected_sdk_revision:UNINITIALIZED={self.runtime}\n")
         write(root / "build/windows/CMakeCache.txt", config.encode())
-        write(root / "lite/build/windows/CMakeCache.txt", (config + "KIKI_LITE_PUBLIC_RELEASES:BOOL=ON\n").encode())
         for name in (desktop.APP, "licenses/" + desktop.APP_NOTICE):
             write(root / "build/package" / name, b"Full " + name.encode())
-        write(root / "lite/build/portable" / desktop.LITE_APP, b"Lite")
         # Standalone project tests need no sibling source tree.
         write(root / "tools/prepare_update_packages.py", b"")
         return root
@@ -279,8 +277,8 @@ assert sys.argv[6] == '0.300'
             return header + payload
 
         gadget = self.desktop_fixture()
-        for path in (gadget / "build/package" / desktop.APP, gadget / "lite/build/portable" / desktop.LITE_APP):
-            path.write_bytes(image(path.name, path.read_bytes()))
+        path = gadget / "build/package" / desktop.APP
+        path.write_bytes(image(path.name, path.read_bytes()))
         for name in sources.TARGETS.values():
             self.payload[name] = bytes(image(name, self.payload[name]))
         record, _ = self.collect(for_signing=True)
@@ -339,7 +337,7 @@ assert sys.argv[6] == '0.300'
         self.assertEqual(self.trust.call_count, 2)
         self.assertIs(report["verified"], True)
         self.assertEqual(report["signed_sha256"], self.options["signed_hashes"])
-        self.assertEqual(len(report["assets_sha256"]), 5)
+        self.assertEqual(len(report["assets_sha256"]), 4)
         self.assertEqual(set(report["certificates"]), set(authenticode.FILES))
         for key in signing_rehearsal.PROOFS.values():
             self.assertNotIn(env[key], json.dumps(report))
@@ -349,7 +347,7 @@ assert sys.argv[6] == '0.300'
     def test_rehearsal_rejects_mixed_proofs_bad_inventory_and_wrong_run(self):
         env = self.rehearsal_fixture()
         for change in ({"UNSIGNED_SHA256": "0"*64}, {"GITHUB_RUN_ID": "78"}, {"GITHUB_RUN_NUMBER": "20"},
-                       {"SIGNED_SHA256": "{}"}, {"LITE_PROOF": ""}, {"FULL_PROOF": "!!!!.AAAA.0.0"},
+                       {"SIGNED_SHA256": "{}"}, {"RUNTIME_PROOF": ""}, {"FULL_PROOF": "!!!!.AAAA.0.0"},
                        {"PLUGIN_PROOF": env["PLUGIN_PROOF"].replace(
                            env["PLUGIN_PROOF"].split(".")[1], base64.b64encode(b"x"*16).decode())}):
             with self.subTest(field=next(iter(change))), self.assertRaises(ValueError):
@@ -386,9 +384,7 @@ assert sys.argv[6] == '0.300'
         self.assertEqual(self.trust.call_count, 2)
         expected = self.options["signed_hashes"]
         final, files = candidate.check_candidate(self.final, "77", original["home"], signed_hashes=expected)
-        self.assertEqual(len(files), 5)
-        self.assertEqual(final["lite_sha256"], expected[desktop.LITE_APP])
-        self.assertNotEqual(original["lite_sha256"], final["lite_sha256"])
+        self.assertEqual(len(files), 4)
         self.assertEqual(final["sha256"][desktop.APP], expected[desktop.APP])
         self.assertEqual(candidate.check_candidate(self.out, "77", original["home"], inventory="build.json")[0], original)
         package = self.final / candidate.package_name(final)
@@ -490,14 +486,12 @@ assert sys.argv[6] == '0.300'
         record, files = self.collect()
         self.assertEqual(record["gadget_build"], 16)
         self.assertEqual(record["gadget_version"], "0.300")
-        self.assertEqual(len(files), 5)
-        full, lite = desktop.asset_names(record)
-        self.assertEqual((full, lite), ("kiki-gadget.exe", "kiki-gadget-lite.exe"))
+        self.assertEqual(len(files), 4)
+        full = desktop.APP
         self.assertEqual(files[1].name, "kiki-vpx-plugin-v0.300-windows-x64.zip")
-        self.assertEqual({p.name for p in files}, {full, lite, files[1].name, desktop.APP_NOTICE, candidate.SOURCE})
-        self.assertEqual((self.out / lite).read_bytes(), b"Lite")
+        self.assertEqual({p.name for p in files}, {full, files[1].name, desktop.APP_NOTICE, candidate.SOURCE})
         notes = release.release_notes("Notes", record)
-        for name in (full, lite, files[1].name, release.FEED):
+        for name in (full, files[1].name, release.FEED):
             self.assertIn(release.asset_url("v0.300", name), notes)
         assets = [{"name": f.name, "digest": "sha256:" + sha(f.read_bytes())} for f in files]
         draft = dict(tag_name="v0.300", prerelease=False, assets=assets)
@@ -518,7 +512,7 @@ assert sys.argv[6] == '0.300'
 
     def test_gadget_must_be_configured_for_this_kiki_revision(self):
         root = self.desktop_fixture()
-        cache = root / "lite/build/windows/CMakeCache.txt"
+        cache = root / "build/windows/CMakeCache.txt"
         write(cache, cache.read_bytes().replace(self.runtime.encode(), b"8" * 40))
         with self.assertRaisesRegex(ValueError, "another Kiki revision"):
             self.collect()
@@ -535,26 +529,10 @@ assert sys.argv[6] == '0.300'
                     desktop.check_apps(self.out, record)
                 path.write_bytes(data)
 
-    def test_reject_old_lite_build(self):
-        root = self.desktop_fixture() / "lite/build/portable"
-        (root / desktop.LITE_APP).rename(root / desktop.APP)
-        with self.assertRaisesRegex(ValueError, "Missing kiki-gadget-lite.exe"):
-            self.collect()
-
-    def test_reject_swapped_executable_even_with_updated_asset_hash(self):
-        self.desktop_fixture()
-        record, _ = self.collect()
-        lite = self.out / desktop.asset_names(record)[1]
-        lite.write_bytes((self.out / desktop.APP).read_bytes())
-        record["sha256"][lite.name] = candidate.digest(lite)
-        write(self.out / "candidate.json", json_bytes(record))
-        with self.assertRaisesRegex(ValueError, "Application payload mismatch"):
-            candidate.check_candidate(self.out, "77", record["home"])
-
-    def test_reject_private_image_in_lite(self):
+    def test_reject_private_image_in_gadget(self):
         root = self.desktop_fixture()
         private_image = b"prefix\x7fELF\x02\x01\x01" + bytes(11) + b"\xb7\x00"
-        write(root / "lite/build/portable" / desktop.LITE_APP, private_image)
+        write(root / "build/package" / desktop.APP, private_image)
         with self.assertRaisesRegex(ValueError, "AArch64 guest image"):
             self.collect()
 
@@ -565,28 +543,22 @@ assert sys.argv[6] == '0.300'
         with self.assertRaisesRegex(ValueError, "Non-launch Gadget content.*generation"):
             self.collect()
 
-    def test_reject_unlisted_image_kind_in_lite(self):
+    def test_reject_unlisted_image_kind_in_gadget(self):
         root = self.desktop_fixture()
-        write(root / "lite/build/portable" / desktop.LITE_APP, b"fixture.sdcard-other.raw.zip")
+        write(root / "build/package" / desktop.APP, b"fixture.sdcard-other.raw.zip")
         with self.assertRaisesRegex(ValueError, "Non-launch Gadget content.*SD image"):
             self.collect()
 
     def test_reject_disk_encryption_reader(self):
         root = self.desktop_fixture()
         marker = "No LUKS2 keyslot accepted the selected key".encode("utf-16le")
-        write(root / "lite/build/portable" / desktop.LITE_APP, marker)
+        write(root / "build/package" / desktop.APP, marker)
         with self.assertRaisesRegex(ValueError, "Disk-encryption reader"):
             self.collect()
 
     def test_full_rejects_companion_validation(self):
         root = self.desktop_fixture()
         write(root / "build/package" / desktop.APP, b"Full" + HOST_CHECK + b"more host data")
-        with self.assertRaisesRegex(ValueError, "Non-launch Gadget content"):
-            self.collect()
-
-    def test_lite_rejects_companion_validation(self):
-        root = self.desktop_fixture()
-        write(root / "lite/build/portable" / desktop.LITE_APP, b"Lite" + HOST_CHECK)
         with self.assertRaisesRegex(ValueError, "Non-launch Gadget content"):
             self.collect()
 
@@ -630,15 +602,15 @@ assert sys.argv[6] == '0.300'
 
     def test_reject_alternate_gadget_inputs(self):
         root = self.desktop_fixture()
-        for lite, build in ((False, root / "build/windows"), (True, root / "lite/build/windows")):
-            path = build / "CMakeCache.txt"
-            old = path.read_text()
-            for key in ("KIKI_STERN_CATALOG", "KIKI_GADGET_ADAPTER_DIRS", "KIKI_ROM_SET_CATALOG",
-                        "KIKI_CARD_PROVIDER_DIR", "KIKI_ASSETS_DIR", "KIKI_DRIVE_TITLE_CATALOG",
-                        "KIKI_IC_CATALOG", "KIKI_RUNTIME_OPTION_CATALOG", "KIKI_STERN_RELEASE_CATALOG"):
-                write(path, (old + key + ":FILEPATH=elsewhere\n").encode())
-                with self.assertRaisesRegex(ValueError, key):
-                    desktop.check_config(build, 16, lite=lite)
+        build = root / "build/windows"
+        path = build / "CMakeCache.txt"
+        old = path.read_text()
+        for key in ("KIKI_STERN_CATALOG", "KIKI_GADGET_ADAPTER_DIRS", "KIKI_ROM_SET_CATALOG",
+                    "KIKI_CARD_PROVIDER_DIR", "KIKI_ASSETS_DIR", "KIKI_DRIVE_TITLE_CATALOG",
+                    "KIKI_IC_CATALOG", "KIKI_RUNTIME_OPTION_CATALOG", "KIKI_STERN_RELEASE_CATALOG"):
+            write(path, (old + key + ":FILEPATH=elsewhere\n").encode())
+            with self.assertRaisesRegex(ValueError, key):
+                desktop.check_config(build, 16)
 
     def test_relink_guest_image_spanning_chunks(self):
         import io
@@ -647,41 +619,26 @@ assert sys.argv[6] == '0.300'
         with self.assertRaisesRegex(ValueError, "AArch64 guest image"):
             checked_input_digest(io.BytesIO(bytes(1024 * 1024 - 19) + image), "runtime.a")
 
-    def test_reject_zip_in_place_of_lite_executable(self):
-        self.desktop_fixture()
-        record, _ = self.collect()
-        lite = self.out / desktop.LITE_APP
-        write_zip(lite, {desktop.LITE_APP: lite.read_bytes()})
-        with self.assertRaisesRegex(ValueError, "Application payload mismatch"):
-            desktop.check_apps(self.out, record)
-
-    def test_reject_same_app_in_both_editions(self):
+    def test_reject_preview_updates_in_gadget(self):
         root = self.desktop_fixture()
-        write(root / "lite/build/portable" / desktop.LITE_APP, (root / "build/package" / desktop.APP).read_bytes())
-        with self.assertRaisesRegex(ValueError, "executables must differ"):
-            self.collect()
-
-    def test_reject_preview_updates_in_either_app(self):
-        root = self.desktop_fixture()
-        for lite in (False, True):
-            folder = root / ("lite/build/windows" if lite else "build/windows")
-            cache = folder / "CMakeCache.txt"
-            original = cache.read_text()
-            for flag in ("KIKI_GITHUB_REHEARSAL", "KIKI_PUBLIC_PREVIEW"):
-                with self.subTest(lite=lite, flag=flag):
-                    cache.write_text(original + f"{flag}:BOOL=ON\n")
-                    with self.assertRaisesRegex(ValueError, "configuration"):
-                        desktop.check_config(folder, 16, lite=lite)
+        folder = root / "build/windows"
+        cache = folder / "CMakeCache.txt"
+        original = cache.read_text()
+        for flag in ("KIKI_GITHUB_REHEARSAL", "KIKI_PUBLIC_PREVIEW"):
+            with self.subTest(flag=flag):
+                cache.write_text(original + f"{flag}:BOOL=ON\n")
+                with self.assertRaisesRegex(ValueError, "configuration"):
+                    desktop.check_config(folder, 16)
 
     def test_reject_wrong_embedded_build_or_private_origin(self):
         root = self.desktop_fixture()
-        folder = root / "lite/build/windows"
+        folder = root / "build/windows"
         with self.assertRaisesRegex(ValueError, "configuration"):
-            desktop.check_config(folder, 15, lite=True)
+            desktop.check_config(folder, 15)
         with (folder / "CMakeCache.txt").open("a") as cache:
             cache.write("KIKI_RUNTIME_FEED:STRING=https://private.invalid/feed.json\n")
         with self.assertRaisesRegex(ValueError, "configuration"):
-            desktop.check_config(folder, 16, lite=True)
+            desktop.check_config(folder, 16)
 
     def test_signed_runtime_bound_to_same_combined_release(self):
         gadget = self.desktop_fixture()
@@ -1055,7 +1012,7 @@ class PromotionTests(unittest.TestCase):
                     "assets": [{"name": name} for name in names]}
 
         def pair(tag, **state):
-            return published(tag, desktop.APP, desktop.LITE_APP, **state)
+            return published(tag, desktop.APP, **state)
 
         earlier = [pair("v0.294"), pair("v1.0.0-alpha2"),
                    # Not application releases: no archive of the own tag, a draft, a GitHub pre-release.
@@ -1071,24 +1028,21 @@ class PromotionTests(unittest.TestCase):
             for version in ("1.0.0-alpha3", "1.0.0-beta1", "1.0.0", "1.0.1-alpha1"):
                 release.check_channel(dict(kind="combined", gadget_version=version, gadget_build=15))
         record = dict(kind="combined", gadget_version="1.0.0", gadget_build=15)
-        # One of the two executables is enough: Gadget stops its update check at such a release.
-        release.check_channel(record, [published("v0.9", "kiki-lite-v0.9-x64.zip")])
+        release.check_channel(record, [published("v0.9", "kiki-v0.9-x64.zip")])
         for tag in ("v1.0.0", "v1.0", "v01.00.0", "v70000.0", "v1.0.1-alpha1", "v2"):
             # Gadget reads these tags although the release tools would not create all of them.
-            for name in (desktop.APP, desktop.LITE_APP):
-                with self.assertRaisesRegex(ValueError, "newer"):
-                    release.check_channel(record, [published(tag, name)])
-        self.assertEqual(desktop.asset_names(dict(gadget_version="1.0.0-alpha1", gadget_build=16)),
-                         ("kiki-gadget.exe", "kiki-gadget-lite.exe"))
+            with self.assertRaisesRegex(ValueError, "newer"):
+                release.check_channel(record, [published(tag, desktop.APP)])
+        desktop.check_build(dict(gadget_version="1.0.0-alpha1", gadget_build=16))
         for record in ({}, {"gadget_version": "v1.0.0", "gadget_build": 15}, {"gadget_version": 1, "gadget_build": 15},
                        {"gadget_version": "1.0.0", "gadget_build": 14}):
             with self.assertRaises(ValueError):
-                desktop.asset_names(record)
+                desktop.check_build(record)
 
-    def test_launch_requires_both_editions_even_before_first_feed(self):
+    def test_launch_requires_gadget_even_before_first_feed(self):
         for previous in ("", release.FEED):
             with patch.object(release, "gh", return_value=previous):
-                with self.assertRaisesRegex(ValueError, "both Gadget editions"):
+                with self.assertRaisesRegex(ValueError, "requires Gadget"):
                     release.check_channel(self.record)
 
     def setUp(self):
