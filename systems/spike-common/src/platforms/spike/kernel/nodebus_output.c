@@ -3137,7 +3137,7 @@ int nodebus_output_emit_lamp(
  * unconditionally here previously recorded a dropped ("full ring") de-energize
  * as delivered, so the real de-energize was never retried and the driver
  * stayed stuck at its last-published level under bursty output (e.g. a
- * flasher stuck on) â€” see PR review on kiki-vpx-plugin#30. */
+ * flasher stuck on) — see PR review on kiki-vpx-plugin#30. */
 static int driver_shadow_changed(
 	nodebus_output_sink_t *sink,
 	uint8_t slot,
@@ -3455,7 +3455,7 @@ static uint8_t driver_level_from_pwm(
 	return pwm ? (pwm > UINT8_MAX ? UINT8_MAX : (uint8_t)pwm) : hold_level;
 }
 
-/* shim_nodebus.c:1832-1848 nodebus_driver_fire_duration_ms â€” profile-listed
+/* shim_nodebus.c:1832-1848 nodebus_driver_fire_duration_ms — profile-listed
  * game-held coils (trap door, top gate) stay energized until the game's
  * explicit 0x4D release, so their fire duration is 0 (no auto-expiry).
  * Everything else keeps the default pulse. */
@@ -3572,7 +3572,7 @@ static void emit_spi_servo_target(
 		manual_id, target, 0, 0, sink_now_ms(sink));
 }
 
-/* shim_nodebus.c:2763-2831 â€” for servo-kind slots the oracle intercepts inner
+/* shim_nodebus.c:2763-2831 — for servo-kind slots the oracle intercepts inner
  * cmds 0x40 / 0x45 / 0x4D before the generic coil switch and reports position /
  * park events; everything else is noise-suppressed. Byte mapping: spike2
  * payload = &request[3] = oracle inner+1, so payload[0]=inner[1] (index),

@@ -32,6 +32,28 @@ for that commit only. The project committer check still applies. Preserve
 third-party copyright notices and upstream history.
 Use the Kiki-pinball organization for build inputs and release destinations.
 
+## Keep text in UTF-8
+
+Use explicit UTF-8 for source, documentation and generated patches. Preserve
+existing line endings and byte order marks. Windows PowerShell 5.1 can read
+UTF-8 without a byte order mark using a legacy code page. Specify
+`Get-Content -Encoding UTF8` when inspecting text there.
+
+The [encoding check](tools/check_encoding.py) works from the root of any
+Kiki repository. Run it without arguments to scan working files, including
+untracked files that Git does not ignore. It skips top-level archive folders
+whose names begin with an underscore. Review flagged lines against the
+original text before editing them.
+
+To check staged content on each commit, copy the reviewed script to a stable
+location and configure a separate hook alongside any existing hooks.
+
+```sh
+git config --local hook.kiki-encoding.command 'python -B "/absolute/path/to/check_encoding.py" --staged'
+git config --local hook.kiki-encoding.event pre-commit
+git hook run pre-commit
+```
+
 ## Report a problem
 
 [Search the shared tracker](https://github.com/Kiki-pinball/kiki/issues) for
