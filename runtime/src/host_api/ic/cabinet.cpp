@@ -1,5 +1,6 @@
 #include <kiki_host_catalog.h>
 #include "cabinet.hpp"
+#include "players.hpp"
 #ifndef KIKI_IC_FIXTURE
 #include "transport.hpp"
 #endif
@@ -37,12 +38,103 @@ static bool seconds(const std::string& text, uint32_t& value) {
     return result.ec==std::errc{} && result.ptr==end && value && value<=120;
 }
 
+static int32_t cabinetTools(uint32_t action, const std::string& argument, kiki_host_ic_pair_state& out) {
+    auto done=[&](const char* message) {
+        out.state=KIKI_IC_CLOSED;
+        std::strcpy(out.message,message);
+        return KIKI_HOST_OK;
+    };
+    if (action==KIKI_IC_MODE || action==KIKI_IC_USE_LOCAL || action==KIKI_IC_USE_ONLINE) {
+        if (action!=KIKI_IC_MODE && !save(directory()/"mode",action==KIKI_IC_USE_LOCAL?"local":"online"))
+            return KIKI_HOST_IO_ERROR;
+        out.seconds=online()?1:0;
+        return done(out.seconds ? "Kiki IC" : "Local players");
+    }
+    if (action==KIKI_IC_RESULTS) {
+        const bool account=argument=="paired" || argument=="synced";
+        const auto uuid=account ? linked().uuid : argument;
+        if (!identifier(uuid)) return KIKI_HOST_NOT_FOUND;
+        std::strcpy(out.uuid,uuid.c_str());
+        if (argument=="synced" && !online()) return KIKI_HOST_NOT_FOUND;
+        if (argument=="synced") {
+            const auto token=credential(false);
+            if (!token.empty()) {
+                const auto reply=exchange(token,"records",uuid);
+                if (!online() || linked().uuid!=uuid) return KIKI_HOST_NOT_FOUND;
+                if (reply=="unlinked" || reply=="changed") {
+                    forgetConnection(uuid);
+                    return KIKI_HOST_NOT_FOUND;
+                }
+                if (reply.compare(0,8,"records\n")==0 && reply.size()<=sizeof(out.avatar)+7 &&
+                    reply.find('\0')==std::string::npos) {
+                    std::strcpy(out.avatar,reply.c_str()+8);
+                    return done(*out.avatar ? "Synced with Kiki IC" : "No synced results yet.");
+                }
+            }
+        }
+        const auto rows=recent(uuid,account);
+        if (rows.size()>=sizeof(out.avatar)) return KIKI_HOST_FAILED;
+        std::strcpy(out.avatar,rows.c_str());
+        if (argument=="synced") return done("Offline. Showing reports saved on this cabinet.");
+        return done(rows.empty() ? "No reports yet." : "Latest game reports");
+    }
+#if defined(KIKI_IC_PLAYER_SERVICE) || defined(KIKI_IC_GAME_FIXTURE)
+    if (action>=KIKI_IC_PLAYERS && action<=KIKI_IC_DEFAULT_PLAYER) {
+        std::string rows, active;
+        if (!localPlayers(static_cast<PlayerAction>(action-KIKI_IC_PLAYERS),argument,rows,active))
+            return KIKI_HOST_INVALID;
+        if (rows.size()>=sizeof(out.avatar) || active.size()>=sizeof(out.uuid)) return KIKI_HOST_FAILED;
+        std::strcpy(out.avatar,rows.c_str());
+        std::strcpy(out.uuid,active.c_str());
+        return done(!rows.empty() ? "Local players" : active.empty() ? "No local players." : "Standalone player");
+    }
+#endif
+    const char* command=nullptr;
+    switch (action) {
+    case KIKI_IC_INVITE: command="invite"; break;
+    case KIKI_IC_GUESTS: command="guests"; break;
+    case KIKI_IC_CLOSE_INVITE: command="stop-inviting"; break;
+    case KIKI_IC_REMOVE_GUEST: command="remove-guest"; break;
+    case KIKI_IC_SAVE_GUEST: command="save-guest"; break;
+    default: return KIKI_HOST_INVALID;
+    }
+    if (!online()) return done("Switch to Kiki IC to invite players.");
+    const auto owner=linked().uuid, token=credential(false);
+    if (owner.empty() || token.empty()) return done("Connect this cabinet first.");
+    if ((action==KIKI_IC_REMOVE_GUEST || action==KIKI_IC_SAVE_GUEST) && !identifier(argument))
+        return KIKI_HOST_INVALID;
+    const auto response=exchange(token,command,owner+"\t"+argument);
+    if (response=="inactive") return done("Start a table with Kiki IC enabled to invite players.");
+    if (response=="testing") return done("Run ROM is for testing only. Start a table to invite players.");
+    if (response=="limited") return done("Too many invitations. Please try again later.");
+    if (response=="changed") return done("The connection changed. Refresh the guest list.");
+    if (response.size()>49152 || response.find('\0')!=std::string::npos) return KIKI_HOST_FAILED;
+    const auto header=split(response.substr(0,response.find('\n')));
+    if (header.size()!=3 || header[0]!="guests") return KIKI_HOST_IO_ERROR;
+    if (header[1]!="-") {
+        if (header[1].size()!=4 || header[1].find_first_not_of("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")!=std::string::npos ||
+            !seconds(header[2],out.seconds)) return KIKI_HOST_FAILED;
+        std::strcpy(out.code,header[1].c_str());
+    }
+    if (response.find('\n')!=std::string::npos)
+        std::strcpy(out.avatar,response.c_str()+response.find('\n')+1);
+    return done(out.code[0] ? "Join at ic.kiki-pinball.com" : "Guest access");
+}
+
 static int32_t pair(uint32_t action, const std::string& ticket, kiki_host_ic_pair_state& out) {
+    if (action>=KIKI_IC_MODE) return cabinetTools(action,ticket,out);
     Profile profile;
     if (action==KIKI_IC_PROFILE) {
         profile = linked();
         if (profile.uuid.empty()) return KIKI_HOST_NOT_FOUND;
     } else {
+        // A stale host menu or an in-flight pairing timer may outlive a
+        // change made by the other host. Local-only mode takes precedence.
+        if (!online() && fs::exists(directory()/"mode")) {
+            out.state=KIKI_IC_CLOSED;
+            std::strcpy(out.message,"Switch to Kiki IC to manage a connection.");
+            return KIKI_HOST_OK;
+        }
         const bool begin=action==KIKI_IC_BEGIN || action==KIKI_IC_CONNECT;
         if (!begin && !identifier(ticket)) return KIKI_HOST_INVALID;
         const char* path;

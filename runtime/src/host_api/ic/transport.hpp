@@ -56,6 +56,7 @@ inline std::string post(const std::string& token, const std::string& action, con
     long status = 0;
     if (!handle || !headers ||
         curl_easy_setopt(handle, CURLOPT_URL, url.c_str()) ||
+        curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L) ||
         curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L) ||
         curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, 4000L) ||
         curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.get()) ||

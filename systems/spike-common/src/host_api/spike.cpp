@@ -3,6 +3,8 @@
 #include "ic/cabinet.hpp"
 #include <cstring>
 
+extern "C" int kiki_spike_offer_guest(kiki_runtime_t *, const char *, const char *, const char *);
+
 namespace kiki::host {
 namespace {
 static_assert(KIKI_HOST_RGB24 == KIKI_DISPLAY_RGB24 && KIKI_HOST_RGBA32 == KIKI_DISPLAY_RGBA32 &&
@@ -20,14 +22,16 @@ class GraphicsLinked final : public Linked {
     uint32_t gpu_origin[4]{};
 public:
     ic::Connection connection;
-    bool enableIC = false;
+    bool enableIC = false, testing = true;
     using Linked::Linked;
 
     int32_t start() noexcept override {
         auto rc = Linked::start();
         if (rc == KIKI_HOST_OK && enableIC) {
-            connection.start([this](const char* uuid) {
+            connection.start(testing, [this](const char* uuid) {
                 return kiki_runtime_queue_qr_scan(device(), uuid) == KIKI_STATUS_OK;
+            }, [this](const char* owner, const char* data, const char* grant) {
+                return kiki_spike_offer_guest(device(), owner, data, grant) != 0;
             });
         }
         return rc;
@@ -158,8 +162,13 @@ int32_t open_spike(const kiki_host_profile &profile, const kiki_host_options &op
     api.set_paused = &kiki_runtime_set_paused;
     api.read_rule = &kiki_runtime_read_switch_rule;
     auto* linked = new (std::nothrow) GraphicsLinked(runtime, api, false);
-    if (linked) linked->enableIC = (options.flags & KIKI_HOST_OPTION_ONLINE) &&
-        profile.system_id && std::strcmp(profile.system_id, "spike2") == 0;
+    if (linked) {
+        linked->testing = !(options.flags & KIKI_HOST_OPTION_RECORD_SCORES);
+        // A paired Run ROM can identify itself as a test even with the
+        // simulated card reader off. Local mode still does no networking.
+        linked->enableIC = (options.flags & (KIKI_HOST_OPTION_ONLINE | KIKI_HOST_OPTION_IC_TESTING)) &&
+            profile.system_id && (!std::strcmp(profile.system_id, "spike2") || !std::strcmp(profile.system_id, "spike3"));
+    }
     machine.reset(linked);
     if (!machine) {
         kiki_runtime_destroy(runtime);

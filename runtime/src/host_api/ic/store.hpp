@@ -7,6 +7,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <ctime>
+#include <sstream>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -111,10 +113,10 @@ inline bool save(const fs::path& file, const std::string& value, bool replace = 
     return ok;
 }
 
-inline std::vector<std::string> split(const std::string& text) {
+inline std::vector<std::string> split(const std::string& text, size_t limit=9) {
     std::vector<std::string> parts;
     size_t pos = 0;
-    while (pos < text.size() && parts.size() < 9) {
+    while (pos < text.size() && parts.size() < limit) {
         auto next = text.find('\t', pos);
         parts.push_back(text.substr(pos, next - pos));
         if (next == std::string::npos) break;
@@ -148,16 +150,116 @@ inline Profile linked() noexcept {
     catch (...) { return {}; }
 }
 
-// Persist only explicitly attributed game events. Server merges maxima and award
-// keys, so retrying after a lost acknowledgement cannot double-count progress.
-inline void record(const std::string& uuid, const std::string& game,
-                   const std::string& kind, const std::string& value) noexcept {
+// This is a cabinet preference, separate from the emulated machine's IC switch.
+// No preference means offline on a new installation, online on an existing pair.
+inline bool online() noexcept {
     try {
-        if (uuid.empty() || game.empty() || value.empty() || game.size()>100 || value.size()>640 ||
-            value.find_first_of("\r\n\t") != std::string::npos || linked().uuid != uuid) return;
-        const auto name = randomHex(16);
-        if (!name.empty()) save(directory() / "outbox" / (name + ".event"),
-                               uuid + "\t" + game + "\t" + kind + "\t" + value, false);
-    } catch (...) {} // A local game can still save when online sync is unavailable.
+        const auto path = directory() / "mode";
+        const auto mode = read(path, 16);
+        if (mode == "online") return true;
+        return mode.empty() && !fs::exists(path) && !linked().uuid.empty();
+    } catch (...) { return false; }
+}
+
+inline bool token32(const std::string& s) {
+    return s.size() == 32 && s.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+// The device owner partitions retries. A guest grant can only authorize
+// the matching guest's own results, never a different account or cabinet.
+inline void record(const std::string& uuid, const std::string& login, const std::string& game,
+                   const std::string& kind, const std::string& value,
+                   const std::string& owner = {}, const std::string& detail = {}) noexcept {
+    try {
+        const auto& deviceOwner = owner.empty() ? uuid : owner;
+        if (!identifier(uuid) || !token32(login) || game.empty() || value.empty() ||
+            game.size()>100 || value.size()>640 || game.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != std::string::npos ||
+            value.find_first_of("\r\n\t") != std::string::npos || value.find('\0') != std::string::npos ||
+            !online() || linked().uuid != deviceOwner) return;
+        const auto nonce = randomHex(16);
+        if (!nonce.empty()) save(directory() / "outbox" / (deviceOwner + "-" + nonce + ".result"),
+            uuid + "\t" + login + "\t" + game + "\t" + kind + "\t" + value + detail, false);
+    } catch (...) {} // An unavailable sync queue must not stop the emulated game.
+}
+
+// One local snapshot per player and game session. A missing roster is normal.
+// Keep account and local history apart even when a legacy UUID collides.
+inline fs::path history(const std::string& uuid, bool account) {
+    return directory() / (account ? "online-results" : "local-results") / uuid;
+}
+
+inline void report(const std::string& uuid, const std::string& owner, const std::string& login,
+                   const std::string& game, const std::string& state, const std::string& score,
+                   const std::string& session, unsigned slot, unsigned ball) noexcept {
+    try {
+        if (!identifier(uuid) || !identifier(session) || slot<1 || slot>4 || ball>999 ||
+            game.empty() || game.size()>100 || game.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")!=std::string::npos) return;
+        const auto path=history(uuid,!owner.empty()) / (session+"-"+std::to_string(slot)+".tsv");
+        const auto previous=split(read(path,512));
+        if (previous.size()==7 && previous[1]!="reported" && state=="reported") return;
+        const auto detail="\t"+session+"\t"+std::to_string(slot)+"\t"+std::to_string(ball)+
+                          "\t"+std::to_string(std::time(nullptr));
+        save(path, game+"\t"+state+"\t"+score+detail);
+        if (!owner.empty()) record(uuid,login,game,state,score,owner,detail);
+    } catch (...) {}
+}
+
+// A small display index for hosts without Gadget's game library. Only
+// confirmed personal bests and earned keys go here. Never scan this store
+// when building a Kiki IC upload.
+inline void localStat(const std::string& uuid, const std::string& game,
+                      const std::string& kind, const std::string& value) noexcept {
+    try {
+        if (!identifier(uuid) || game.empty() || game.size()>100 ||
+            game.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")!=std::string::npos ||
+            value.empty() || value.size()>640 || value.find_first_of("\r\n\t")!=std::string::npos ||
+            value.find('\0')!=std::string::npos) return;
+        const auto file=history(uuid,false)/("game-"+game+".stats");
+        const auto stored=read(file,49152);
+        const auto entry=game+"\t"+kind+"\t"+value+"\n";
+        std::string updated;
+        if (kind=="score") {
+            const auto end=stored.find('\n');
+            const auto old=split(stored.substr(0,end));
+            if (old.size()==3 && old[1]=="score") {
+                if (old[2].size()>value.size() || (old[2].size()==value.size() && old[2]>=value)) return;
+                updated=entry;
+                if (end!=std::string::npos) updated+=stored.substr(end+1);
+            } else updated=entry+stored;
+        } else if (kind=="award" && stored.find(entry)==std::string::npos) updated=stored+entry;
+        if (!updated.empty() && updated.size()<=49152) save(file,updated);
+    } catch (...) {}
+}
+
+inline std::string recent(const std::string& uuid, bool account) {
+    if (!identifier(uuid)) return {};
+    std::error_code ec;
+    std::vector<std::string> rows, stats;
+    for (const auto& entry: fs::directory_iterator(history(uuid,account),ec)) {
+        if (!account && entry.path().extension()==".stats") stats.push_back(read(entry.path(),49152));
+        if (entry.path().extension()!=".tsv") continue;
+        auto row=read(entry.path(),512);
+        auto fields=split(row);
+        if (fields.size()!=7 || !identifier(fields[3]) ||
+            row.find_first_of("\r\n")!=std::string::npos || row.find('\0')!=std::string::npos) continue;
+        rows.push_back(std::move(row));
+    }
+    std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){
+        return a.compare(a.rfind('\t'),std::string::npos,b,b.rfind('\t'),std::string::npos)>0;
+    });
+    std::string result;
+    for (size_t i=0;i<rows.size() && i<32;++i) result+=rows[i]+"\n";
+    std::sort(stats.begin(),stats.end());
+    for (const auto& game : stats) {
+        std::istringstream records(game);
+        std::string row;
+        while (std::getline(records,row)) {
+            if (result.size()+row.size()+1>49152) return result;
+            result+=row+"\n";
+        }
+    }
+    return result;
 }
 } // namespace kiki::ic

@@ -2,6 +2,7 @@
 #include "ic_server/kiki_ic_service.h"
 #include "ic_server/achievement_json.h"
 #include "ic/store.hpp"
+#include "ic/players.hpp"
 
 extern "C" {
 #include "host/host_fs.h"
@@ -13,6 +14,7 @@ extern "C" {
 #include <chrono>
 #include <cerrno>
 #include <set>
+#include <mutex>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +37,18 @@ extern "C" {
 #endif
 
 struct kiki_ic_profile_cache {
+    // A device session spans games. Only the game assigns slots and ends
+    // logins. These credentials qualify explicitly attributed reports only.
+    struct Guest { kiki::ic::Profile profile; std::string owner, grant; bool offered = false; };
+    std::mutex guestMutex;
+    std::map<std::string, Guest> guests;
+    std::map<std::string, std::string> scans;
+    std::map<std::string, std::pair<std::string, std::string>> logins;
+    Guest guest(const std::string &uuid, const std::string &owner) {
+        std::lock_guard<std::mutex> lock(guestMutex);
+        auto it = guests.find(uuid);
+        return it != guests.end() && it->second.owner == owner ? it->second : Guest{};
+    }
     std::chrono::steady_clock::time_point last_refresh{};
     std::string last_body;
     std::function<bool()> refresh;
@@ -105,6 +119,24 @@ struct Context {
     std::map<std::string, std::string> local_config;
     bool force_cloud_offline = false;
     bool record_scores = false;
+    kiki::ic::Profile paired = kiki::ic::linked();
+    bool account(const std::string &uuid) const {
+        if (uuid.empty()) return false;
+        if (uuid == paired.uuid) return true;
+        if (!profile_cache) return false;
+        // Disconnecting the cabinet must not turn a signed-in profile into
+        // a local one for the rest of the game.
+        std::lock_guard<std::mutex> lock(profile_cache->guestMutex);
+        return profile_cache->guests.count(uuid) || profile_cache->logins.count(uuid);
+    }
+    std::string login(const std::string &uuid) const {
+        if (!profile_cache || !record_scores || !account(uuid) || !kiki::ic::online()) return {};
+        std::lock_guard<std::mutex> lock(profile_cache->guestMutex);
+        auto it = profile_cache->logins.find(uuid);
+        return it != profile_cache->logins.end() && it->second.first == paired.uuid
+            ? it->second.second : std::string{};
+    }
+    bool authenticated(const std::string &uuid) const { return !login(uuid).empty(); }
     std::string requested_player_uuid;
     mutable bool player_selection_loaded = false;
     mutable PlayerProfileSelection player_selection;
@@ -648,12 +680,43 @@ std::vector<std::string> availableAvatars(const Context &ctx) {
 // strip presentation. Older two-field files remain valid.
 bool achievementObjects(const std::string &json, std::vector<std::string> &objects);
 
+// Gadget can supply a per-game pointer. Standalone hosts share a roster
+// across games without needing to create or edit a game profile.
+std::filesystem::path playerFile(const std::string &dir, bool &configured) {
+    namespace fs = std::filesystem;
+    configured = false;
+    if (!dir.empty()) {
+        const auto pointer = fs::u8path(dir) / "player_store.conf";
+        if (fs::exists(pointer)) {
+            configured = true;
+            const auto target = trim(kiki::ic::read(fs::absolute(pointer), 32768));
+            if (target.empty() || target.find_first_of("\r\n") != std::string::npos ||
+                target.find('\0') != std::string::npos) throw PlayerSelectionError();
+            return fs::absolute(pointer.parent_path() / fs::u8path(target)).lexically_normal();
+        }
+    }
+    const auto root = kiki::ic::directory();
+    if (!root.is_absolute()) return {};
+#if defined(_WIN32) && !defined(KIKI_IC_FIXTURE)
+    const auto data = root.parent_path().parent_path();
+#ifdef KIKI_IC_MEMBERS_STORE
+    const auto edition = data.parent_path() / L"Kiki Private";
+#else
+    const auto edition = data;
+#endif
+    return edition / "KikiData" / "config" / "insider-connected-players.json";
+#else
+    return root / "insider-connected-players.json";
+#endif
+}
+
 PlayerProfileSelection readPlayerProfileSelection(const Context &ctx) {
     if (ctx.player_selection_loaded) return ctx.player_selection;
     PlayerProfileSelection selection;
     // An explicit paired scan can coexist with a configured local roster.
     if (!ctx.requested_player_uuid.empty()) {
-        const auto linked = kiki::ic::linked();
+        const auto linked = ctx.profile_cache && ctx.requested_player_uuid != ctx.paired.uuid
+            ? ctx.profile_cache->guest(ctx.requested_player_uuid, ctx.paired.uuid).profile : ctx.paired;
         if (ctx.requested_player_uuid == linked.uuid) {
             selection.shared = true;
             selection.uuid = linked.uuid;
@@ -665,15 +728,15 @@ PlayerProfileSelection readPlayerProfileSelection(const Context &ctx) {
             return selection;
         }
     }
-    const auto pointer = std::filesystem::u8path(pathJoin(ctx.local_ic_dir, "player_store.conf"));
+    bool configured = false;
+    std::filesystem::path roster;
+    try { roster = playerFile(ctx.local_ic_dir, configured); }
+    catch (...) { throw PlayerSelectionError(); }
     std::error_code ec;
-    const bool shared = std::filesystem::exists(pointer, ec);
+    const bool shared = configured || (!roster.empty() && std::filesystem::exists(roster, ec));
     if (ec) throw PlayerSelectionError();
     if (shared) {
-        const auto setting = trim(readFile(pointer.u8string()));
-        if (setting.empty()) throw PlayerSelectionError();
-        const auto path = std::filesystem::u8path(setting).is_absolute()
-            ? setting : pathJoin(ctx.local_ic_dir, setting);
+        const auto path = roster.generic_u8string();
         const auto size = std::filesystem::file_size(std::filesystem::u8path(path), ec);
         if (ec || size > 2 * 1024 * 1024) throw PlayerSelectionError();
         const auto document = readFile(path);
@@ -1146,13 +1209,15 @@ bool machineRegistered(const Context &ctx) {
 
 // Authentication and configuration both carry a bare array of member UUIDs.
 std::string homeTeamMembersJson(const Context &ctx) {
+    if (!ctx.paired.uuid.empty()) return "[" + jsonQuote(ctx.paired.uuid) + "]";
     std::string raw = trim(readFile(pathJoin(ctx.local_ic_dir, "home_team_members.json")));
     if (!raw.empty()) {
         if (raw.front() == '[') return raw;
         std::string members = rawJsonValue(raw, "user_uuids");
         if (!members.empty() && trim(members).front() == '[') return trim(members);
     }
-    return "[" + jsonQuote(offlinePlayerUuid(ctx)) + "]";
+    try { return "[" + jsonQuote(offlinePlayerUuid(ctx)) + "]"; }
+    catch (const PlayerSelectionError &) { return "[]"; }
 }
 
 bool writeHomeTeamMembersJson(const Context &ctx, const std::string &membersJson) {
@@ -1205,8 +1270,15 @@ void appendEvent(const Context &ctx, const std::string &kind,
          << "\"payload\":\"" << jsonEscape(payload) << "\"}\n";
 }
 
+// Server identities start in a separate namespace even if a legacy save
+// happens to use the same UUID. Machine NVRAM remains owned by the game.
+std::string playerRoot(const Context &ctx, const std::string &uuid) {
+    return ctx.account(uuid)
+        ? pathJoin(ctx.local_ic_dir, "paired") : ctx.local_ic_dir;
+}
+
 std::string playerDataPath(const Context &ctx, const std::string &playerUuid) {
-    return pathJoin(pathJoin(ctx.local_ic_dir, "player_data"), safeName(playerUuid) + ".json");
+    return pathJoin(pathJoin(playerRoot(ctx, playerUuid), "player_data"), safeName(playerUuid) + ".json");
 }
 
 // A host selects a shared root; neither a version nor a guest-provided path
@@ -1255,6 +1327,7 @@ std::string historyGeneration(const std::string &document, const std::string &ke
 
 void synchronizeAchievementHistory(const Context &ctx, const std::string &uuid,
                                    PlayerState &state, bool newCompletion) {
+    if (ctx.account(uuid)) return;
     const auto conf = std::filesystem::u8path(pathJoin(ctx.local_ic_dir, "achievement_history.conf"));
     std::error_code ec;
     const bool configured = std::filesystem::exists(conf, ec);
@@ -1368,6 +1441,42 @@ bool scoreNumber(const std::string &raw, uint64_t &value) {
     return errno != ERANGE && end && !*end;
 }
 
+// Reports are observations, not a state machine. Never guess the next
+// slot from a scan, attach a score to the active editor player or upload
+// a whole roster. A final UUID may first appear in the last message.
+void observeGame(const Context &ctx, const std::string &body, bool ending) {
+    if (!ctx.record_scores || !ctx.profile_cache || !libraryIdentifier(ctx.game_id)) return;
+    std::vector<JsonObjectMember> payload;
+    if (!parseJsonObjectMembers(body,payload)) return;
+    auto session = libraryString(payload, "session_uuid");
+    std::transform(session.begin(),session.end(),session.begin(),[](unsigned char c){return std::tolower(c);});
+    if (!kiki::ic::identifier(session) || uuidIsEmptyOrZero(session)) return;
+    std::vector<std::string> players;
+    if (ending) {
+        if (!achievementObjects(topLevelValue(payload, "final"), players)) return;
+    } else players.push_back(body);
+    for (const auto &player : players) {
+        std::vector<JsonObjectMember> fields;
+        if (!parseJsonObjectMembers(player, fields)) continue;
+        std::string uuid = libraryString(fields,"user_uuid");
+        std::transform(uuid.begin(),uuid.end(),uuid.begin(),[](unsigned char c){return std::tolower(c);});
+        uint64_t slot=0, ball=0, score=0;
+        if (uuidIsEmptyOrZero(uuid) || !kiki::ic::identifier(uuid) ||
+            !scoreNumber(topLevelValue(fields, "player_number"),slot) || slot<1 || slot>4 ||
+            !scoreNumber(topLevelValue(fields, "score"),score)) continue;
+        const auto balls = topLevelValue(fields, ending ? "total_balls_played" : "ball_number");
+        if (!balls.empty() && (!scoreNumber(balls,ball) || ball>999)) continue;
+        const auto aborted=topLevelValue(fields,"abort");
+        if (ending && aborted!="true" && aborted!="false") continue;
+        const bool account = ctx.account(uuid);
+        const auto login = ctx.login(uuid);
+        if (account && login.empty()) continue;
+        const char* state = !ending ? "reported" : aborted=="true" ? "aborted" : "final";
+        kiki::ic::report(uuid,account ? ctx.paired.uuid : "",login,ctx.game_id,state,
+            std::to_string(score),session,static_cast<unsigned>(slot),static_cast<unsigned>(ball));
+    }
+}
+
 // Personal bests use the exact model, unlike achievements. PRE and PREMIUM
 // are spellings of the same model. No software version is stored or keyed.
 bool recordPersonalBests(const Context &ctx, const std::string &body) {
@@ -1376,11 +1485,12 @@ bool recordPersonalBests(const Context &ctx, const std::string &body) {
     std::error_code ec;
     const bool configured = std::filesystem::exists(conf, ec);
     if (ec) return false;
-    if (!configured && kiki::ic::linked().uuid.empty()) return true;
     const std::string setting = configured ? trim(readFile(conf.u8string())) : "";
     if ((configured && setting.empty()) || !libraryIdentifier(ctx.game_id) || !AchievementJsonSyntax(body).valid())
         return !configured;
-    const auto final = rawJsonValue(body, "final");
+    std::vector<JsonObjectMember> payload;
+    if (!parseJsonObjectMembers(body,payload)) return false;
+    const auto final = topLevelValue(payload, "final");
     if (final.empty()) return true;
     std::vector<std::string> results;
     if (!achievementObjects(final, results)) return false;
@@ -1388,29 +1498,37 @@ bool recordPersonalBests(const Context &ctx, const std::string &body) {
     for (const auto &result : results) {
         // Guest initials and machine leaderboard positions cannot identify a
         // player. Only completed standard-game results with an explicit UUID.
-        if (rawJsonValue(result, "abort") != "false" ||
-            jsonStringValue(result, "leaderboard") != "sys_standard") continue;
-        std::string uuid = jsonStringValue(result, "user_uuid");
+        std::vector<JsonObjectMember> fields;
+        if (!parseJsonObjectMembers(result,fields)) return false;
+        if (topLevelValue(fields, "abort") != "false" ||
+            libraryString(fields, "leaderboard") != "sys_standard") continue;
+        std::string uuid = libraryString(fields, "user_uuid");
         if (uuidIsEmptyOrZero(uuid)) continue;
         if (!uuidLooksCanonical(uuid) || uuid.find_first_not_of("0123456789abcdefABCDEF-") != std::string::npos)
             return false;
         std::transform(uuid.begin(), uuid.end(), uuid.begin(),
             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         uint64_t score = 0;
-        if (!scoreNumber(rawJsonValue(result, "score"), score)) return false;
+        if (!scoreNumber(topLevelValue(fields, "score"), score)) return false;
         candidates[uuid] = (std::max)(candidates[uuid], score);
     }
     std::string model = ctx.game_id;
     const std::string premium = "_PREMIUM";
     if (model.size() > premium.size() && model.compare(model.size() - premium.size(), premium.size(), premium) == 0)
         model = model.substr(0, model.size() - premium.size()) + "_PRE";
-    for (const auto &candidate : candidates)
-        kiki::ic::record(candidate.first, model, "score", std::to_string(candidate.second));
+    for (const auto &candidate : candidates) {
+        if (ctx.authenticated(candidate.first))
+            kiki::ic::record(candidate.first, ctx.login(candidate.first), model, "score",
+                             std::to_string(candidate.second), ctx.paired.uuid);
+        else if (ctx.profile_cache && !ctx.account(candidate.first))
+            kiki::ic::localStat(candidate.first, model, "score", std::to_string(candidate.second));
+    }
     if (!configured) return true;
     const auto root = std::filesystem::u8path(setting).is_absolute()
         ? setting : pathJoin(ctx.local_ic_dir, setting);
     const auto directory = pathJoin(root, model);
     for (const auto &candidate : candidates) {
+        if (ctx.account(candidate.first)) continue;
         HistoryLock guard;
         if (!mkdirP(directory) || kiki_host_fs_root_init(&guard.root, directory.c_str(), 0) != 0 ||
             kiki_host_fs_lock(&guard.root, (candidate.first + ".lock").c_str(), &guard.lock) != 0)
@@ -1546,6 +1664,7 @@ PlayerState readVersionPlayerState(const Context &ctx, const std::string &player
         return state;
     }
 
+    if (ctx.account(uuid)) return {};
     raw = readPlayerAuthCache(ctx);
     if (!raw.empty()) {
         const std::string cachedUuid = playerUuidFromJson(raw);
@@ -1600,11 +1719,15 @@ bool mergeSessionAchievements(const Context &ctx, const std::string &body) {
     if (updates.empty()) return true;
 
     // Never infer the owner from a roster entry or the currently selected player.
-    const std::string uuid = jsonStringValue(
-        "{\"user_uuid\":" + topLevelValue(members, "user_uuid") + "}", "user_uuid");
-    if (!uuidLooksCanonical(uuid) || uuidIsEmptyOrZero(uuid) ||
+    auto uuid = libraryString(members,"user_uuid");
+    std::transform(uuid.begin(),uuid.end(),uuid.begin(),[](unsigned char c){return std::tolower(c);});
+    // A report can contain anonymous activity alongside identified finals.
+    // Drop only the unowned awards so the other players' results still count.
+    if (uuidIsEmptyOrZero(uuid)) return true;
+    if (!uuidLooksCanonical(uuid) ||
         uuid.find_first_not_of("0123456789abcdefABCDEF-") != std::string::npos)
         return false;
+    if (ctx.account(uuid) && !ctx.authenticated(uuid)) return true;
     PlayerState current = readStoredPlayerState(ctx, uuid);
     std::vector<std::string> achievements;
     if (!achievementObjects(current.achievements, achievements)) return false;
@@ -1652,8 +1775,13 @@ bool mergeSessionAchievements(const Context &ctx, const std::string &body) {
     if (!writePlayerState(ctx, uuid, current)) return false;
     if (ctx.record_scores) {
         for (const auto &update : updates) {
-            if (rawJsonValue(update, "completed") == "true")
-                kiki::ic::record(uuid, ctx.game_id, "award", jsonStringValue(update, "achievement_key"));
+            std::vector<JsonObjectMember> fields;
+            if (!parseJsonObjectMembers(update,fields) || topLevelValue(fields,"completed")!="true") continue;
+            const auto key = libraryString(fields,"achievement_key");
+            if (ctx.authenticated(uuid))
+                kiki::ic::record(uuid, ctx.login(uuid), ctx.game_id, "award", key, ctx.paired.uuid);
+            else if (ctx.profile_cache && !ctx.account(uuid))
+                kiki::ic::localStat(uuid,ctx.game_id,"award",key);
         }
     }
     return true;
@@ -1837,7 +1965,7 @@ std::string dataStoreRelative(const std::string &uuid, const std::string &key) {
 }
 
 void openDataStore(const Context &ctx, const std::string &uuid, HistoryLock &guard) {
-    if (kiki_host_fs_root_init(&guard.root, ctx.local_ic_dir.c_str(), 1) != 0)
+    if (kiki_host_fs_root_init(&guard.root, playerRoot(ctx, uuid).c_str(), 1) != 0)
         throw DataStoreError();
     if (kiki_host_fs_mkdir(&guard.root, "player_data", 0700) != 0 && errno != EEXIST)
         throw DataStoreError();
@@ -2111,6 +2239,14 @@ uint32_t sessionIdFromText(const std::string &text) {
     return hash == 0 ? 1 : hash;
 }
 
+// Gadget can install a player_store.conf reference before the first local
+// player exists. Machine registration must also work on a fresh cabinet.
+void machineSnapshot(Context ctx, const std::string &machineUuid, bool immediate = true) {
+    ctx.requested_player_uuid = ctx.paired.uuid;
+    try { writeProfileSnapshot(ctx, machineUuid, offlinePlayerUuid(ctx), immediate); }
+    catch (const PlayerSelectionError &) {} // A derived snapshot is optional.
+}
+
 std::string machineJson(const Context &ctx, const std::string &machineUuid,
                         const std::string &gameModelNumber,
                         bool registered, bool includeMediaEndpoints) {
@@ -2198,7 +2334,7 @@ Response handleRequest(const Context &ctx, const Request &req) {
         if (machineConfig.empty()) machineConfig = ctx.local_machine_configuration_number;
         std::string gameModelNumber = gameModelNumberFromMachineConfig(ctx, machineConfig);
         const bool registered = machineRegistered(ctx);
-        writeProfileSnapshot(ctx, machineUuid, offlinePlayerUuid(ctx));
+        machineSnapshot(ctx, machineUuid);
         if (!registered) {
             r.status = 404;
             r.body = std::string("{\"success\":true,\"code\":\"MACHINE_NOT_REGISTERED\",")
@@ -2230,7 +2366,7 @@ Response handleRequest(const Context &ctx, const Request &req) {
     }
 
     if (path == "/api/v3/game/player_auth") {
-        std::string playerUuid = effectivePlayerUuid(ctx, queryValue(url, "user_uuid"));
+        std::string playerUuid = effectivePlayerUuid(ctx, ctx.requested_player_uuid);
         std::string machineUuid = offlineMachineUuid(ctx, queryValue(url, "machine_uuid"));
         writeProfileSnapshot(ctx, machineUuid, playerUuid);
         if (!machineRegistered(ctx)) {
@@ -2277,6 +2413,20 @@ Response handleRequest(const Context &ctx, const Request &req) {
                  "\"property_checksum\":" + state.property_checksum + ","
                  "\"groups\":{\"insider\":true,\"all_access\":false,"
                  "\"pro_account\":false,\"team_stern\":false}}}";
+        if (ctx.profile_cache && ctx.record_scores && !ctx.requested_player_uuid.empty() &&
+            ctx.account(playerUuid) && kiki::ic::online()) {
+            const auto id = playerUuid == ctx.paired.uuid ? kiki::ic::randomHex(16)
+                : ctx.profile_cache->guest(playerUuid, ctx.paired.uuid).grant;
+            if (kiki::ic::token32(id)) {
+                std::lock_guard<std::mutex> lock(ctx.profile_cache->guestMutex);
+                auto& scans = ctx.profile_cache->scans;
+                const auto request = scans.find(playerUuid);
+                if (request != scans.end() && request->second == ctx.paired.uuid) {
+                    ctx.profile_cache->logins[playerUuid] = {ctx.paired.uuid, id};
+                    scans.erase(request);
+                }
+            }
+        }
         return r;
     }
 
@@ -2366,7 +2516,7 @@ Response handleRequest(const Context &ctx, const Request &req) {
         /* profile.json is a derived, best-effort operator snapshot. The roster
          * file above is authoritative, so a snapshot refresh failure must not
          * turn a successfully persisted mutation into a false HTTP failure. */
-        (void)writeProfileSnapshot(ctx, machineUuid, offlinePlayerUuid(ctx));
+        machineSnapshot(ctx, machineUuid);
         r.body = "{\"success\":true,\"code\":\"SUCCESS\",\"machine_uuid\":\"" + jsonEscape(machineUuid) +
                  "\",\"team\":{\"group_uuid\":\"" + jsonEscape(configValue(ctx, "home_team_uuid", kDefaultHomeTeamUuid)) +
                  "\",\"name\":\"" + jsonEscape(configValue(ctx, "home_team_name", kDefaultHomeTeamName)) +
@@ -2384,7 +2534,7 @@ Response handleRequest(const Context &ctx, const Request &req) {
             return {404, "application/json", "{\"success\":true,\"code\":\"MACHINE_NOT_REGISTERED\",\"machine_uuid\":\"" +
                     jsonEscape(machineUuid) + "\",\"registered\":false,\"authorized\":false}"};
         }
-        writeProfileSnapshot(ctx, machineUuid, offlinePlayerUuid(ctx), false);
+        machineSnapshot(ctx, machineUuid, false);
         return {200, "application/json", "{\"success\":true,\"code\":\"SUCCESS\",\"machine_uuid\":\"" +
                 jsonEscape(machineUuid) + "\",\"registered\":true,\"authorized\":true,"
                 "\"online\":true,\"home_team_enabled\":true}"};
@@ -2451,7 +2601,7 @@ Response handleRequest(const Context &ctx, const Request &req) {
             return persistenceFailure();
         /* machine_state.conf is authoritative; profile.json is regenerated by
          * later IC traffic and is never part of the registration commit. */
-        (void)writeProfileSnapshot(ctx, machineUuid, offlinePlayerUuid(ctx));
+        machineSnapshot(ctx, machineUuid);
         return {
             200, "application/json",
             "{\"success\":true,\"code\":\"SUCCESS\",\"message\":\"ok\","
@@ -2493,11 +2643,13 @@ Response handleRequest(const Context &ctx, const Request &req) {
 
     if (path == "/api/v3/game/session_end" ||
         path == "/api/v3/game/session_update") {
+        const bool ending = path == "/api/v3/game/session_end";
         if (!mergeSessionAchievements(ctx, req.body)) {
             achievementWarning(ctx, "report", "Could not persist session achievements");
             return persistenceFailure();
         }
-        if (path == "/api/v3/game/session_end" && !recordPersonalBests(ctx, req.body))
+        observeGame(ctx, req.body, ending);
+        if (ending && !recordPersonalBests(ctx, req.body))
             return {500, "application/json", "{\"success\":false,\"code\":\"HIGH_SCORES_UNAVAILABLE\"}"};
         return r;
     }
@@ -2515,13 +2667,128 @@ Response handleRequest(const Context &ctx, const Request &req) {
 
 }  // namespace
 
+// Mutate only the selected record. Keep Gadget's additional profile fields,
+// custom stores and separate achievement/high score records intact.
+bool kiki::ic::localPlayers(PlayerAction action, const std::string &request,
+                            std::string &rows, std::string &active) {
+    static std::mutex updates;
+    std::lock_guard<std::mutex> lock(updates);
+    const auto args = split(request);
+    const bool list = action == PlayerAction::List, create = action == PlayerAction::Create;
+    const bool naming = create || action == PlayerAction::Edit;
+    if (request.size() > 33000 || request.find_first_of("\r\n") != std::string::npos ||
+        (list ? args.size() > 1 : naming ? (args.size() < 3 || args.size() > 4) : args.size() != 2))
+        return false;
+    const std::string root = args.empty() ? "" : args.front();
+    bool configured = false;
+    const auto path = playerFile(root.empty() ? "" : pathJoin(root, "local_ic"), configured);
+    if (!path.is_absolute() || fs::is_symlink(path)) return false;
+    const bool exists = fs::exists(path);
+    if (!list && path.filename() != "insider-connected-players.json") return false;
+    constexpr size_t limit = 2 * 1024 * 1024;
+    const auto original = exists ? read(path,limit) : std::string(R"({"schema":1,"players":[],"active_player_id":""})");
+    std::vector<std::string> players;
+    if (!AchievementJsonSyntax(original).valid() || rawJsonValue(original,"schema") != "1" ||
+        !achievementObjects(rawJsonValue(original,"players"),players)) return false;
+    auto selected = jsonStringValue(original,"active_player_id");
+    std::set<std::string> uuids, ids, codes;
+    auto found = players.end();
+    for (auto it = players.begin(); it != players.end(); ++it) {
+        const auto id = jsonStringValue(*it,"id"), uuid = jsonStringValue(*it,"user_uuid");
+        if (id.empty() || !ids.insert(id).second || (!uuid.empty() && !uuids.insert(uuid).second)) return false;
+        codes.insert(jsonStringValue(*it,"code"));
+        if (!list && !create && identifier(args[1]) && uuid == args[1]) found = it;
+    }
+    if (!list && !create && found == players.end()) return false;
+    if (naming) {
+        auto name = trim(args[2]);
+        auto initials = args.size()==4 ? trim(args[3]) : std::string();
+        if (name.empty() || name.size()>64 || initials.size()>3 ||
+            initials.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")!=std::string::npos ||
+            std::any_of(name.begin(),name.end(),[](unsigned char c){return c<32 || c==127;})) return false;
+        for (auto &ch: initials) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        if (create) {
+            if (!args[1].empty()) return false;
+            auto raw = randomHex(16);
+            if (raw.size()!=32) return false;
+            raw[12]='4';
+            raw[16]="89ab"[raw[16]%4];
+            const auto uuid = raw.substr(0,8)+"-"+raw.substr(8,4)+"-"+raw.substr(12,4)+"-"+raw.substr(16,4)+"-"+raw.substr(20);
+            if (uuids.count(uuid) || ids.count(uuid)) return false;
+            std::string code;
+            do {
+                const auto bytes = randomHex(4);
+                if (bytes.empty()) return false;
+                code = std::to_string(100000000 + std::stoul(bytes,nullptr,16)%900000000);
+            } while (codes.count(code));
+            players.push_back("{\"id\":"+jsonQuote(uuid)+",\"user_uuid\":"+jsonQuote(uuid)+
+                              ",\"code\":"+jsonQuote(code)+",\"avatar\":\"Axe\"}");
+            found = players.end()-1;
+            if (selected.empty()) selected = uuid;
+        }
+        const auto change = "{\"label\":"+jsonQuote(name)+",\"display_name\":"+jsonQuote(name)+
+                            ",\"initials\":"+jsonQuote(initials)+"}";
+        std::string updated;
+        if (!mergeJsonObjects(*found,change,limit,updated)) return false;
+        *found = std::move(updated);
+    } else if (action == PlayerAction::Remove) {
+        const bool removingDefault = jsonStringValue(*found,"id") == selected;
+        players.erase(found);
+        if (removingDefault) selected = players.empty() ? "" : jsonStringValue(players.front(),"id");
+    } else if (action == PlayerAction::Select) selected = jsonStringValue(*found,"id");
+
+    rows.clear();
+    active.clear();
+    std::string array;
+    for (const auto &player : players) {
+        if (!array.empty()) array += ',';
+        array += player;
+        const auto uuid = jsonStringValue(player,"user_uuid");
+        if (!identifier(uuid) || uuidIsEmptyOrZero(uuid)) continue;
+        auto name = jsonStringValue(player,"display_name");
+        if (name.empty()) name = jsonStringValue(player,"label");
+        const auto initials = jsonStringValue(player,"initials");
+        if (name.find_first_of("\t\r\n")!=std::string::npos ||
+            initials.find_first_of("\t\r\n")!=std::string::npos) return false;
+        if (jsonStringValue(player,"id") == selected) active = uuid;
+        rows += uuid+"\t"+name+"\t"+initials+"\n";
+    }
+    if (rows.size()>49152) return false;
+    if (list) {
+        // Recognize an existing standalone profile without adding it to
+        // the editable shared roster or replacing a configured store.
+        if (!exists && !configured && !root.empty()) {
+            Context context;
+            context.local_ic_dir = pathJoin(root,"local_ic");
+            const auto legacy = readPlayerProfileSelection(context);
+            if (!legacy.shared && identifier(legacy.uuid) && !uuidIsEmptyOrZero(legacy.uuid))
+                active = legacy.uuid;
+        }
+        return true;
+    }
+    const auto change = "{\"active_player_id\":"+jsonQuote(selected)+",\"players\":["+array+"]}";
+    std::string updated;
+    if (!mergeJsonObjects(original,change,limit,updated) || !AchievementJsonSyntax(updated).valid()) return false;
+    // Do not overwrite a concurrent editor's changes with a stale roster.
+    if (exists ? read(path,limit)!=original : fs::exists(path)) return false;
+    return writeFileAtomic(path.generic_u8string(),updated+"\n");
+}
+
 extern "C" kiki_ic_profile_cache_t *kiki_ic_profile_cache_create(void) {
     try { return new kiki_ic_profile_cache_t; }
     catch (...) { return nullptr; }
 }
 
 extern "C" void kiki_ic_profile_cache_flush(kiki_ic_profile_cache_t *cache) {
-    if (!cache || !cache->refresh) return;
+    if (!cache) return;
+    // Flush runs when the table stops, after the game threads have joined.
+    {
+        std::lock_guard<std::mutex> lock(cache->guestMutex);
+        cache->scans.clear();
+        cache->logins.clear();
+        cache->guests.clear();
+    }
+    if (!cache->refresh) return;
     try {
         if (cache->refresh()) return;
     } catch (...) {}
@@ -2584,6 +2851,8 @@ extern "C" int kiki_ic_service_handle(
     internal_request.user_agent =
         request->user_agent ? request->user_agent : "";
     ctx.requested_player_uuid = queryValue(internal_request.url, "user_uuid");
+    std::transform(ctx.requested_player_uuid.begin(),ctx.requested_player_uuid.end(),
+                   ctx.requested_player_uuid.begin(),[](unsigned char c){return std::tolower(c);});
     if (uuidIsEmptyOrZero(ctx.requested_player_uuid)) ctx.requested_player_uuid.clear();
     Response internal_response;
     try {
@@ -2633,18 +2902,51 @@ extern "C" int kiki_ic_service_handle(
     return 0;
 }
 
-extern "C" int kiki_ic_service_linked_uuid(const char *value) {
-    return value && std::strlen(value) == 36 && kiki::ic::linked().uuid == value;
+extern "C" int kiki_ic_service_linked_uuid(kiki_ic_profile_cache_t *cache, const char *value) {
+    if (!value || std::strlen(value)!=36) return 0;
+    const auto owner=kiki::ic::linked().uuid;
+    return !owner.empty() && (owner==value || (cache && !cache->guest(value,owner).grant.empty()));
 }
 
-extern "C" int kiki_ic_service_resolve_player(
+extern "C" int kiki_ic_service_accept_scan(kiki_ic_profile_cache_t *cache, const char *value) {
+    try {
+        if (!cache || !value || !*value || !kiki::ic::online()) return 0;
+        const auto owner = kiki::ic::linked().uuid;
+        if (owner.empty()) return 0;
+        std::lock_guard<std::mutex> lock(cache->guestMutex);
+        if (owner != value) {
+            auto it = cache->guests.find(value);
+            if (it == cache->guests.end() || it->second.owner != owner || !it->second.offered) return 0;
+            it->second.offered = false;
+        }
+        cache->scans[value]=owner;
+        return 1;
+    } catch (...) { return 0; }
+}
+
+extern "C" int kiki_ic_offer_guest(kiki_ic_profile_cache_t *cache, const char *owner,
+                                  const char *data, const char *grant) {
+    try {
+        if (!cache || !owner || !data || !grant || !kiki::ic::token32(grant) ||
+            !kiki::ic::online() || !*owner || kiki::ic::linked().uuid!=owner) return 0;
+        const auto player=kiki::ic::Profile::parse(data);
+        if (player.uuid.empty() || player.uuid==owner) return 0;
+        std::lock_guard<std::mutex> lock(cache->guestMutex);
+        cache->guests[player.uuid]={player,owner,grant,true};
+        return 1;
+    } catch (...) { return 0; }
+}
+
+extern "C" int kiki_ic_service_resolve_player(kiki_ic_profile_cache_t *cache,
     const char *local_ic_dir, const char *requested_uuid,
     char *uuid, size_t uuid_capacity, char *name, size_t name_capacity) {
     if (!local_ic_dir || !uuid || !name || !uuid_capacity || !name_capacity) return -1;
     uuid[0] = name[0] = '\0';
     Context ctx;
     ctx.local_ic_dir = local_ic_dir;
+    ctx.profile_cache = cache;
     if (requested_uuid) ctx.requested_player_uuid = requested_uuid;
+    if (ctx.account(ctx.requested_player_uuid) && !kiki::ic::online()) return -1;
     try {
         const auto selection = readPlayerProfileSelection(ctx);
         if (!selection.shared) return 0;

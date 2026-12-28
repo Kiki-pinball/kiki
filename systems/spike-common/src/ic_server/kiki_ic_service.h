@@ -62,12 +62,18 @@ int kiki_ic_service_handle(
 void kiki_ic_service_response_release(
 	kiki_ic_service_response_t *response);
 
-int kiki_ic_service_linked_uuid(const char *value);
+/* Only the active cabinet's authenticated poll may supply a guest grant. */
+int kiki_ic_offer_guest(kiki_ic_profile_cache_t *, const char *owner,
+    const char *data, const char *grant);
+int kiki_ic_service_linked_uuid(kiki_ic_profile_cache_t *cache, const char *value);
+/* Record an explicit scan only after the scanner has accepted its payload.
+ * A game-auth request alone cannot qualify a user for upload. */
+int kiki_ic_service_accept_scan(kiki_ic_profile_cache_t *cache, const char *value);
 
 /* Internal host-neutral shared-store reader for QR identity resolution.
  * 1: resolved; 0: no shared store configured (legacy behavior); -1: error.
  * A null/empty requested UUID selects the store's active player. */
-int kiki_ic_service_resolve_player(
+int kiki_ic_service_resolve_player(kiki_ic_profile_cache_t *cache,
 	const char *local_ic_dir, const char *requested_uuid,
 	char *uuid, size_t uuid_capacity, char *name, size_t name_capacity);
 

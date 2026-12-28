@@ -11,8 +11,10 @@ int32_t KIKI_HOST_CALL kiki_host_open(const kiki_host_options *options, kiki_hos
     if (options->reserved || !options->game_path || !*options->game_path) return KIKI_HOST_INVALID;
     if (options->flags & ~(KIKI_HOST_OPTION_VIDEO_DECODE | KIKI_HOST_OPTION_RGBA_BOTTOM_LEFT |
                            KIKI_HOST_OPTION_RECORD_SCORES | KIKI_HOST_OPTION_ONLINE |
-                           KIKI_HOST_OPTION_SKIP_SECONDARY_DISPLAY))
+                           KIKI_HOST_OPTION_SKIP_SECONDARY_DISPLAY | KIKI_HOST_OPTION_IC_TESTING))
         return KIKI_HOST_UNSUPPORTED;
+    if ((options->flags & KIKI_HOST_OPTION_IC_TESTING) && (options->flags & KIKI_HOST_OPTION_RECORD_SCORES))
+        return KIKI_HOST_INVALID;
     kiki_host_profile profile{};
     profile.size = sizeof(profile);
     profile.abi = KIKI_HOST_ABI;

@@ -24,7 +24,7 @@ constants = {
     # Launch requires a validated installation and fresh run directory.
     "CAP_PREPARED_GAME": 16384,
     "OPTION_VIDEO_DECODE": 1, "OPTION_RGBA_BOTTOM_LEFT": 2, "OPTION_RECORD_SCORES": 4, "OPTION_ONLINE": 8,
-    "OPTION_SKIP_SECONDARY_DISPLAY": 16,
+    "OPTION_SKIP_SECONDARY_DISPLAY": 16, "OPTION_IC_TESTING": 32,
     "LAMP": 1, "GI": 2, "COIL": 3, "MOTOR": 4,
     "SIGNAL_LINKED": 0, "SIGNAL_V1": 1, "SIGNAL_V2": 2,
     "PHYSICAL": 1, "LOGICAL": 2, "MOTION": 3,
@@ -175,6 +175,33 @@ enum { KIKI_IC_BEGIN=1, KIKI_IC_CHECK, KIKI_IC_ACCEPT, KIKI_IC_CANCEL, KIKI_IC_P
  * the displayed player UUID and only removes that player's connection. */
 #define KIKI_IC_CONNECT 6u
 #define KIKI_IC_DISCONNECT 7u
+/* Optional IC commands use the existing size-checked record. MODE returns
+ * seconds=1 for Kiki IC, 0 for local. RESULTS takes "paired" or a local
+ * UUID for a local read. "synced" requests the connected owner's private
+ * reports and (game, score/award, value) records, falling back to cabinet
+ * reports when offline. The avatar buffer contains UTF-8 report rows
+ * (game, status, score, session, player, ball, UTC seconds; tab-separated).
+ * No device key, grant or other player's reports are returned. */
+#define KIKI_IC_MODE 8u
+#define KIKI_IC_USE_LOCAL 9u
+#define KIKI_IC_USE_ONLINE 10u
+#define KIKI_IC_RESULTS 11u
+#define KIKI_IC_INVITE 12u
+#define KIKI_IC_GUESTS 13u
+#define KIKI_IC_CLOSE_INVITE 14u
+#define KIKI_IC_REMOVE_GUEST 15u
+#define KIKI_IC_SAVE_GUEST 16u
+/* PLAYERS takes the current game state directory, or "" for the shared
+ * default. ADD / EDIT / DELETE / DEFAULT take state, UUID (empty for ADD)
+ * and, for ADD / EDIT, display name and optional initials, tab-separated.
+ * Returns active UUID and avatar rows (UUID, display name, initials).
+ * On a standalone installation PLAYERS may return an active UUID with
+ * no editable rows. Guest rows contain guest ID, username and saved flag. */
+#define KIKI_IC_PLAYERS 17u
+#define KIKI_IC_ADD_PLAYER 18u
+#define KIKI_IC_EDIT_PLAYER 19u
+#define KIKI_IC_DELETE_PLAYER 20u
+#define KIKI_IC_DEFAULT_PLAYER 21u
 enum { KIKI_IC_CODE=1, KIKI_IC_PENDING, KIKI_IC_LINKED, KIKI_IC_CLOSED };
 typedef struct {
     uint32_t size, abi, state, seconds;

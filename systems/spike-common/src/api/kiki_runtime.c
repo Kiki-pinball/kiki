@@ -8100,9 +8100,20 @@ static int32_t runtime_queue_qr_scan_with_identity(
 		"%s/local_ic", runtime->state_path);
 	if (directory_length < 0 || (size_t)directory_length >= sizeof(local_ic_dir))
 		return KIKI_STATUS_INVALID_ARGUMENT;
-	const int linked_scan = !player_uuid_utf8 && kiki_ic_service_linked_uuid(payload_utf8);
-	int shared = kiki_ic_service_resolve_player(local_ic_dir,
-		linked_scan ? payload_utf8 : player_uuid_utf8,
+	const int linked_scan = !player_uuid_utf8 && kiki_ic_service_linked_uuid(runtime->ic_profile_cache, payload_utf8);
+	/* Run ROM and editor launches may simulate local players, but cannot
+	 * log in a web identity, including via the hardware shortcut. */
+	if (linked_scan && !(runtime->flags & KIKI_RUNTIME_FLAG_RECORD_SCORES)) {
+		*reason = "testing_only";
+		return KIKI_STATUS_INVALID_STATE;
+	}
+	/* An explicit local UUID selects that player without changing the
+	 * cabinet default. Nine-digit tokens still resolve the active player. */
+	uint8_t scan_uuid[16];
+	const char *requested = !player_uuid_utf8 && runtime_qr_parse_uuid(payload_utf8, scan_uuid)
+		? payload_utf8 : player_uuid_utf8;
+	int shared = kiki_ic_service_resolve_player(runtime->ic_profile_cache, local_ic_dir,
+		requested,
 		shared_uuid, sizeof(shared_uuid), shared_name, sizeof(shared_name));
 	if (shared < 0 || (linked_scan && !shared)) {
 		*reason = "player_unavailable";
@@ -8170,6 +8181,11 @@ static int32_t runtime_queue_qr_scan_with_identity(
 				? "QR payload is not valid UTF-8"
 				: "QR payload is empty or too long");
 	}
+	if (linked_scan && !kiki_ic_service_accept_scan(runtime->ic_profile_cache, shared_uuid)) {
+		*reason = "login_not_available";
+		runtime_unlock(runtime);
+		return KIKI_STATUS_INVALID_STATE;
+	}
 	if (player_uuid_utf8 || player_name_utf8)
 		runtime_store_player_identity_locked(
 			runtime, player_uuid_utf8, player_name_utf8);
@@ -8193,6 +8209,12 @@ static int32_t runtime_queue_qr_scan_with_identity(
 	runtime->error[0] = '\0';
 	runtime_unlock(runtime);
 	return KIKI_STATUS_OK;
+}
+
+int kiki_spike_offer_guest(kiki_runtime_t *runtime, const char *owner, const char *data, const char *grant)
+{
+	return runtime && (runtime->flags & KIKI_RUNTIME_FLAG_RECORD_SCORES) &&
+	       kiki_ic_offer_guest(runtime->ic_profile_cache, owner, data, grant);
 }
 
 int32_t KIKI_CALL kiki_runtime_queue_qr_scan(
