@@ -77,6 +77,7 @@ records = {
 session = fields("kiki_host_session *", "session")
 buffer = fields("void *", "destination") + u32("capacity_bytes")
 functions = {
+    "ic_pair": u32("action") + strings("ticket") + fields("kiki_host_ic_pair_state *", "result"),
     "get_identity": fields("kiki_host_identity *", "result"),
     "get_inventory": u32("index") + fields("kiki_host_inventory *", "result"),
     "profile_at": u32("index") + fields("kiki_host_profile *", "result"),
@@ -167,6 +168,15 @@ extern "C" {
 for key, value in constants.items():
     header += f"#define KIKI_HOST_{key} ({value})\n"
 header += "typedef struct kiki_host_session kiki_host_session;\n"
+header += """/* Cabinet operations are blocking. Call on a host worker without a game session.
+ * Check and cancel use the returned ticket. Only a pending confirmation can be accepted. */
+enum { KIKI_IC_BEGIN=1, KIKI_IC_CHECK, KIKI_IC_ACCEPT, KIKI_IC_CANCEL, KIKI_IC_PROFILE };
+enum { KIKI_IC_CODE=1, KIKI_IC_PENDING, KIKI_IC_LINKED, KIKI_IC_CLOSED };
+typedef struct {
+    uint32_t size, abi, state, seconds;
+    char ticket[37], code[5], uuid[37], name[97], initials[4], username[21], avatar[49153], message[320];
+} kiki_host_ic_pair_state;
+"""
 for record, layout in records.items():
     header += "typedef struct {\n"
     for kind, name in u32("size abi") + layout:

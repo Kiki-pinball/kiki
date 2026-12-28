@@ -8100,9 +8100,11 @@ static int32_t runtime_queue_qr_scan_with_identity(
 		"%s/local_ic", runtime->state_path);
 	if (directory_length < 0 || (size_t)directory_length >= sizeof(local_ic_dir))
 		return KIKI_STATUS_INVALID_ARGUMENT;
-	int shared = kiki_ic_service_resolve_player(local_ic_dir, player_uuid_utf8,
+	const int linked_scan = !player_uuid_utf8 && kiki_ic_service_linked_uuid(payload_utf8);
+	int shared = kiki_ic_service_resolve_player(local_ic_dir,
+		linked_scan ? payload_utf8 : player_uuid_utf8,
 		shared_uuid, sizeof(shared_uuid), shared_name, sizeof(shared_name));
-	if (shared < 0) {
+	if (shared < 0 || (linked_scan && !shared)) {
 		*reason = "player_unavailable";
 		return runtime_nonfatal_error(runtime, KIKI_STATUS_INVALID_STATE,
 			"shared player selection is unavailable; select a player before scanning");

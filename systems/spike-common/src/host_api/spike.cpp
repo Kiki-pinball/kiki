@@ -1,5 +1,7 @@
 #include "kiki_host_linked.hpp"
 #include "adapter.hpp"
+#include "ic/cabinet.hpp"
+#include <cstring>
 
 namespace kiki::host {
 namespace {
@@ -17,7 +19,23 @@ static_assert(KIKI_HOST_GPU_SRGB == KIKI_DISPLAY_SHARE_FLAG_SRGB &&
 class GraphicsLinked final : public Linked {
     uint32_t gpu_origin[4]{};
 public:
+    ic::Connection connection;
+    bool enableIC = false;
     using Linked::Linked;
+
+    int32_t start() noexcept override {
+        auto rc = Linked::start();
+        if (rc == KIKI_HOST_OK && enableIC) {
+            connection.start([this](const char* uuid) {
+                return kiki_runtime_queue_qr_scan(device(), uuid) == KIKI_STATUS_OK;
+            });
+        }
+        return rc;
+    }
+    void stop() noexcept override {
+        connection.stop();
+        Linked::stop();
+    }
     int32_t enable_gpu(uint32_t display, const kiki_host_gpu_request &request, uint32_t &slots,
                        kiki_host_gpu_frame &out) noexcept override
     {
@@ -139,7 +157,10 @@ int32_t open_spike(const kiki_host_profile &profile, const kiki_host_options &op
     api.set_switch_batch = &kiki_runtime_set_switch_batch;
     api.set_paused = &kiki_runtime_set_paused;
     api.read_rule = &kiki_runtime_read_switch_rule;
-    machine.reset(new (std::nothrow) GraphicsLinked(runtime, api, false));
+    auto* linked = new (std::nothrow) GraphicsLinked(runtime, api, false);
+    if (linked) linked->enableIC = (options.flags & KIKI_HOST_OPTION_ONLINE) &&
+        profile.system_id && std::strcmp(profile.system_id, "spike2") == 0;
+    machine.reset(linked);
     if (!machine) {
         kiki_runtime_destroy(runtime);
         return KIKI_HOST_INTERNAL;

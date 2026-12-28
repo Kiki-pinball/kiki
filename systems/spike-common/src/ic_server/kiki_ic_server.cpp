@@ -1,6 +1,7 @@
 // On-disk contract for <state_path>/local_ic: see README.md in this directory.
 #include "ic_server/kiki_ic_service.h"
 #include "ic_server/achievement_json.h"
+#include "ic/store.hpp"
 
 extern "C" {
 #include "host/host_fs.h"
@@ -650,6 +651,20 @@ bool achievementObjects(const std::string &json, std::vector<std::string> &objec
 PlayerProfileSelection readPlayerProfileSelection(const Context &ctx) {
     if (ctx.player_selection_loaded) return ctx.player_selection;
     PlayerProfileSelection selection;
+    // An explicit paired scan can coexist with a configured local roster.
+    if (!ctx.requested_player_uuid.empty()) {
+        const auto linked = kiki::ic::linked();
+        if (ctx.requested_player_uuid == linked.uuid) {
+            selection.shared = true;
+            selection.uuid = linked.uuid;
+            selection.name = linked.name;
+            selection.initials = linked.initials;
+            if (linked.avatar.size() < 64) selection.avatar = "Kiki-" + linked.avatar;
+            ctx.player_selection = selection;
+            ctx.player_selection_loaded = true;
+            return selection;
+        }
+    }
     const auto pointer = std::filesystem::u8path(pathJoin(ctx.local_ic_dir, "player_store.conf"));
     std::error_code ec;
     const bool shared = std::filesystem::exists(pointer, ec);
@@ -1361,10 +1376,10 @@ bool recordPersonalBests(const Context &ctx, const std::string &body) {
     std::error_code ec;
     const bool configured = std::filesystem::exists(conf, ec);
     if (ec) return false;
-    if (!configured) return true;
-    const std::string setting = trim(readFile(conf.u8string()));
-    if (setting.empty() || !libraryIdentifier(ctx.game_id) || !AchievementJsonSyntax(body).valid())
-        return false;
+    if (!configured && kiki::ic::linked().uuid.empty()) return true;
+    const std::string setting = configured ? trim(readFile(conf.u8string())) : "";
+    if ((configured && setting.empty()) || !libraryIdentifier(ctx.game_id) || !AchievementJsonSyntax(body).valid())
+        return !configured;
     const auto final = rawJsonValue(body, "final");
     if (final.empty()) return true;
     std::vector<std::string> results;
@@ -1389,6 +1404,9 @@ bool recordPersonalBests(const Context &ctx, const std::string &body) {
     const std::string premium = "_PREMIUM";
     if (model.size() > premium.size() && model.compare(model.size() - premium.size(), premium.size(), premium) == 0)
         model = model.substr(0, model.size() - premium.size()) + "_PRE";
+    for (const auto &candidate : candidates)
+        kiki::ic::record(candidate.first, model, "score", std::to_string(candidate.second));
+    if (!configured) return true;
     const auto root = std::filesystem::u8path(setting).is_absolute()
         ? setting : pathJoin(ctx.local_ic_dir, setting);
     const auto directory = pathJoin(root, model);
@@ -1631,7 +1649,14 @@ bool mergeSessionAchievements(const Context &ctx, const std::string &body) {
     merged += "]";
     if (merged == current.achievements) return true;
     current.achievements = merged;
-    return writePlayerState(ctx, uuid, current);
+    if (!writePlayerState(ctx, uuid, current)) return false;
+    if (ctx.record_scores) {
+        for (const auto &update : updates) {
+            if (rawJsonValue(update, "completed") == "true")
+                kiki::ic::record(uuid, ctx.game_id, "award", jsonStringValue(update, "achievement_key"));
+        }
+    }
+    return true;
 }
 
 bool mergePlayerPropertiesStore(const Context &ctx, const std::string &playerUuid,
@@ -2606,6 +2631,10 @@ extern "C" int kiki_ic_service_handle(
     response->body = body;
     response->body_length = internal_response.body.size();
     return 0;
+}
+
+extern "C" int kiki_ic_service_linked_uuid(const char *value) {
+    return value && std::strlen(value) == 36 && kiki::ic::linked().uuid == value;
 }
 
 extern "C" int kiki_ic_service_resolve_player(

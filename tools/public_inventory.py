@@ -31,7 +31,7 @@ DLLS = frozenset({"kiki_runtime.dll", "kiki-plugin.dll"})
 HOST_EXPORTS = frozenset("""
     kiki_host_acquire_gpu kiki_host_destroy kiki_host_disable_gpu kiki_host_enable_gpu
     kiki_host_find_profile kiki_host_get_audio_format kiki_host_get_display kiki_host_get_identity
-    kiki_host_get_inventory kiki_host_get_status kiki_host_open kiki_host_poll_signal kiki_host_prepare
+    kiki_host_ic_pair kiki_host_get_inventory kiki_host_get_status kiki_host_open kiki_host_poll_signal kiki_host_prepare
     kiki_host_profile_at kiki_host_read_audio kiki_host_read_frame kiki_host_read_metadata
     kiki_host_read_signals kiki_host_release_gpu kiki_host_send_control kiki_host_set_paused
     kiki_host_set_switch kiki_host_set_switch_batch kiki_host_set_switch_id

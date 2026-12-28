@@ -62,6 +62,8 @@ int kiki_ic_service_handle(
 void kiki_ic_service_response_release(
 	kiki_ic_service_response_t *response);
 
+int kiki_ic_service_linked_uuid(const char *value);
+
 /* Internal host-neutral shared-store reader for QR identity resolution.
  * 1: resolved; 0: no shared store configured (legacy behavior); -1: error.
  * A null/empty requested UUID selects the store's active player. */
