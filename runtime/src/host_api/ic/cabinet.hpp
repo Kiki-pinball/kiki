@@ -9,6 +9,16 @@ namespace kiki::ic {
 std::string credential(bool create);
 std::string exchange(const std::string& token, const std::string& action, const std::string& body);
 
+// Disconnect only the cached association. Keep the device key and game data.
+inline bool forgetConnection(const std::string& uuid) {
+    if (uuid.empty() || linked().uuid != uuid) return true;
+    std::error_code ec;
+    fs::remove(directory() / "profile", ec);
+    if (ec) return false;
+    fs::remove(directory() / "cabinet.name", ec);
+    return true;
+}
+
 // One worker per running game. The service hands a request to just one run.
 // Stop and join before the game stops. Never replay a scan after a network error.
 class Connection {
@@ -46,8 +56,7 @@ public:
         auto response = exchange(token, "poll", run);
         if (stopping.load()) return;
         if (response == "unlinked") {
-            std::error_code ec;
-            if (linked().uuid == uuid) fs::remove(directory() / "profile", ec);
+            forgetConnection(uuid);
             return;
         }
         if (response.compare(0, 6, "login\t") == 0) {

@@ -71,10 +71,12 @@ int main() {
         check(call(KIKI_IC_PROFILE)==KIKI_HOST_NOT_FOUND && method.empty());
         response="code\t"+ticket+"\tK7PM\t120";
         check(!call(KIKI_IC_BEGIN) && result.state==KIKI_IC_CODE && result.ticket==ticket &&
-              !std::strcmp(result.code,"K7PM") && method=="begin" && request.empty());
+              !std::strcmp(result.code,"K7PM") && method=="begin" && request=="approval");
+        check(std::strstr(result.message,"Waiting for a match") && std::strstr(result.message,"120s"));
         response="pending\t"+confirm+data+"\t90";
         check(!call(KIKI_IC_CHECK,ticket) && request==ticket && result.state==KIKI_IC_PENDING &&
               result.ticket==confirm && !result.uuid[0] && linked().uuid.empty());
+        check(std::strstr(result.message,"Code used") && std::strstr(result.message,"@roger"));
         check(call(KIKI_IC_ACCEPT,"bad")==KIKI_HOST_INVALID);
         response="linked\t"+uuid+data;
         check(!call(KIKI_IC_ACCEPT,confirm) && method=="accept" && request==confirm && result.uuid==uuid);
@@ -82,6 +84,11 @@ int main() {
         check(!call(KIKI_IC_PROFILE) && method.empty() && result.uuid==uuid && linked().username=="roger");
         response="expired";
         check(!call(KIKI_IC_CHECK,ticket) && result.state==KIKI_IC_CLOSED && linked().uuid==uuid);
+        check(std::strstr(result.message,"expired"));
+        response="cancelled";
+        check(!call(KIKI_IC_CANCEL,ticket) && result.state==KIKI_IC_CLOSED && std::strstr(result.message,"cancelled"));
+        response="limited";
+        check(!call(KIKI_IC_BEGIN) && result.state==KIKI_IC_CLOSED && std::strstr(result.message,"limit"));
         response="linked\t"+ticket+data+std::string(100,'X');
         check(call(KIKI_IC_ACCEPT,confirm)!=KIKI_HOST_OK && linked().uuid==uuid);
         record(ticket,"demo","score","100");
@@ -130,6 +137,18 @@ int main() {
         response="unlinked";
         client.tick(run,uuid,login);
         check(linked().uuid.empty());
+        response="code\t"+ticket+"\tK7PM\t120";
+        check(!call(KIKI_IC_CONNECT) && request=="direct");
+        response="linked\t"+uuid+data+"\tBasement";
+        check(!call(KIKI_IC_CHECK,ticket) && result.state==KIKI_IC_LINKED && scans==1);
+        check(!call(KIKI_IC_PROFILE) && std::strstr(result.message,"Connected to Roger") &&
+              std::strstr(result.message,"Basement") && linked().uuid==uuid);
+        check(call(KIKI_IC_DISCONNECT,ticket)==KIKI_HOST_NOT_FOUND && linked().uuid==uuid);
+        response="";
+        check(call(KIKI_IC_DISCONNECT,uuid)==KIKI_HOST_IO_ERROR && linked().uuid==uuid);
+        response="unlinked";
+        check(!call(KIKI_IC_DISCONNECT,uuid) && method=="disconnect" && request==uuid &&
+              result.state==KIKI_IC_CLOSED && linked().uuid.empty() && credential(false)==key);
         check(!Profile::parse(uuid+"\tName\tACE\t"+std::string(49152,'a')+"\tuser").uuid.empty());
         check(Profile::parse(uuid+"\tName\tACE\t"+std::string(49153,'a')+"\tuser").uuid.empty());
     } catch (const std::exception& e) {

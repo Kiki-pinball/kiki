@@ -171,6 +171,10 @@ header += "typedef struct kiki_host_session kiki_host_session;\n"
 header += """/* Cabinet operations are blocking. Call on a host worker without a game session.
  * Check and cancel use the returned ticket. Only a pending confirmation can be accepted. */
 enum { KIKI_IC_BEGIN=1, KIKI_IC_CHECK, KIKI_IC_ACCEPT, KIKI_IC_CANCEL, KIKI_IC_PROFILE };
+/* CONNECT issues a direct code. BEGIN requires approval. DISCONNECT takes
+ * the displayed player UUID and only removes that player's connection. */
+#define KIKI_IC_CONNECT 6u
+#define KIKI_IC_DISCONNECT 7u
 enum { KIKI_IC_CODE=1, KIKI_IC_PENDING, KIKI_IC_LINKED, KIKI_IC_CLOSED };
 typedef struct {
     uint32_t size, abi, state, seconds;
