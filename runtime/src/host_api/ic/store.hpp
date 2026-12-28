@@ -78,9 +78,22 @@ inline std::string randomHex(unsigned size) {
     return out;
 }
 
+// MinGW treats an extended drive path as relative. Calling absolute() on
+// it would prepend the current drive to a path that already has one.
+inline bool extendedDrivePath(const fs::path& file) {
+#ifdef _WIN32
+    const auto& path = file.native();
+    return path.compare(0, 4, L"\\\\?\\") == 0 && fs::path(path.substr(4)).is_absolute();
+#else
+    (void)file;
+    return false;
+#endif
+}
+
 inline std::string read(const fs::path& file, size_t cap = 52000) {
     std::error_code ec;
-    if (!file.is_absolute() || fs::is_symlink(file, ec) || !fs::is_regular_file(file, ec)) return {};
+    if ((!file.is_absolute() && !extendedDrivePath(file)) || fs::is_symlink(file, ec) ||
+        !fs::is_regular_file(file, ec)) return {};
     const auto size = fs::file_size(file, ec);
     if (ec || !size || size > cap) return {};
     std::ifstream in(file, std::ios::binary);

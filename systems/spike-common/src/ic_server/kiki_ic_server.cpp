@@ -169,7 +169,11 @@ bool mkdirP(const std::string &path) {
 }
 
 std::string dirnameOf(const std::string &path) {
+#ifdef _WIN32
+    const size_t slash = path.find_last_of("/\\");
+#else
     const size_t slash = path.find_last_of('/');
+#endif
     if (slash == std::string::npos) return ".";
     if (slash == 0) return "/";
     return path.substr(0, slash);
@@ -680,6 +684,15 @@ std::vector<std::string> availableAvatars(const Context &ctx) {
 // strip presentation. Older two-field files remain valid.
 bool achievementObjects(const std::string &json, std::vector<std::string> &objects);
 
+std::filesystem::path absolutePlayerPath(const std::filesystem::path &path) {
+#ifdef _WIN32
+    // Normalize relative references without losing the long-path prefix.
+    if (kiki::ic::extendedDrivePath(path))
+        return L"\\\\?\\" + std::filesystem::path(path.native().substr(4)).lexically_normal().native();
+#endif
+    return std::filesystem::absolute(path).lexically_normal();
+}
+
 // Gadget can supply a per-game pointer. Standalone hosts share a roster
 // across games without needing to create or edit a game profile.
 std::filesystem::path playerFile(const std::string &dir, bool &configured) {
@@ -689,10 +702,11 @@ std::filesystem::path playerFile(const std::string &dir, bool &configured) {
         const auto pointer = fs::u8path(dir) / "player_store.conf";
         if (fs::exists(pointer)) {
             configured = true;
-            const auto target = trim(kiki::ic::read(fs::absolute(pointer), 32768));
+            const auto target = trim(kiki::ic::read(absolutePlayerPath(pointer), 32768));
             if (target.empty() || target.find_first_of("\r\n") != std::string::npos ||
                 target.find('\0') != std::string::npos) throw PlayerSelectionError();
-            return fs::absolute(pointer.parent_path() / fs::u8path(target)).lexically_normal();
+            const auto file = fs::u8path(target);
+            return absolutePlayerPath(kiki::ic::extendedDrivePath(file) ? file : pointer.parent_path() / file);
         }
     }
     const auto root = kiki::ic::directory();
@@ -736,10 +750,7 @@ PlayerProfileSelection readPlayerProfileSelection(const Context &ctx) {
     const bool shared = configured || (!roster.empty() && std::filesystem::exists(roster, ec));
     if (ec) throw PlayerSelectionError();
     if (shared) {
-        const auto path = roster.generic_u8string();
-        const auto size = std::filesystem::file_size(std::filesystem::u8path(path), ec);
-        if (ec || size > 2 * 1024 * 1024) throw PlayerSelectionError();
-        const auto document = readFile(path);
+        const auto document = kiki::ic::read(roster, 2 * 1024 * 1024);
         std::vector<std::string> players;
         if (!AchievementJsonSyntax(document).valid() || rawJsonValue(document, "schema") != "1" ||
             !achievementObjects(rawJsonValue(document, "players"), players)) throw PlayerSelectionError();
@@ -1954,7 +1965,13 @@ std::string dataStoreOwner(const Context &ctx, const std::string &requested,
     if (!posted.empty()) (void)dataStoreUuid(posted);
     if (!posted.empty() && !requested.empty() &&
         dataStoreUuid(posted) != dataStoreUuid(requested)) throw DataStoreRequestError();
-    return dataStoreUuid(effectivePlayerUuid(ctx, requested.empty() ? posted : requested));
+    if (!requested.empty() || !posted.empty())
+        return dataStoreUuid(requested.empty() ? posted : requested);
+    // A campaign request may omit its owner. Use the runtime identity
+    // captured for this request before consulting the cabinet default.
+    // Selecting another player in the UI must not redirect a running save.
+    const auto player = configValue(ctx, "player1_uuid", "");
+    return dataStoreUuid(player.empty() ? offlinePlayerUuid(ctx) : player);
 }
 
 std::string dataStoreRelative(const std::string &uuid, const std::string &key) {
@@ -2682,7 +2699,7 @@ bool kiki::ic::localPlayers(PlayerAction action, const std::string &request,
     const std::string root = args.empty() ? "" : args.front();
     bool configured = false;
     const auto path = playerFile(root.empty() ? "" : pathJoin(root, "local_ic"), configured);
-    if (!path.is_absolute() || fs::is_symlink(path)) return false;
+    if ((!path.is_absolute() && !extendedDrivePath(path)) || fs::is_symlink(path)) return false;
     const bool exists = fs::exists(path);
     if (!list && path.filename() != "insider-connected-players.json") return false;
     constexpr size_t limit = 2 * 1024 * 1024;
@@ -2771,7 +2788,7 @@ bool kiki::ic::localPlayers(PlayerAction action, const std::string &request,
     if (!mergeJsonObjects(original,change,limit,updated) || !AchievementJsonSyntax(updated).valid()) return false;
     // Do not overwrite a concurrent editor's changes with a stale roster.
     if (exists ? read(path,limit)!=original : fs::exists(path)) return false;
-    return writeFileAtomic(path.generic_u8string(),updated+"\n");
+    return writeFileAtomic(path.u8string(),updated+"\n");
 }
 
 extern "C" kiki_ic_profile_cache_t *kiki_ic_profile_cache_create(void) {

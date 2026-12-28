@@ -123,6 +123,22 @@ int main() {
           request(root, "data_retrieve", selection(slot0)).body == expected(slot0, 200),
           "same key remains isolated between players");
 
+    // Keep a real roster in this fixture even on a clean CI machine.
+    // Its default differs from the player whose campaign is running.
+    const auto mixed = root / "mixed";
+    write(mixed / "player_store.conf", "insider-connected-players.json");
+    write(mixed / "insider-connected-players.json",
+          std::string(R"({"schema":1,"active_player_id":"other","players":[{"id":"other","user_uuid":")") +
+          secondPlayer + R"("}]})");
+    check(request(mixed, "data_store", save(slot0, 23), player).status == 200 &&
+          request(mixed, "data_retrieve", selection(slot0), secondPlayer).body == "{}" &&
+          request(mixed, "data_retrieve", selection(slot0), player).body == expected(slot0, 23),
+          "the configured campaign owner takes precedence over the cabinet default");
+    check(request(mixed, std::string("data_store?user_uuid=") + secondPlayer, save(slot0, 77), player).status == 200 &&
+          request(mixed, "data_retrieve", selection(slot0), nullptr).body == expected(slot0, 77) &&
+          request(mixed, "data_retrieve", selection(slot0), player).body == expected(slot0, 23),
+          "an explicit save owner wins and the roster is only a fallback");
+
     const auto slotFile = storedPath(root, slot0);
     const std::string saved = read(slotFile);
     for (const std::string invalid : {
