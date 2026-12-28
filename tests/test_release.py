@@ -1368,8 +1368,9 @@ class LaunchInputTests(unittest.TestCase):
                 public_inventory.parse_pairs(bad)
 
     def test_host_exports_are_one_set(self):
-        # Every edition exports the same 41 functions; prepare is part of the public set.
-        self.assertEqual(len(public_inventory.HOST_EXPORTS), 41)
+        # All editions expose the same API, including cabinet pairing without a game.
+        self.assertEqual(len(public_inventory.HOST_EXPORTS), 42)
+        self.assertIn("kiki_host_ic_pair", public_inventory.HOST_EXPORTS)
         self.assertIn("kiki_host_prepare", public_inventory.HOST_EXPORTS)
         self.assertTrue(all(name.startswith("kiki_host_") for name in public_inventory.HOST_EXPORTS))
 
