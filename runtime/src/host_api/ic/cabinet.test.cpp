@@ -5,6 +5,7 @@
 #include <iostream>
 #ifdef KIKI_IC_GAME_FIXTURE
 #include "ic_server/kiki_ic_service.h"
+#include "players.hpp"
 #endif
 #include <stdexcept>
 
@@ -75,6 +76,15 @@ int main() {
         check(!call(KIKI_IC_MODE) && !result.seconds && method.empty());
 #ifdef KIKI_IC_GAME_FIXTURE
         {
+#ifdef _WIN32
+            const auto shared=root/"Kiki"/"IC"/"shared";
+#ifdef KIKI_IC_EXPECT_PUBLIC_ROSTER
+            const auto edition=root/"Kiki";
+#else
+            const auto edition=root/"Kiki Private";
+#endif
+            check(windowsPlayerFile(shared)==edition/"KikiData"/"config"/"insider-connected-players.json");
+#endif
             check(!call(KIKI_IC_PLAYERS) && !result.uuid[0] && !result.avatar[0]);
             check(save(root/"standalone"/"local_ic"/"player_profile.conf","player1_uuid="+ticket+"\n"));
             check(!call(KIKI_IC_PLAYERS,(root/"standalone").u8string()) && ticket==result.uuid && !result.avatar[0]);

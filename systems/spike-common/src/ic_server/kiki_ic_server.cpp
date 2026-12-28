@@ -712,13 +712,7 @@ std::filesystem::path playerFile(const std::string &dir, bool &configured) {
     const auto root = kiki::ic::directory();
     if (!root.is_absolute()) return {};
 #if defined(_WIN32) && !defined(KIKI_IC_FIXTURE)
-    const auto data = root.parent_path().parent_path();
-#ifdef KIKI_IC_MEMBERS_STORE
-    const auto edition = data.parent_path() / L"Kiki Private";
-#else
-    const auto edition = data;
-#endif
-    return edition / "KikiData" / "config" / "insider-connected-players.json";
+    return kiki::ic::windowsPlayerFile(root);
 #else
     return root / "insider-connected-players.json";
 #endif
