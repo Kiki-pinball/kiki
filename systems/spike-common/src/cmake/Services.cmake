@@ -262,7 +262,7 @@ set_target_properties(kiki_ic_service PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(kiki_ic_service PUBLIC cxx_std_17)
 target_include_directories(kiki_ic_service PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR})
-target_include_directories(kiki_ic_service PRIVATE "${runtime_root}/src")
+target_include_directories(kiki_ic_service PRIVATE "${runtime_root}/src/host_api")
 target_link_libraries(kiki_ic_service PUBLIC kiki_host_fs kiki_host_sha256)
 if(WIN32)
   target_link_libraries(kiki_ic_service PUBLIC bcrypt shell32 ole32 uuid)
