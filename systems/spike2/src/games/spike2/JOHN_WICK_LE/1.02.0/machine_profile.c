@@ -227,6 +227,13 @@ static const machine_driver_t john_wick_le_1_02_0_drivers[] = {
     {"33", "1-DR-2",  "Coin Meter", 1, 2, MACHINE_DRIVER_DIGITAL},
     {"34", "1-DR-3",  "Ticket Meter", 1, 3, MACHINE_DRIVER_DIGITAL},
     {"35", "1-DR-4",  "Ticket Dispenser", 1, 4, MACHINE_DRIVER_DIGITAL},
+    /* Car motor (manual 3.5 Motor A, IDs 1-3), node 9 motor-block selector 0.
+     * Boot Configure, captured in VPX on 2026-12-28:
+     *   89 15 51 00 44 43 0f 00 00 00 d0 51 52 ..  home 9-SW-4 (45),
+     *   away 9-SW-3 (44), LP 80/81/82 = enable|0x80, 1A, 2A.
+     * Home (0x53) and Away (0x54) follow; see motor_block_switch_targets below.
+     * Keep this row after the Diverter coil, which has the same address. */
+    {"1", "9-MTR-A", "Car Motor", 9, 0, MACHINE_DRIVER_MOTOR},
 };
 
 /* Firmware groups are reconciled to the manual: speaker RGB is node 7,
@@ -438,23 +445,12 @@ static const machine_lamp_t john_wick_le_1_02_0_lamps[] = {
     {"286", "7-LP-67",  "Speaker 23-R", 7, 67, MACHINE_LAMP_RGB_R},
     {"287", "7-LP-66",  "Speaker 23-G", 7, 66, MACHINE_LAMP_RGB_G},
     {"288", "7-LP-68",  "Speaker 23-B", 7, 68, MACHINE_LAMP_RGB_B},
-    /* The LE/Premium manual's 3.5 Motor Reference, all three of its rows: IDs
-       1-3, node 9 ext 9c CN1, addresses 9-LP-80/81/82, type Motor, part
-       520-6996-00 — one bi-directional H-bridge group for the car mech.
-       These carried 588-590 until the manual was read. Those numbers appear
-       NOWHERE in it: 9-LP-80/81/82 are listed only in 3.5, and this game's 3.4
-       Light Reference stops around 446 while the extracted array reaches 866, so
-       588-590 were binary-internal lamp indices the inventory picked up rather
-       than an operator callout. The manual is the authority for a manual_id, so
-       these now carry its Motor Reference numbering, which also puts this game in
-       the same shape as every other: motor IDs 1-3 duplicating the cabinet Light
-       Reference rows 1-3 (Coin Enable, Start Button, Tournament Start) above,
-       with MACHINE_LAMP_MOTOR keeping the two spaces apart.
-       Names are left as extracted; the manual calls these Motor A Enable /
-       Control 1A / Control 2A, which does not say which mech they drive. */
-    {"1", "9-LP-80",  "Car Motor Enable", 9, 80, MACHINE_LAMP_MOTOR},
-    {"2", "9-LP-81",  "Car Motor Control 1A", 9, 81, MACHINE_LAMP_MOTOR},
-    {"3", "9-LP-82",  "Car Motor Control 2A", 9, 82, MACHINE_LAMP_MOTOR},
+    /* The manual's 3.5 Motor Reference rows 1-3: the car motor's H-bridge lines.
+     * Node 9 drives them from its motor block, so they stay id-less and the car
+     * publishes through its 9-MTR-A driver row. */
+    {"", "9-LP-80",  "Car Motor Enable", 9, 80, MACHINE_LAMP_DIGITAL},
+    {"", "9-LP-81",  "Car Motor Control 1A", 9, 81, MACHINE_LAMP_DIGITAL},
+    {"", "9-LP-82",  "Car Motor Control 2A", 9, 82, MACHINE_LAMP_DIGITAL},
     {"600", "12-LP-226",  "Topper Logo 1-R", 12, 226, MACHINE_LAMP_RGB_R},
     {"601", "12-LP-225",  "Topper Logo 1-G", 12, 225, MACHINE_LAMP_RGB_G},
     {"602", "12-LP-227",  "Topper Logo 1-B", 12, 227, MACHINE_LAMP_RGB_B},
@@ -762,9 +758,6 @@ const machine_profile_t john_wick_le_1_02_0_profile = {
     .eeprom_marker_repairs = john_wick_le_1_02_0_eeprom_marker_repairs,
     .eeprom_marker_repair_count = sizeof(john_wick_le_1_02_0_eeprom_marker_repairs) /
                                   sizeof(john_wick_le_1_02_0_eeprom_marker_repairs[0]),
-    /* TODO(PROPAGATE nodebus.motor_block_switch_targets): added 2026-09-28
-     * (30e13e07); derived for BATMAN_66/1.14.0; derive here when this binary
-     * is next open (a motor-block Configure naming 0x40|switch home/away
-     * bytes, visible with KIKI_TRACE_MOTOR=1, means 1). */
-    .motor_block_switch_targets = 0,
+    /* The car's Configure names its home and away switches (9-MTR-A driver row). */
+    .motor_block_switch_targets = 1,
 };
