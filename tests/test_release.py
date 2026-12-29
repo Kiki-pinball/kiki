@@ -1330,6 +1330,14 @@ class LaunchInputTests(unittest.TestCase):
             "systems.lock.json"]), [])
 
 
+    def test_metallica_achievement_family_matches_the_public_profile(self):
+        seed = b'{"game_id":"METALLICA_REMASTERED","stern_game_code":"MET"}'
+        self.assertEqual(public_inventory.binary_errors("app", seed), [])
+        other = b'{"game_id":"METALLICA_REMASTERED_OTHER"}'
+        self.assertEqual(public_inventory.binary_errors("app", other),
+                         ["Unlisted game id METALLICA_REMASTERED_OTHER in app"])
+        self.assertTrue(public_inventory.binary_errors("app", b"kiki_other_host_ic_pair"))
+
     def test_game_ids_are_read_as_json(self):
         accept = (b'{"game_id":"STAR_WARS"}', b'{ "game_id" :\n "star_wars" }', b'{"game_id":"\\u0053TAR_WARS"}')
         for data in accept:
