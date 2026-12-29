@@ -1,6 +1,6 @@
 // Private runtime transport. Never return the bearer token to either host.
 #pragma once
-#include "store.hpp"
+#include "progress.hpp"
 #ifdef _WIN32
 #include <winhttp.h>
 #else
@@ -29,7 +29,8 @@ inline std::string post(const std::string& token, const std::string& action, con
         !WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                              nullptr, &status, &size, nullptr) || status != 200) return {};
     std::string body;
-    while (body.size() <= 52000) {
+    const size_t limit=action=="save-read" ? progress::snapshotLimit : 52000;
+    while (body.size() <= limit) {
         char bytes[4096];
         DWORD count = 0;
         if (!WinHttpReadData(request.get(), bytes, sizeof bytes, &count)) return {};
@@ -47,9 +48,12 @@ inline std::string post(const std::string& token, const std::string& action, con
         curl_slist_append(nullptr, auth.c_str()), curl_slist_free_all);
     auto* handle = request.get();
     std::string body;
+    struct Download { std::string& text; size_t limit; };
+    Download download{body,action=="save-read" ? progress::snapshotLimit : 52000};
     auto receive = +[](char* data, size_t size, size_t count, void* context) -> size_t {
-        auto& text = *static_cast<std::string*>(context);
-        if (size != 1 || count > 52000 - text.size()) return 0;
+        auto& sink = *static_cast<Download*>(context);
+        auto& text = sink.text;
+        if (size != 1 || count > sink.limit - text.size()) return 0;
         try { text.append(data, count); } catch (...) { return 0; }
         return count;
     };
@@ -62,7 +66,7 @@ inline std::string post(const std::string& token, const std::string& action, con
         curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.get()) ||
         curl_easy_setopt(handle, CURLOPT_POSTFIELDS, payload.c_str()) ||
         curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, receive) ||
-        curl_easy_setopt(handle, CURLOPT_WRITEDATA, &body) ||
+        curl_easy_setopt(handle, CURLOPT_WRITEDATA, &download) ||
         curl_easy_perform(handle) || curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status) ||
         status != 200) return {};
     return body;

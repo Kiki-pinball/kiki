@@ -1,5 +1,5 @@
 #pragma once
-#include "store.hpp"
+#include "progress.hpp"
 #include <thread>
 #include <atomic>
 #include <functional>
@@ -26,17 +26,67 @@ inline bool forgetConnection(const std::string& uuid) {
 class Connection {
     std::atomic<bool> stopping{false};
     std::thread worker;
+    std::string game, loadedOwner;
+    std::chrono::steady_clock::time_point retryAfter{};
+
+    bool active(const std::string& owner) const {
+        return !stopping.load() && online() && linked().uuid==owner;
+    }
+    bool loadSaves(const std::string& token,const std::string& run,const std::string& owner,
+                   const std::string& player,const std::string& grant) {
+        if (!progress::model(game) || !remoteGame(game) || !identifier(player) ||
+            !active(owner) || (grant.empty() && owner!=player)) return false;
+        const auto body=exchange(token,"save-read",run+"\t"+player+"\t"+(grant.empty()?"-":grant)+"\t"+game);
+        progress::Snapshot entries;
+        if (!active(owner) || !progress::decode(body,player,game,entries)) return false;
+        return save(progress::snapshotFile(owner,player,game),body);
+    }
+
+    // Send one committed change at a time. Causal order matters even after a
+    // lost acknowledgement. Never rewrite a stale edit onto a fresh base.
+    void sendSave(const std::string& token,const std::string& run,const std::string& owner) {
+        const auto changes=progress::pending(owner);
+        for (const auto& [id,c]:changes) {
+            if (changes.count(c.base) || !remoteGame(c.game)) continue;
+            if (!active(owner)) return;
+            const auto proof=run+"\t"+c.player+"\t"+c.login;
+            auto status=exchange(token,"sync-login",proof);
+            if (!active(owner)) return;
+            if (status=="ok") status=exchange(token,"save-write",run+"\t"+c.message());
+            if (!active(owner)) return;
+            std::error_code ec;
+            const auto file=progress::pendingFile(owner,id);
+            if (status=="saved") {
+                const auto path=progress::snapshotFile(owner,c.player,c.game);
+                const auto previous=read(path,progress::snapshotLimit);
+                progress::Snapshot snapshot;
+                if (!previous.empty() && !progress::decode(previous,c.player,c.game,snapshot)) return;
+                snapshot[c.key]={id,c.data};
+                if (save(path,progress::encode(snapshot,c.player,c.game))) fs::remove(file,ec);
+            } else if (status=="invalid" || status=="conflict" || status=="full") {
+                auto held=file;
+                held.replace_extension(status=="conflict"?".conflict":".rejected");
+                fs::rename(file,held,ec); // Retain the complete local edit.
+            }
+            return;
+        }
+    }
 public:
+    Connection()=default;
+    explicit Connection(const std::string& model) : game(model) {}
     ~Connection() { stop(); }
     void stop() noexcept {
         stopping.store(true);
         if (worker.joinable()) worker.join();
     }
     using Guest = std::function<bool(const char*,const char*,const char*)>;
-    template<class Scan> void start(bool testing, Scan scan, Guest guest) noexcept {
+    template<class Scan> void start(bool testing, Scan scan, Guest guest, const char* model=nullptr) noexcept {
         if (worker.joinable()) return;
         stopping.store(false);
         try {
+            game=model ? model : "";
+            loadedOwner.clear();
+            retryAfter={};
             worker = std::thread([this,testing,scan,guest] {
                 try {
                     const auto run = randomHex(16);
@@ -65,6 +115,7 @@ public:
         auto response = exchange(token, testing ? "testing" : "poll", run);
         if (stopping.load()) return;
         if (response == "unlinked") {
+            loadedOwner.clear();
             forgetConnection(uuid);
             return;
         }
@@ -87,7 +138,11 @@ public:
             const auto ttl = std::chrono::seconds(response.back() - '0');
             const auto data = response.substr(6,requestAt - 6);
             const auto player = Profile::parse(data);
-            const bool accepted = !player.uuid.empty() && linked().uuid==uuid &&
+            // Guests can only be prefetched with a live, per-run grant.
+            if (!player.uuid.empty() && (!grant.empty() || loadedOwner!=uuid) &&
+                std::chrono::steady_clock::now()-before<ttl && loadSaves(token,run,uuid,player.uuid,grant) &&
+                grant.empty()) loadedOwner=uuid;
+            const bool accepted = !player.uuid.empty() && active(uuid) &&
                 std::chrono::steady_clock::now() - before < ttl && !stopping.load() &&
                 (grant.empty() ? player.uuid==uuid : guest(uuid.c_str(),data.c_str(),grant.c_str())) &&
                 scan(player.uuid.c_str());
@@ -96,7 +151,15 @@ public:
             if (accepted && grant.empty() && linked().uuid == uuid) save(directory() / "profile", data);
             return;
         }
-        if (response != "idle" || (nextBatch && before < *nextBatch)) return;
+        if (response != "idle" || !active(uuid)) return;
+        // Fetch on the network worker, never in the emulated game. The
+        // handler activates a snapshot only on a matching in-game login.
+        if (!game.empty() && loadedOwner!=uuid && before>=retryAfter) {
+            retryAfter=before+std::chrono::seconds(15);
+            if (loadSaves(token,run,uuid,uuid,{})) loadedOwner=uuid;
+        }
+        sendSave(token,run,uuid);
+        if ((nextBatch && before < *nextBatch) || !active(uuid)) return;
         std::error_code ec;
         // One bounded batch per idle poll. No mixed identities, no blocking
         // the emulation thread, and no replay of a website scan on retry.
@@ -108,7 +171,9 @@ public:
                 file.path().filename().string().compare(0,37,uuid+"-")!=0) continue;
             const auto event=read(file.path(),1024);
             const auto fields=split(event,10);
-            if ((fields.size()!=5 && fields.size()!=9) || !identifier(fields[0]) ||
+            const bool datedAward=fields.size()==6 && fields[3]=="award" && !fields[5].empty() &&
+                fields[5].size()<=10 && fields[5].find_first_not_of("0123456789")==std::string::npos;
+            if ((fields.size()!=5 && !datedAward && fields.size()!=9) || !identifier(fields[0]) ||
                 !token32(fields[1]) || !remoteGame(fields[2]) || event.find_first_of("\r\n")!=std::string::npos) continue;
             if (files.empty()) { player=fields[0]; login=fields[1]; }
             if (player!=fields[0] || login!=fields[1]) continue;
@@ -122,7 +187,7 @@ public:
         // at most one batch every 15 seconds across all players.
         if (nextBatch) *nextBatch = before + std::chrono::seconds(15);
         const auto receipt=exchange(token,"sync-login",run+"\t"+player+"\t"+login);
-        if (!online() || stopping.load()) return;
+        if (!active(uuid)) return;
         if (receipt!="ok" && receipt!="invalid") return;
         const auto status=receipt=="ok" ? exchange(token,"progress",batch) : receipt;
         if (status=="ok") {
@@ -130,7 +195,7 @@ public:
         } else if (status=="invalid") {
             // Isolate bad records rather than discard a valid neighbour.
             for (const auto& [file,event]:files) {
-                if (stopping.load() || !online()) return;
+                if (!active(uuid)) return;
                 const auto single=files.size()==1 || receipt!="ok" ? status :
                     exchange(token,"progress",run+"\t"+event);
                 if (single=="ok") fs::remove(file,ec);

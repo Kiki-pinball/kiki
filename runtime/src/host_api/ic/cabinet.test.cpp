@@ -11,8 +11,9 @@
 
 // Exercise the production eligibility lookup with two synthetic adapters.
 int32_t KIKI_HOST_CALL kiki_host_profile_at(uint32_t index, kiki_host_profile *p) {
-    static const char* ids[]={"demo","DEMO","DEMO_PREMIUM","LOCAL_GAME"};
-    if (index>=4) return KIKI_HOST_END;
+    static const char* ids[]={"demo","DEMO","DEMO_PREMIUM","LOCAL_GAME",
+        "DEADPOOL_LE","DUNGEONS_AND_DRAGONS_LE","VENOM_PRO"};
+    if (index>=sizeof(ids)/sizeof(*ids)) return KIKI_HOST_END;
     p->system_id=index==3 ? "other" : "spike2";
     p->game_id=ids[index];
     return KIKI_HOST_OK;
@@ -21,12 +22,14 @@ int32_t KIKI_HOST_CALL kiki_host_profile_at(uint32_t index, kiki_host_profile *p
 namespace kiki::ic {
 static fs::path root;
 fs::path fixtureDirectory() { return root; }
-static std::string method, request, response, key, uploadResult, loginResult;
+static std::string method, request, response, key, uploadResult, loginResult, saveReply, saveResult;
 std::string exchange(const std::string& token, const std::string& action, const std::string& body) {
     if (key.empty()) key=token;
     if (token.size()!=64 || token!=key) throw std::runtime_error("device identity changed");
     method=action;
     request=body;
+    if (action=="save-read") return saveReply;
+    if (action=="save-write") return saveResult;
     if (action=="sync-login") return loginResult;
     return action=="progress" ? uploadResult : response;
 }
@@ -37,6 +40,7 @@ std::string exchange(const std::string& token, const std::string& action, const 
 static std::unique_ptr<kiki_ic_profile_cache_t, decltype(&kiki_ic_profile_cache_destroy)>
     cache(kiki_ic_profile_cache_create(), kiki_ic_profile_cache_destroy);
 static bool localOnly=false;
+static std::string currentModel="DEMO_PREMIUM", currentPlayer;
 static std::string game(const std::string& endpoint, const std::string& body, bool eligible,
                         int expected=200, const std::string& origin="https://api.sternpinball.io") {
     auto path=(kiki::ic::root/"local_ic").u8string();
@@ -45,7 +49,8 @@ static std::string game(const std::string& endpoint, const std::string& body, bo
     config.struct_size=sizeof(config);
     config.local_ic_dir=path.c_str();
     config.profile_cache=cache.get();
-    config.game_id="DEMO_PREMIUM";
+    config.game_id=currentModel.c_str();
+    config.player_uuid=currentPlayer.c_str();
     config.game_version="1.0";
     config.record_scores=eligible;
     config.local_players_only=localOnly;
@@ -61,8 +66,198 @@ static std::string game(const std::string& endpoint, const std::string& body, bo
     std::string result(output.body,output.body_length);
     const auto status=output.status;
     kiki_ic_service_response_release(&output);
-    check(status==expected);
+    if (status!=expected) throw std::runtime_error(endpoint.substr(0,endpoint.find('?'))+
+        " returned "+std::to_string(status)+", expected "+std::to_string(expected));
     return result;
+}
+#endif
+
+#ifdef KIKI_IC_GAME_FIXTURE
+static void roaming(const std::string& uuid,const std::string& profile,const std::string& other) {
+    using namespace kiki::ic;
+    const auto base=root;
+    const auto run=randomHex(16);
+    const auto open=[&](const std::string& cabinet,const std::string& title) {
+        root=base/cabinet;
+        cache.reset(kiki_ic_profile_cache_create());
+        currentModel=title;
+        currentPlayer=uuid;
+        key.clear();
+        check(save(root/"profile",uuid+profile) && save(root/"mode","online") && !credential(true).empty());
+        response="idle";
+        loginResult=uploadResult="ok";
+        method.clear();
+        game("game_auth","",true);
+    };
+    const auto scan=[&](const char* id){return kiki_ic_service_accept_scan(cache.get(),id)!=0;};
+    const auto login=[&]{
+        check(scan(uuid.c_str()));
+        game("player_auth?user_uuid="+uuid,"",true);
+    };
+    // Boot authentication, a scan eleven seconds later, then no second
+    // player_auth. A cached player or an unread QR by itself cannot upload.
+    open("boot","DEADPOOL_LE");
+    check(save(root/"local_ic"/"achievement_library"/"DEADPOOL"/"achievements.json",
+        R"({"schema_version":1,"game_id":"DEADPOOL","achievements":[{"key":"SHOT","objective":"OB_SHOT","title":"Shot","description":"Hit","category":"Basic","points":1,"image":{"file":"demo.png"}}]})"));
+    const auto play="{\"user_uuid\":\""+uuid+"\",\"session_uuid\":\""+other+
+        "\",\"player_number\":2,\"ball_number\":1,\"score\":1200,\"achievements\":[{\"achievement_key\":\"SHOT\",\"completed\":true}]}";
+    game("player_auth?user_uuid="+uuid,"",true);
+    game("session_update",play,true);
+    check(scan(uuid.c_str()));
+    kiki_ic_service_scan_consumed(cache.get(),other.c_str());
+    game("session_update",play,true);
+    check(!fs::exists(root/"outbox"));
+    kiki_ic_service_scan_consumed(cache.get(),uuid.c_str());
+    game("session_update",play,true);
+    check(std::distance(fs::directory_iterator(root/"outbox"),fs::directory_iterator{})==2);
+    Connection client;
+    kiki_host_ic_pair_state results{};
+    results.abi=KIKI_HOST_ABI;
+    results.size=sizeof(results);
+    auto dashboard=[&]{
+        check(!kiki_host_ic_pair(KIKI_IC_RESULTS,"dashboard",&results));
+        return std::string(results.avatar);
+    };
+    response="records\n";
+    const auto before=dashboard();
+    check(request==uuid+"\tdated" && std::strstr(results.message,"pending") &&
+          before.find("\taward\tSHOT\t")!=before.npos && before.find("\treported\t1200")!=before.npos);
+    response="idle";
+    client.tick(run,uuid,scan);
+    check(method=="progress" && request.find("\taward\tSHOT\t")!=request.npos && fs::is_empty(root/"outbox"));
+    response="records\nDEADPOOL_LE\taward\tSHOT\t1700000000\nDEADPOOL_LE\tfinal\t4500\t"+other+"\t2\t3\t1700000000\n";
+    const auto merged=dashboard();
+    check(merged.find("reported")==merged.npos && merged.find("final\t4500")!=merged.npos &&
+          merged.find("SHOT\t1700000000")!=merged.npos && merged.find("SHOT")==merged.rfind("SHOT"));
+    response.clear();
+    check(dashboard()==merged && std::strstr(results.message,"Offline"));
+    kiki_ic_profile_cache_flush(cache.get());
+    game("session_update",play,true);
+    check(fs::is_empty(root/"outbox"));
+
+    const std::string dnd="DUNGEONS_AND_DRAGONS_LE";
+    open("first",dnd);
+    const std::string slot="DND-offline-player-1-GS00";
+    const auto get="/api/v1/game/data_retrieve";
+    const auto put="/api/v1/game/data_store";
+    const auto prop="/api/v2/game/player_properties?user_uuid="+uuid;
+    const std::string saveGame=R"({"key":"DND-offline-player-1-GS00","payload":{"gold":9007199254740993},"opaque_seq":99,"session_id":42})";
+    const std::string query="{\"key\":\""+slot+"\"}";
+    const std::string properties=R"({"player_properties":{"property_list":{"xp":77}},"property_checksum":"checked"})";
+    login();
+    game(put,saveGame,true);
+    game(put,R"({"data":[1,2],"items":[3],"persistent_player_data":{"flag":true}})",true);
+    game(prop,properties,true);
+    const auto queued=progress::pending(uuid);
+    check(queued.size()==3);
+    progress::Snapshot remote;
+    for (const auto& [id,c]:queued) {
+        check(c.base=="0" && c.player==uuid && c.game==dnd && token32(c.login));
+        check(c.data.find("opaque_seq")==c.data.npos && c.data.find("session_id")==c.data.npos &&
+              c.data.find("user_uuid")==c.data.npos && c.data.find("achievements")==c.data.npos);
+        remote[c.key]={c.revision,c.data};
+    }
+    const auto packed=progress::encode(remote,uuid,dnd);
+    progress::Snapshot decoded;
+    check(progress::decode(packed,uuid,dnd,decoded) && decoded.size()==3);
+    check(!progress::decode(packed,other,dnd,decoded) && !progress::decode(packed,uuid,"VENOM_PRO",decoded));
+    check(!progress::decode(packed.substr(0,packed.size()-1),uuid,dnd,decoded));
+    check(!progress::decode(packed+packed,uuid,dnd,decoded));
+    Connection upload;
+    saveResult.clear();
+    upload.tick(run,uuid,scan);
+    check(method=="save-write" && progress::pending(uuid).size()==3);
+    const auto lost=request;
+    saveResult="saved";
+    upload.tick(run,uuid,scan);
+    check(request==lost && progress::pending(uuid).size()==2);
+    upload.tick(run,uuid,scan);
+    upload.tick(run,uuid,scan);
+    check(progress::pending(uuid).empty());
+    check(read(progress::snapshotFile(uuid,uuid,dnd))==packed);
+
+    open("second",dnd);
+    Connection peer(dnd);
+    saveReply=packed;
+    peer.tick(run,uuid,scan,true);
+    check(method=="testing" && !fs::exists(progress::area(uuid)));
+    peer.tick(run,uuid,scan);
+    check(method=="save-read" && request==run+"\t"+uuid+"\t-\t"+dnd);
+    check(game(get,query,true)=="{}");
+    check(scan(uuid.c_str()));
+    const auto auth=game("player_auth?user_uuid="+uuid,"",true);
+    check(auth.find("\"xp\":77")!=auth.npos && auth.find("checked")!=auth.npos);
+    check(game(get,query,true)=="{\""+slot+"\":{\"gold\":9007199254740993}}");
+    check(game(get,"{}",true).find("\"items\":[3]")!=std::string::npos);
+    check(game(get,R"({"key":"DND-offline-player-1-GS07"})",true)=="{}");
+    check(game(std::string(get)+"?user_uuid="+other,query,true)=="{}");
+    check(progress::pending(uuid).empty());
+    game(prop,R"({"properties":{"level":8}})",true);
+    const auto modified=progress::pending(uuid);
+    check(modified.size()==1 && modified.begin()->second.base==remote.at("properties").revision &&
+          modified.begin()->second.data.find("\"xp\":77")!=std::string::npos);
+    saveResult="conflict";
+    peer.tick(run,uuid,scan);
+    check(fs::exists(progress::area(uuid)/"outbox"/(modified.begin()->first+".conflict")));
+    check(read(progress::snapshotFile(uuid,uuid,dnd))==packed);
+    const auto stillLocal=game(prop,"",true);
+    check(stillLocal.find("\"level\":8")!=stillLocal.npos);
+
+    // Two simultaneous logins can save the same campaign slot without
+    // either player seeing the other's data. An unidentified write must
+    // never be assigned to the last player scanned.
+    open("shared",dnd);
+    const auto props="/api/v2/game/player_properties";
+    check(save(root/"local_ic"/"player_store.conf","missing-roster.json"));
+    login();
+    game(props,properties,true);
+    check(progress::pending(uuid).size()==1);
+    const auto grant=randomHex(16);
+    const auto guest=other+"\tAlice\tALI\tFox\talice";
+    check(kiki_ic_offer_guest(cache.get(),uuid.c_str(),guest.c_str(),grant.c_str()));
+    check(scan(other.c_str()));
+    currentPlayer=other;
+    game("player_auth?user_uuid="+other,"",true);
+    const auto guestProp=std::string(props)+"?user_uuid="+other;
+    game(guestProp,R"({"properties":{"level":9}})",true);
+    game(std::string(put)+"?user_uuid="+uuid,saveGame,true);
+    game(std::string(put)+"?user_uuid="+other,
+         R"({"key":"DND-offline-player-1-GS00","payload":{"gold":2}})",true);
+    check(progress::pending(uuid).size()==4);
+    const auto alien="{\"user_uuid\":\""+uuid+"\",\"properties\":{\"mixed\":true}}";
+    game(guestProp,alien,true,400);
+    game(props,R"({"properties":{"mixed":true}})",true,400);
+    game(put,saveGame,true,400);
+    game(get,query,true,400);
+    check(progress::pending(uuid).size()==4);
+    const auto ownerProps=game(prop,"",true),guestProps=game(guestProp,"",true);
+    check(ownerProps.find("\"xp\":77")!=ownerProps.npos && ownerProps.find("level")==ownerProps.npos);
+    check(guestProps.find("\"level\":9")!=guestProps.npos && guestProps.find("mixed")==guestProps.npos);
+    check(game(std::string(get)+"?user_uuid="+uuid,query,true).find("9007199254740993")!=std::string::npos);
+    check(game(std::string(get)+"?user_uuid="+other,query,true).find("\"gold\":2")!=std::string::npos);
+    for (const auto& [id,c]:progress::pending(uuid)) {
+        check(c.player==uuid || c.player==other);
+        check((c.player==other)==(c.login==grant));
+        check(c.data.find("mixed")==c.data.npos);
+    }
+
+    // No scan, no activity. Never infer a paired upload from a selected
+    // player, local-only table, or offline/test play.
+    open("local","VENOM_PRO");
+    game(prop,properties,true);
+    check(progress::pending(uuid).empty());
+    login();
+    game(prop,properties,false);
+    check(progress::pending(uuid).empty());
+    check(save(root/"mode","local"));
+    game(prop,properties,true);
+    check(progress::pending(uuid).empty());
+    check(save(root/"mode","online"));
+    localOnly=true;
+    game(put,saveGame,true);
+    localOnly=false;
+    check(progress::pending(uuid).empty());
+    root=base;
 }
 #endif
 
@@ -243,7 +438,7 @@ int main() {
         check(!fs::exists(local/"missing-roster.json"));
         check(!fs::is_empty(root/"outbox"));
         const auto earned=read(fs::directory_iterator(root/"outbox")->path());
-        check(earned.substr(0,37)==uuid+"\t" && earned.substr(69)=="\tDEMO_PREMIUM\taward\tBALL");
+        check(earned.substr(0,37)==uuid+"\t" && earned.substr(69).find("\tDEMO_PREMIUM\taward\tBALL\t")==0 && split(earned).size()==6);
         check(earned.substr(37,32)==best.substr(37,32));
         client.tick(run,uuid,login);
         const auto grant=randomHex(16);
@@ -428,6 +623,9 @@ int main() {
               result.state==KIKI_IC_CLOSED && linked().uuid.empty() && credential(false)==key);
         check(!Profile::parse(uuid+"\tName\tACE\t"+std::string(49152,'a')+"\tuser").uuid.empty());
         check(Profile::parse(uuid+"\tName\tACE\t"+std::string(49153,'a')+"\tuser").uuid.empty());
+#ifdef KIKI_IC_GAME_FIXTURE
+        roaming(uuid,data,ticket);
+#endif
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         rc=1;

@@ -274,6 +274,8 @@ struct kiki_runtime {
 	uint8_t qr_scan_chunks_complete;
 	uint64_t qr_scan_sequence;
 	uint64_t qr_scan_completed_sequence;
+	/* Ephemeral attribution only. Never checkpoint or restore a web login. */
+	char qr_linked_uuid[KIKI_PLAYER_UUID_CAPACITY];
 	atomic_uint qr_guest_notification_state;
 	atomic_uint qr_guest_notification_failures;
 	FILE *game_file;

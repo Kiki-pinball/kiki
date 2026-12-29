@@ -56,6 +56,71 @@ static std::string remoteRows(const std::string& data) {
     return result;
 }
 
+// The cabinet learns results before the service does. Combine the owner's
+// private display index with the service reply, never with a local roster.
+// Neither source is used to manufacture uploads.
+static std::string dashboardRows(const std::string& uuid,const std::string& remote) {
+    using Fields=std::vector<std::string>;
+    std::map<std::string,Fields> sessions,awards,scores;
+    std::istringstream input(remote+"\n"+recent(uuid,true,remoteGame,true));
+    std::string row;
+    auto newer=[](const auto& a,const auto& b) { return a.size()==b.size()?a>b:a.size()>b.size(); };
+    while (std::getline(input,row)) {
+        const auto f=split(row,8);
+        if (f.size()<3 || !remoteGame(f[0]) || f[2].empty()) continue;
+        if (f[1]=="award" && (f.size()==3 || f.size()==4)) {
+            auto& key=awards[f[0]+"\t"+f[2]];
+            if (key.empty() || (key.size()==3 && f.size()==4)) key=f;
+        } else if (f[1]=="score" && f.size()==3) {
+            auto& best=scores[f[0]];
+            if (best.empty() || newer(f[2],best[2])) best=f;
+        } else if (f.size()==7 && (f[1]=="final" || f[1]=="aborted" || f[1]=="reported")) {
+            auto& game=sessions[f[0]+"\t"+f[3]+"\t"+f[4]];
+            if (game.empty() || ((game[1]=="reported")!=(f[1]=="reported") ?
+                game[1]=="reported" : newer(f[6],game[6]))) game=f;
+        }
+    }
+    std::vector<Fields> sorted;
+    for (const auto& item:sessions) sorted.push_back(item.second);
+    std::sort(sorted.begin(),sorted.end(),[&](const auto& a,const auto& b){return newer(a[6],b[6]);});
+    std::string result;
+    auto append=[&](const Fields& fields) {
+        std::string line;
+        for (const auto& f:fields) line+=(line.empty()?"":"\t")+f;
+        if (result.size()+line.size()+1<=49152) result+=line+"\n";
+    };
+    for (size_t n=0;n<32 && n<sorted.size();++n) append(sorted[n]);
+    for (const auto& item:scores) append(item.second);
+    for (const auto& item:awards) append(item.second);
+    return result;
+}
+
+static std::string syncStatus(const std::string& uuid,bool reached,bool empty) {
+    unsigned queued=0, held=0;
+    std::error_code ec;
+    for (const auto& root : {directory(),progress::area(uuid)}) {
+        for (const auto& entry:fs::directory_iterator(root/"outbox",ec)) {
+            const auto ext=entry.path().extension();
+            const bool result=root==directory();
+            const bool pending=ext==(result?".result":".save");
+            if (!pending && ext!=".rejected" && ext!=".conflict") continue;
+            if (result && entry.path().filename().string().compare(0,37,uuid+"-")) continue;
+            const auto data=read(entry.path(),result?1024:progress::payloadLimit+321);
+            if (data.compare(0,37,uuid+"\t")) continue;
+            const auto fields=split(data,4);
+            if (fields.size()<3 || !remoteGame(fields[2])) continue;
+            if (pending) ++queued;
+            else ++held;
+        }
+    }
+    if (!queued && !held) return !reached ? "Offline. Showing reports saved on this cabinet." :
+        empty ? "No synced results yet." : "Synced with Kiki IC";
+    std::string status=reached?"Online":"Offline";
+    if (queued) status+=" · "+std::to_string(queued)+" pending";
+    if (held) status+=" · "+std::to_string(held)+" not synced";
+    return status;
+}
+
 // Cache the optional cabinet label separately so older readers can still
 // open the five-field offline profile and a game scan can refresh that profile.
 static std::string label(const std::string& uuid) {
@@ -84,15 +149,21 @@ static int32_t cabinetTools(uint32_t action, const std::string& argument, kiki_h
         return done(out.seconds ? "Kiki IC" : "Local players");
     }
     if (action==KIKI_IC_RESULTS) {
-        const bool account=argument=="paired" || argument=="synced";
+        const bool dashboard=argument=="dashboard";
+        const bool fetch=argument=="synced" || dashboard;
+        const bool account=argument=="paired" || fetch;
         const auto uuid=account ? linked().uuid : argument;
         if (!identifier(uuid)) return KIKI_HOST_NOT_FOUND;
         std::strcpy(out.uuid,uuid.c_str());
-        if (argument=="synced" && !online()) return KIKI_HOST_NOT_FOUND;
-        if (argument=="synced") {
+        if (fetch && !online()) return KIKI_HOST_NOT_FOUND;
+        if (fetch) {
             const auto token=credential(false);
             if (!token.empty()) {
-                const auto reply=exchange(token,"records",uuid);
+                auto reply=exchange(token,"records",dashboard ? uuid+"\tdated" : uuid);
+                // Older services only accept the UUID. A capability mismatch
+                // must not disconnect the cabinet.
+                if (dashboard && reply=="changed" && online() && linked().uuid==uuid)
+                    reply=exchange(token,"records",uuid);
                 if (!online() || linked().uuid!=uuid) return KIKI_HOST_NOT_FOUND;
                 if (reply=="unlinked" || reply=="changed") {
                     forgetConnection(uuid);
@@ -100,12 +171,24 @@ static int32_t cabinetTools(uint32_t action, const std::string& argument, kiki_h
                 }
                 if (reply.compare(0,8,"records\n")==0 && reply.size()<=sizeof(out.avatar)+7 &&
                     reply.find('\0')==std::string::npos) {
-                    const auto rows=remoteRows(reply.substr(8));
+                    auto rows=remoteRows(reply.substr(8));
+                    if (dashboard) {
+                        save(history(uuid,true)/"records.cache","records\n"+rows);
+                        rows=dashboardRows(uuid,rows);
+                    }
                     if (rows.size()>=sizeof(out.avatar)) return KIKI_HOST_FAILED;
                     std::strcpy(out.avatar,rows.c_str());
+                    if (dashboard) return done(syncStatus(uuid,true,rows.empty()).c_str());
                     return done(*out.avatar ? "Synced with Kiki IC" : "No synced results yet.");
                 }
             }
+        }
+        if (dashboard) {
+            if (!online() || linked().uuid!=uuid) return KIKI_HOST_NOT_FOUND;
+            const auto cached=read(history(uuid,true)/"records.cache");
+            const auto rows=dashboardRows(uuid,cached.compare(0,8,"records\n") ? "" : cached.substr(8));
+            std::strcpy(out.avatar,rows.c_str());
+            return done(syncStatus(uuid,false,rows.empty()).c_str());
         }
         auto rows=recent(uuid,account,remoteGame);
         if (account) rows=remoteRows(rows);

@@ -71,6 +71,7 @@ int kiki_ic_service_linked_uuid(kiki_ic_profile_cache_t *cache, const char *valu
 /* Record an explicit scan only after the scanner has accepted its payload.
  * A game-auth request alone cannot qualify a user for upload. */
 int kiki_ic_service_accept_scan(kiki_ic_profile_cache_t *cache, const char *value);
+void kiki_ic_service_scan_consumed(kiki_ic_profile_cache_t *cache, const char *uuid);
 
 /* Internal host-neutral shared-store reader for QR identity resolution.
  * 1: resolved; 0: no shared store configured (legacy behavior); -1: error.

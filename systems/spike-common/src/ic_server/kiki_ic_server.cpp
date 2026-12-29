@@ -1,7 +1,7 @@
 // On-disk contract for <state_path>/local_ic: see README.md in this directory.
 #include "ic_server/kiki_ic_service.h"
 #include "ic_server/achievement_json.h"
-#include "ic/store.hpp"
+#include "ic/progress.hpp"
 #include "ic/players.hpp"
 
 extern "C" {
@@ -41,9 +41,11 @@ struct kiki_ic_profile_cache {
     // A device session spans games. Only the game assigns slots and ends
     // logins. These credentials qualify explicitly attributed reports only.
     struct Guest { kiki::ic::Profile profile; std::string owner, grant; bool offered = false; };
-    std::mutex guestMutex;
+    std::mutex guestMutex, progressMutex;
+    std::map<std::pair<std::string,std::string>,kiki::ic::progress::Snapshot> progress;
     std::map<std::string, Guest> guests;
     std::map<std::string, std::string> scans;
+    std::pair<std::string,std::string> cachedAuth;
     std::map<std::string, std::pair<std::string, std::string>> logins;
     Guest guest(const std::string &uuid, const std::string &owner) {
         std::lock_guard<std::mutex> lock(guestMutex);
@@ -1726,8 +1728,94 @@ PlayerState readVersionPlayerState(const Context &ctx, const std::string &player
     return PlayerState{};
 }
 
+// A snapshot requires both a confirmed scan and the corresponding
+// game authentication, in either order. Never infer an online player from
+// the local profile editor, an anonymous report or another player's slot.
+static bool portableTarget(const Context& ctx,const std::string& uuid,bool explicitPlayer) {
+    if (!ctx.authenticated(uuid) || ctx.paired.uuid!=kiki::ic::linked().uuid) return false;
+    if (explicitPlayer) return true;
+    // Some campaign actions omit the UUID. Only the single, unambiguous
+    // player attached by the running game can own such a request.
+    if (configValue(ctx,"player1_uuid","")!=uuid) return false;
+    std::lock_guard<std::mutex> lock(ctx.profile_cache->guestMutex);
+    return ctx.profile_cache->logins.size()==1;
+}
+
+static std::string portableData(const Context& ctx,const std::string& uuid,const std::string& slot,
+                                bool explicitPlayer=true) {
+    if (!portableTarget(ctx,uuid,explicitPlayer)) return {};
+    std::lock_guard<std::mutex> lock(ctx.profile_cache->progressMutex);
+    auto& games=ctx.profile_cache->progress;
+    auto player=games.find({uuid,ctx.game_id});
+    if (player==games.end()) try {
+        player=games.emplace(std::make_pair(uuid,ctx.game_id),
+            kiki::ic::progress::begin(ctx.paired.uuid,uuid,ctx.game_id)).first;
+    } catch (...) { return {}; }
+    const auto it=player->second.find(slot);
+    return it==player->second.end() ? std::string{} : it->second.data;
+}
+
+static void queueProgress(const Context& ctx,const std::string& uuid,const std::string& slot,
+                          const std::string& data,bool explicitPlayer) noexcept {
+    try {
+        if (!portableTarget(ctx,uuid,explicitPlayer)) return;
+        const auto login=ctx.login(uuid);
+        std::lock_guard<std::mutex> lock(ctx.profile_cache->progressMutex);
+        auto& games=ctx.profile_cache->progress;
+        auto player=games.find({uuid,ctx.game_id});
+        if (player==games.end())
+            player=games.emplace(std::make_pair(uuid,ctx.game_id),
+                kiki::ic::progress::begin(ctx.paired.uuid,uuid,ctx.game_id)).first;
+        if (!kiki::ic::progress::enqueue(player->second,ctx.paired.uuid,uuid,login,ctx.game_id,slot,data)) {
+            player->second.erase(slot); // Fall back to the committed local data.
+            std::fprintf(stderr,"[ic_server] Player progress retained locally; queue unavailable\n");
+        }
+    } catch (...) {
+        std::fprintf(stderr,"[ic_server] Player progress retained locally; queue unavailable\n");
+    }
+}
+
+static void restoreProperties(const Context& ctx,const std::string& uuid,PlayerState& state) {
+    const auto bytes=portableData(ctx,uuid,"properties");
+    std::vector<JsonObjectMember> members;
+    if (bytes.empty() || !AchievementJsonSyntax(bytes).valid() ||
+        !parseJsonObjectMembers(bytes,members) || members.size()!=3) return;
+    const auto persistent=topLevelValue(members,"persistent_player_data");
+    const auto props=topLevelValue(members,"properties");
+    const auto checksum=topLevelValue(members,"property_checksum");
+    if (persistent.empty() || persistent.front()!='{' || persistent.size()>=kPlayerDataJsonCapacity ||
+        props.empty() || props.front()!='{' || props.size()>=kPlayerPropertiesJsonCapacity ||
+        checksum.empty() || checksum.size()>=kPlayerChecksumJsonCapacity) return;
+    state.persistent_player_data=persistent;
+    state.properties=props;
+    state.property_checksum=checksum;
+}
+
+static void acceptPlayerLogin(const Context& ctx,const std::string& uuid) {
+    if (ctx.local_players_only || !ctx.profile_cache || !ctx.record_scores || ctx.requested_player_uuid!=uuid ||
+        !ctx.account(uuid) || !kiki::ic::online()) return;
+    const auto id=uuid==ctx.paired.uuid ? kiki::ic::randomHex(16) :
+        ctx.profile_cache->guest(uuid,ctx.paired.uuid).grant;
+    if (!kiki::ic::token32(id)) return;
+    {
+        std::lock_guard<std::mutex> lock(ctx.profile_cache->guestMutex);
+        auto& scans=ctx.profile_cache->scans;
+        const auto request=scans.find(uuid);
+        if (request==scans.end() || request->second!=ctx.paired.uuid) {
+            // Some titles authenticate the paired profile while booting,
+            // then reuse it after a scan. This alone does not qualify play.
+            if (uuid==ctx.paired.uuid) ctx.profile_cache->cachedAuth={uuid,id};
+            return;
+        }
+        if (uuid==ctx.paired.uuid) ctx.profile_cache->cachedAuth={};
+        ctx.profile_cache->logins[uuid]={ctx.paired.uuid,id};
+        scans.erase(request);
+    }
+}
+
 PlayerState readPlayerState(const Context &ctx, const std::string &playerUuid) {
     PlayerState state = readVersionPlayerState(ctx, playerUuid);
+    restoreProperties(ctx,effectivePlayerUuid(ctx,playerUuid),state);
     synchronizeAchievementHistory(ctx, effectivePlayerUuid(ctx, playerUuid), state, false);
     state.achievements = recognizedAchievementUpdates(ctx, state.achievements);
     return state;
@@ -1836,12 +1924,11 @@ bool mergeSessionAchievements(const Context &ctx, const std::string &body) {
     return true;
 }
 
-bool mergePlayerPropertiesStore(const Context &ctx, const std::string &playerUuid,
-                                const std::string &postBody) {
+bool mergePlayerPropertiesStore(const Context &ctx, const std::string &uuid,
+                                const std::string &postBody, bool named) {
     if (postBody.empty()) return false;
-    const std::string postedUuid = playerUuidFromJson(postBody);
-    const std::string uuid = effectivePlayerUuid(ctx, playerUuid.empty() ? postedUuid : playerUuid);
     PlayerState current = readStoredPlayerState(ctx, uuid);
+    restoreProperties(ctx,uuid,current);
     PlayerState update = extractPlayerState(postBody);
 
     std::string mergedProperties;
@@ -1893,7 +1980,13 @@ bool mergePlayerPropertiesStore(const Context &ctx, const std::string &playerUui
     }
     if (update.property_checksum != "\"offline-empty\"")
         current.property_checksum = update.property_checksum;
-    return writePlayerState(ctx, uuid, current);
+    if (!writePlayerState(ctx, uuid, current)) return false;
+    if (!jsonObjectIsEmpty(update.properties) || !jsonObjectIsEmpty(update.persistent_player_data)) {
+        const auto data="{\"persistent_player_data\":"+current.persistent_player_data+
+            ",\"properties\":"+current.properties+",\"property_checksum\":"+current.property_checksum+"}";
+        queueProgress(ctx,uuid,"properties",data,named);
+    }
+    return true;
 }
 
 using DataStoreFields = std::map<std::string, std::string>;
@@ -1993,6 +2086,50 @@ std::string dataStoreUuid(std::string uuid) {
     return uuid;
 }
 
+// A linked player needs no entry in the local roster. Once multiple
+// accounts are playing, the most recent scan cannot identify a save.
+// Reject that ambiguity before reading or replacing either player's data.
+static std::string implicitProgressOwner(const Context &ctx) {
+    const auto player=configValue(ctx,"player1_uuid","");
+    if (!ctx.authenticated(player)) return {};
+    if (!portableTarget(ctx,player,false)) throw DataStoreRequestError();
+    return player;
+}
+
+static std::string propertiesOwner(const Context &ctx,const Request &input,bool &named) {
+    if (ctx.local_players_only || !ctx.record_scores || ctx.paired.uuid.empty() || !kiki::ic::online()) {
+        auto uuid=queryValue(input.url,"user_uuid");
+        if (uuidIsEmptyOrZero(uuid) && !input.body.empty()) uuid=playerUuidFromJson(input.body);
+        return effectivePlayerUuid(ctx,uuid);
+    }
+    // Only the request envelope can identify a player. Opaque game
+    // properties may contain UUIDs, including those of other players.
+    auto uuid=ctx.requested_player_uuid;
+    const auto identify=[&](const std::vector<JsonObjectMember>& fields) {
+        const auto raw=topLevelValue(fields,"user_uuid");
+        if (raw.empty() || raw=="null") return;
+        std::string id;
+        if (!dataStoreString(raw,id)) throw DataStoreRequestError();
+        if (uuidIsEmptyOrZero(id)) return;
+        id=dataStoreUuid(id);
+        if (!uuid.empty() && id!=uuid) throw DataStoreRequestError();
+        uuid=id;
+    };
+    if (!input.body.empty()) {
+        std::vector<JsonObjectMember> fields,user,profile;
+        if (!parseJsonObjectMembers(input.body,fields)) throw DataStoreRequestError();
+        identify(fields);
+        if (parseJsonObjectMembers(topLevelValue(fields,"profile"),profile)) identify(profile);
+        if (parseJsonObjectMembers(topLevelValue(fields,"user"),user)) {
+            identify(user);
+            if (parseJsonObjectMembers(topLevelValue(user,"profile"),profile)) identify(profile);
+        }
+    }
+    named=!uuid.empty();
+    if (!named) uuid=implicitProgressOwner(ctx);
+    return effectivePlayerUuid(ctx,uuid);
+}
+
 std::string dataStoreOwner(const Context &ctx, const std::string &requested,
                            const DataStoreFields &fields) {
     std::string posted;
@@ -2008,15 +2145,21 @@ std::string dataStoreOwner(const Context &ctx, const std::string &requested,
     // A campaign request may omit its owner. Use the runtime identity
     // captured for this request before consulting the cabinet default.
     // Selecting another player in the UI must not redirect a running save.
+    const auto linked=implicitProgressOwner(ctx);
+    if (!linked.empty()) return linked;
     const auto player = configValue(ctx, "player1_uuid", "");
     return dataStoreUuid(player.empty() ? offlinePlayerUuid(ctx) : player);
 }
 
-std::string dataStoreRelative(const std::string &uuid, const std::string &key) {
+std::string progressSlot(const std::string &key) {
+    if (key.empty()) return "default";
     char digest[KIKI_SHA256_HEX_CAPACITY];
-    kiki_sha256_hex(key.data(), key.size(), digest);
-    return "player_data/" + uuid + ".data_store.d/" +
-        (key.empty() ? "default" : std::string(digest)) + ".json";
+    kiki_sha256_hex(key.data(),key.size(),digest);
+    return digest;
+}
+
+std::string dataStoreRelative(const std::string &uuid, const std::string &key) {
+    return "player_data/" + uuid + ".data_store.d/" + progressSlot(key) + ".json";
 }
 
 void openDataStore(const Context &ctx, const std::string &uuid, HistoryLock &guard) {
@@ -2163,6 +2306,16 @@ bool writeDataStore(const Context &ctx, const std::string &playerUuid,
     if (!failed && kiki_host_fs_rename(&guard.root, staged.c_str(), relative.c_str(), 1) != 0)
         failed = true;
     if (failed) (void)kiki_host_fs_unlink(&guard.root, staged.c_str());
+    else if (ctx.authenticated(uuid)) {
+        const bool named=!playerUuid.empty() || (fields.count("user_uuid") && fields.at("user_uuid")!=R"("")");
+        if (!key.empty()) {
+            queueProgress(ctx,uuid,progressSlot(key),"{\"payload\":"+valueOr(fields,"payload")+"}",named);
+        } else if (fields.count("data") || fields.count("items") || fields.count("persistent_player_data")) {
+            queueProgress(ctx,uuid,"default","{\"data\":"+valueOr(fields,"data","{}")+
+                ",\"items\":"+valueOr(fields,"items","[]")+",\"persistent_player_data\":"+
+                valueOr(fields,"persistent_player_data","{}")+"}",named);
+        }
+    }
     return !failed;
 }
 
@@ -2175,7 +2328,17 @@ Response retrieveDataStore(const Context &ctx, const Request &input) {
     HistoryLock guard;
     openDataStore(ctx, uuid, guard);
     DataStoreFields stored;
-    const bool found = readDataStore(guard, uuid, key, stored);
+    bool found = readDataStore(guard, uuid, key, stored);
+    const bool named=!ctx.requested_player_uuid.empty() || (fields.count("user_uuid") && fields.at("user_uuid")!=R"("")");
+    const auto remote=portableData(ctx,uuid,progressSlot(key),named);
+    DataStoreFields portable,payload;
+    if (!remote.empty() && remote.size()<kPlayerDataJsonCapacity && dataStoreFields(remote,portable) &&
+        (key.empty() ? (portable.size()==3 && portable.count("data") && portable.count("items") &&
+                        portable.count("persistent_player_data")) :
+                       (portable.size()==1 && dataStoreFields(valueOr(portable,"payload"),payload)))) {
+        stored=std::move(portable);
+        found=true;
+    }
     if (!key.empty()) {
         // D&D LE 1.10.0's action 0x35 caches object-valued root members by
         // their key. It consumes the saved payload, not the store envelope.
@@ -2451,6 +2614,8 @@ Response handleRequest(const Context &ctx, const Request &req) {
             configuredColor = configValue(ctx, "player1_color", kDefaultPlayerColor);
         const std::string color = backgroundColorJson(configuredColor);
         const AvatarInfo avatar = selectedAvatar(ctx);
+        acceptPlayerLogin(ctx,playerUuid);
+        restoreProperties(ctx,playerUuid,state);
         r.body = "{\"success\":true,\"authorized\":true,\"code\":\"SUCCESS\","
                  "\"descriptor_version\":1,\"machine_uuid\":\"" + jsonEscape(machineUuid) +
                  "\",\"user_uuid\":\"" + jsonEscape(playerUuid) + "\",\"user\":{"
@@ -2476,20 +2641,6 @@ Response handleRequest(const Context &ctx, const Request &req) {
                  "\"property_checksum\":" + state.property_checksum + ","
                  "\"groups\":{\"insider\":true,\"all_access\":false,"
                  "\"pro_account\":false,\"team_stern\":false}}}";
-        if (!ctx.local_players_only && ctx.profile_cache && ctx.record_scores && !ctx.requested_player_uuid.empty() &&
-            ctx.account(playerUuid) && kiki::ic::online()) {
-            const auto id = playerUuid == ctx.paired.uuid ? kiki::ic::randomHex(16)
-                : ctx.profile_cache->guest(playerUuid, ctx.paired.uuid).grant;
-            if (kiki::ic::token32(id)) {
-                std::lock_guard<std::mutex> lock(ctx.profile_cache->guestMutex);
-                auto& scans = ctx.profile_cache->scans;
-                const auto request = scans.find(playerUuid);
-                if (request != scans.end() && request->second == ctx.paired.uuid) {
-                    ctx.profile_cache->logins[playerUuid] = {ctx.paired.uuid, id};
-                    scans.erase(request);
-                }
-            }
-        }
         return r;
     }
 
@@ -2507,12 +2658,10 @@ Response handleRequest(const Context &ctx, const Request &req) {
         std::string gameTitle = queryValue(url, "game_title");
         if (gameTitle.empty()) gameTitle = jsonStringValue(req.body, "game_title");
         if (gameTitle.empty()) gameTitle = gameTitleCode(ctx);
-        std::string playerUuid = queryValue(url, "user_uuid");
-        if (uuidIsEmptyOrZero(playerUuid) && !req.body.empty())
-            playerUuid = playerUuidFromJson(req.body);
-        playerUuid = effectivePlayerUuid(ctx, playerUuid);
+        bool named=false;
+        const std::string playerUuid=propertiesOwner(ctx,req,named);
         if (!req.body.empty() &&
-            !mergePlayerPropertiesStore(ctx, playerUuid, req.body))
+            !mergePlayerPropertiesStore(ctx, playerUuid, req.body, named))
             return persistenceFailure();
         std::string machineUuid = offlineMachineUuid(ctx, queryValue(url, "machine_uuid"));
         if (!machineRegistered(ctx)) {
@@ -2848,8 +2997,13 @@ extern "C" void kiki_ic_profile_cache_flush(kiki_ic_profile_cache_t *cache) {
     {
         std::lock_guard<std::mutex> lock(cache->guestMutex);
         cache->scans.clear();
+        cache->cachedAuth={};
         cache->logins.clear();
         cache->guests.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(cache->progressMutex);
+        cache->progress.clear();
     }
     if (!cache->refresh) return;
     try {
@@ -2986,6 +3140,22 @@ extern "C" int kiki_ic_service_accept_scan(kiki_ic_profile_cache_t *cache, const
         cache->scans[value]=owner;
         return 1;
     } catch (...) { return 0; }
+}
+
+// Called by the reader only after its last byte was consumed. No network
+// or filesystem work on this path. A queued, discarded or partially read
+// scan must never activate an identity the game cached while booting.
+extern "C" void kiki_ic_service_scan_consumed(kiki_ic_profile_cache_t *cache, const char *uuid) {
+    if (!cache || !uuid || !*uuid) return;
+    try {
+        std::lock_guard<std::mutex> lock(cache->guestMutex);
+        auto scan=cache->scans.find(uuid);
+        if (scan==cache->scans.end() || scan->second!=uuid || cache->cachedAuth.first!=uuid ||
+            !kiki::ic::token32(cache->cachedAuth.second)) return;
+        cache->logins[uuid]=cache->cachedAuth;
+        cache->cachedAuth={};
+        cache->scans.erase(scan);
+    } catch (...) {} // A failed login must not disrupt the scan reader.
 }
 
 extern "C" int kiki_ic_offer_guest(kiki_ic_profile_cache_t *cache, const char *owner,

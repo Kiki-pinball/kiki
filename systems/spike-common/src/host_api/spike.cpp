@@ -23,6 +23,7 @@ class GraphicsLinked final : public Linked {
 public:
     ic::Connection connection;
     bool enableIC = false, testing = true;
+    const char* gameId = nullptr;
     using Linked::Linked;
 
     int32_t start() noexcept override {
@@ -32,7 +33,7 @@ public:
                 return kiki_runtime_queue_qr_scan(device(), uuid) == KIKI_STATUS_OK;
             }, [this](const char* owner, const char* data, const char* grant) {
                 return kiki_spike_offer_guest(device(), owner, data, grant) != 0;
-            });
+            }, gameId);
         }
         return rc;
     }
@@ -163,6 +164,7 @@ int32_t open_spike(const kiki_host_profile &profile, const kiki_host_options &op
     api.read_rule = &kiki_runtime_read_switch_rule;
     auto* linked = new (std::nothrow) GraphicsLinked(runtime, api, false);
     if (linked) {
+        linked->gameId = profile.game_id;
         linked->testing = !(options.flags & KIKI_HOST_OPTION_RECORD_SCORES);
         // A paired Run ROM can identify itself as a test even with the
         // simulated card reader off. Local mode still does no networking.

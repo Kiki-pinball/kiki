@@ -1962,6 +1962,7 @@ static int32_t runtime_prepare_qr_scan(
 
 void runtime_clear_qr_scan_locked(kiki_runtime_t *runtime)
 {
+	runtime->qr_linked_uuid[0] = 0;
 	memset(runtime->qr_scan, 0, sizeof(runtime->qr_scan));
 	runtime->qr_scan_length = 0;
 	runtime->qr_scan_consumed = 0;
@@ -2033,6 +2034,10 @@ static size_t runtime_read_qr_chunk(
 		if (runtime->qr_scan_consumed == runtime->qr_scan_length) {
 			runtime->qr_scan_chunks_complete = 1;
 			runtime->qr_scan_completed_sequence = runtime->qr_scan_sequence;
+			if (runtime->qr_linked_uuid[0]) {
+				kiki_ic_service_scan_consumed(runtime->ic_profile_cache, runtime->qr_linked_uuid);
+				runtime->qr_linked_uuid[0] = 0;
+			}
 			if (atomic_load_explicit(
 			        &runtime->qr_guest_notification_state,
 			        memory_order_acquire) != KIKI_QR_GUEST_NOTIFICATION_NONE)
@@ -4872,6 +4877,7 @@ static int runtime_checkpoint_extension(void *user, int restoring)
 	memcpy(runtime->qr_scan, checkpoint->qr_scan,
 	       sizeof(runtime->qr_scan));
 	runtime->qr_scan_length = checkpoint->qr_scan_length;
+	runtime->qr_linked_uuid[0] = 0;
 	runtime->qr_scan_consumed = checkpoint->qr_scan_consumed;
 	runtime->qr_scan_status = checkpoint->qr_scan_status;
 	runtime->qr_scan_announced = checkpoint->qr_scan_announced;
@@ -8198,6 +8204,9 @@ static int32_t runtime_queue_qr_scan_with_identity(
 	++runtime->qr_scan_sequence;
 	if (sequence) *sequence = runtime->qr_scan_sequence;
 	*reason = "scan_accepted";
+	runtime->qr_linked_uuid[0] = 0;
+	if (linked_scan)
+		memcpy(runtime->qr_linked_uuid, shared_uuid, strlen(shared_uuid) + 1);
 	memcpy(runtime->qr_scan, prepared, prepared_length);
 	runtime->qr_scan_length = prepared_length;
 	runtime->qr_scan_consumed = 0;
