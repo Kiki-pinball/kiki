@@ -85,7 +85,7 @@ static int row_is_zero(const nodebus_driver_row_t *r, const nodebus_pinnode_driv
 		p->delay_ticks | p->recycle_ticks | p->cooldown_ticks | p->ramp_current | p->ramp_step |
 		r->saved_kick_level | r->saved_hold_level | r->saved_kick_ticks | r->saved_hold_ticks |
 		r->saved_delay_ticks | r->saved_recycle_ticks | r->saved_cooldown_ticks | r->stop_delay_ticks |
-		r->flags | rule->window_ticks | rule->window_reload_ticks | rule->cutoff_kick_ticks |
+		r->flags | r->self_test | rule->window_ticks | rule->window_reload_ticks | rule->cutoff_kick_ticks |
 		rule->cutoff_reference | rule->repeat_count | rule->repeats_remaining | rule->activation_limit |
 		rule->activations_remaining | rule->disable_after_triggers | rule->window_count |
 		rule->window_skip | rule->recycle_clamp_driver | f->fade.current | f->fade.target |
@@ -162,7 +162,7 @@ int nodebus_pin_driver_valid(const nodebus_pin_driver_t *s, unsigned layout)
 	for (unsigned i = 0; i < 9; ++i) {
 		if (s->control.order[i] >= 9 || (seen & (1u << s->control.order[i]))) return 0;
 		seen |= 1u << s->control.order[i];
-		if (s->fades[i].owns_output > 1 || s->fades[i].fade.bit > 1) return 0;
+		if (s->rows[i].self_test > 1 || s->fades[i].owns_output > 1 || s->fades[i].fade.bit > 1) return 0;
 	}
 	const nodebus_driver_pattern_t *p = &s->pattern.playback;
 	if (nodebus_driver_config_records(layout)) {
@@ -187,6 +187,10 @@ int nodebus_pin_driver_command(nodebus_pin_driver_t *s, uint8_t command,
 	if (command == 0x40 || command == 0x4d) {
 		result = nodebus_driver_rows_command(s->rows, s->fades, command, payload, length);
 		if (result < 0) return result;
+		/* Tag only an accepted drive on this 1280 Hz board. The combined
+		 * WS/pin board shares the row decoder but its ticks last 1/60 s. */
+		if (result)
+			s->rows[payload[0]].self_test = (uint8_t)nodebus_driver_is_self_test(command, payload, length);
 		*event = next;
 		return result ? 1 : 2;
 	} else if (command == 0x41) {
@@ -291,16 +295,21 @@ int nodebus_pin_driver_service(nodebus_pin_driver_t *s, nodebus_pin_lighting_t *
 			notification(s, event, &service.notifications[i]);
 		uint16_t value = service.ordinary[index];
 		uint32_t numerator = service.ordinary_level[index], denominator = 256;
+		/* A blocked row can wait several frames for its one allotted kick. */
+		int self_test = s->rows[index].self_test && numerator;
+		if (self_test) s->rows[index].self_test = 0;
 		int is_pwm = (0xe1u >> index) & 1u;
 		int enabled = (s->enabled & (1u << index)) != 0;
 		if (!nodebus_driver_config_records(s->layout) &&
 		    nodebus_driver_pattern_tick(&s->pattern.playback, (uint8_t)index,
 			s->pattern.bytes, sizeof(s->pattern.bytes), enabled, lp->receive_ticks != 0, &value) == 1) {
+			self_test = 0;
 			numerator = value;
 			denominator = 1;
 		}
 		if (nodebus_pinnode_driver_fade_tick(&s->fades[index], is_pwm,
 			enabled, lp->receive_ticks != 0, &value)) {
+			self_test = 0;
 			unsigned current = s->fades[index].fade.current;
 			numerator = current <= 1023 ? 0 : current <= 32768 ? current : 65536 - current;
 			denominator = 32768;
@@ -310,6 +319,7 @@ int nodebus_pin_driver_service(nodebus_pin_driver_t *s, nodebus_pin_lighting_t *
 			denominator = (uint32_t)s->control.reset_match[index ? 1 : 0] + 1;
 		}
 		if (!enabled) value = 0;
+		if (enabled && self_test) event->self_test_mask |= (uint16_t)(1u << index);
 		event->drive_numerator[index] = enabled ? numerator : 0;
 		event->drive_denominator[index] = denominator;
 		if ((0xe1u >> index) & 1u) pwm(s, event, index ? (uint8_t)(index - 4) : 0, value);
@@ -325,6 +335,7 @@ int nodebus_pin_driver_shutdown(nodebus_pin_driver_t *s, nodebus_pin_lighting_t 
 	*event = (nodebus_pin_driver_event_t){0};
 	for (unsigned i = 0; i < 9; ++i) {
 		nodebus_driver_row_t *row = &s->rows[i];
+		row->self_test = 0;
 		row->active.kick_level = row->active.hold_level = 0;
 		row->active.kick_ticks = row->active.hold_ticks = 0;
 		nodebus_pinnode_driver_fade_release(&s->fades[i]);

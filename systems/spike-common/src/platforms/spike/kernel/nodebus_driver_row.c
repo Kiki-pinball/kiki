@@ -9,6 +9,7 @@ int nodebus_driver_row_activate(nodebus_driver_row_t *row,
 	nodebus_pinnode_driver_fade_t *fade, int local)
 {
 	if (row->active.recycle_ticks) return 0;
+	row->self_test = 0;
 	row->active.kick_level = row->saved_kick_level;
 	row->active.hold_level = row->saved_hold_level;
 	row->active.kick_ticks = row->saved_kick_ticks;
@@ -89,6 +90,15 @@ int nodebus_driver_rows_configure(nodebus_driver_row_t rows[NODEBUS_DRIVER_ROWS]
 	*notification = (nodebus_driver_notification_t){0};
 	if (p[33] & 0x40)
 		*notification = (nodebus_driver_notification_t){1, p[33] & 63, 1, 0};
+	return 1;
+}
+
+int nodebus_driver_is_self_test(uint8_t command, const uint8_t *payload, size_t length)
+{
+	if (command != 0x40 || !payload || length < 9 || payload[1] != 0xff || payload[2] != 1)
+		return 0;
+	for (size_t i = 3; i < length; ++i)
+		if (payload[i]) return 0;
 	return 1;
 }
 

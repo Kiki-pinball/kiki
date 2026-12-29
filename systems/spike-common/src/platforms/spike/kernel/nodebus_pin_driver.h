@@ -60,6 +60,8 @@ typedef struct {
 	uint32_t drive_numerator[9], drive_denominator[9];
 	nodebus_driver_notification_t notifications[18];
 	uint8_t notification_count;
+	/* Ordinary one-tick checks that actually won this frame's output selection. */
+	uint16_t self_test_mask;
 } nodebus_pin_driver_event_t;
 
 /* Layout is selected from the exact immutable application descriptor. Zero

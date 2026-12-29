@@ -99,6 +99,10 @@ static void publish(nodebus_output_sink_t *sink, unsigned slot,
 		uint32_t numerator = event->drive_numerator[index];
 		uint8_t level = numerator >= denominator ? 255 :
 			(uint8_t)((numerator * 255u + denominator / 2) / denominator);
+		/* The 1280 Hz board has performed the check, including its GPIO/PWM
+		 * writes. A 0.78 ms tap must not move a mechanism or kick a VPX ball.
+		 * Project zero so a previously published drive can still release. */
+		if (event->self_test_mask & (1u << index)) level = 0;
 		if (changes && level != sink->pin_feedback_levels[slot][index]) {
 			unsigned at = changes->count++;
 			changes->rows[at].index = (uint8_t)index;

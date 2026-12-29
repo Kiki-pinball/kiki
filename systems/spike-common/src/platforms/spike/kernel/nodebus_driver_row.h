@@ -36,6 +36,8 @@ typedef struct {
 	uint16_t recycle_minimum_ticks[2];
 	uint8_t stop_references[2];
 	uint8_t flags;
+	/* Pending 1280 Hz board check, independent of the saved preset. */
+	uint8_t self_test;
 	nodebus_driver_rule_t rule;
 } nodebus_driver_row_t;
 
@@ -108,6 +110,9 @@ int nodebus_driver_rows_configure(nodebus_driver_row_t rows[NODEBUS_DRIVER_ROWS]
  * Both objects are nonnull, disjoint and owned by the enclosing node lock. */
 int nodebus_driver_row_activate(nodebus_driver_row_t *row,
 	nodebus_pinnode_driver_fade_t *fade, int local);
+
+/* Full-power one-tick 40 with no hold, ramp, delay or trailing options. */
+int nodebus_driver_is_self_test(uint8_t command, const uint8_t *payload, size_t length);
 
 /* Complete normalized 40/4D payload, including its physical driver index.
  * Return 1 accepted, 0 interlock rejection, -1 invalid, -2 unsupported.

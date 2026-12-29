@@ -2116,7 +2116,7 @@ static int accept_lighting(nodebus_output_sink_t *sink, uint8_t slot,
 			nodebus_pin_driver_event_t event;
 			if (nodebus_pin_driver_command(&sink->pin_nodes[slot].node.driver, command, payload, length, &event) > 0) {
 				if (result) *result = event;
-				motor_command = 1;
+				motor_command = !nodebus_driver_is_self_test(command, payload, length);
 				nodebus_pin_output_notify(sink, slot, &event);
 				pin_lamp_revision_bump(sink);
 			}
@@ -3473,17 +3473,6 @@ static uint16_t driver_fire_duration_ms(
 	return NODEBUS_DEFAULT_DRIVER_PULSE_MS;
 }
 
-static int is_startup_driver_template(const uint8_t *payload, int payload_length)
-{
-	if (!payload || payload_length < 9 || payload[1] != 0xff ||
-	    payload[2] != 0x01)
-		return 0;
-	for (int index = 3; index < payload_length; ++index)
-		if (payload[index] != 0)
-			return 0;
-	return 1;
-}
-
 void nodebus_output_set_servo_observer(
 	nodebus_output_sink_t *sink,
 	nodebus_servo_observer_t observer,
@@ -3741,13 +3730,13 @@ static int decode_driver(
 			if (!config_length) return 0;
 		}
 	}
+	int self_test = nodebus_driver_is_self_test(command, payload, (size_t)payload_length);
 	if (sink->profile && slot < 32 && payload_length > 0 &&
 	    sink->profile->coil_program_driver_masks[slot]) {
 		/* Retain the host's startup-test suppression for qualified coils:
 		 * a one-tick board check must not become an instantaneous host kick. */
-		if (command == 0x40 && payload[0] < 9 &&
-		    (sink->profile->coil_program_driver_masks[slot] & (1u << payload[0])) &&
-		    is_startup_driver_template(payload, payload_length))
+		if (self_test && payload[0] < 9 &&
+		    (sink->profile->coil_program_driver_masks[slot] & (1u << payload[0])))
 			return 0;
 		nodebus_program_observers_t observers = program_observers(sink);
 		int result = nodebus_coil_program_command(&sink->coil_program,
@@ -3779,9 +3768,7 @@ static int decode_driver(
 			return emit_driver_source(sink, slot, payload[0], sink->board_motor_level,
 				sink->board_motor_duration_ms, source);
 	}
-	if (spike2 && sink->motor_command_observer && payload_length > 0 &&
-	    !(command == 0x40 && payload_length >= 9 &&
-	      is_startup_driver_template(payload, payload_length)))
+	if (spike2 && sink->motor_command_observer && payload_length > 0 && !self_test)
 		if (sink->motor_command_observer(slot, command, payload,
 			(size_t)payload_length, sink->motor_command_user) == 2)
 			return 1;
@@ -3793,7 +3780,7 @@ static int decode_driver(
 				NODEBUS_DEFAULT_DRIVER_PULSE_MS, "nodebus_40_short");
 		}
 		if (payload_length >= 9) {
-			if (is_startup_driver_template(payload, payload_length))
+			if (self_test)
 				return 0;
 			/* LPC1112/101 and LPC1313 1.33: [1] kick level, [2..3]
 			 * kick ticks, [4] hold level, [5..6] hold ticks, at 1280 Hz.
