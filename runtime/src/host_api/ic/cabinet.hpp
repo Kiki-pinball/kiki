@@ -6,6 +6,8 @@
 #include <chrono>
 
 namespace kiki::ic {
+// The outbox is shared across games and may contain results from older clients.
+bool remoteGame(const std::string& game);
 std::string credential(bool create);
 std::string exchange(const std::string& token, const std::string& action, const std::string& body);
 
@@ -98,7 +100,7 @@ public:
         std::error_code ec;
         // One bounded batch per idle poll. No mixed identities, no blocking
         // the emulation thread, and no replay of a website scan on retry.
-        std::vector<fs::path> files;
+        std::vector<std::pair<fs::path,std::string>> files;
         std::string player, login, batch;
         for (const auto& file : fs::directory_iterator(directory() / "outbox", ec)) {
             if (stopping.load()) return;
@@ -107,12 +109,12 @@ public:
             const auto event=read(file.path(),1024);
             const auto fields=split(event,10);
             if ((fields.size()!=5 && fields.size()!=9) || !identifier(fields[0]) ||
-                !token32(fields[1]) || event.find_first_of("\r\n")!=std::string::npos) continue;
+                !token32(fields[1]) || !remoteGame(fields[2]) || event.find_first_of("\r\n")!=std::string::npos) continue;
             if (files.empty()) { player=fields[0]; login=fields[1]; }
             if (player!=fields[0] || login!=fields[1]) continue;
             if (!batch.empty()) batch+='\n';
             batch+=run+"\t"+event;
-            files.push_back(file.path());
+            files.emplace_back(file.path(),event);
             if (files.size()==16 || batch.size()>6800) break;
         }
         if (files.empty() || stopping.load() || !online() || linked().uuid!=uuid) return;
@@ -124,13 +126,13 @@ public:
         if (receipt!="ok" && receipt!="invalid") return;
         const auto status=receipt=="ok" ? exchange(token,"progress",batch) : receipt;
         if (status=="ok") {
-            for (const auto& file:files) fs::remove(file,ec);
+            for (const auto& entry:files) fs::remove(entry.first,ec);
         } else if (status=="invalid") {
             // Isolate bad records rather than discard a valid neighbour.
-            for (const auto& file:files) {
+            for (const auto& [file,event]:files) {
                 if (stopping.load() || !online()) return;
                 const auto single=files.size()==1 || receipt!="ok" ? status :
-                    exchange(token,"progress",run+"\t"+read(file,1024));
+                    exchange(token,"progress",run+"\t"+event);
                 if (single=="ok") fs::remove(file,ec);
                 else if (single=="invalid") {
                     auto rejected=file;

@@ -6,6 +6,7 @@
 #endif
 #include <cstring>
 #include <charconv>
+#include <set>
 
 namespace kiki::ic {
 std::string credential(bool create) {
@@ -17,11 +18,43 @@ std::string credential(bool create) {
         ? token : std::string{};
 }
 
+bool remoteGame(const std::string& game) {
+    // Catalog IDs are exact model names. The host catalog is immutable.
+    static const auto games = [] {
+        std::set<std::string> ids;
+        for (uint32_t index=0;;++index) {
+            kiki_host_profile p{};
+            p.size=sizeof(p);
+            p.abi=KIKI_HOST_ABI;
+            const auto rc=kiki_host_profile_at(index,&p);
+            if (rc==KIKI_HOST_END) return ids;
+            if (rc!=KIKI_HOST_OK || !p.system_id || !p.game_id) return std::set<std::string>{};
+            if (std::strcmp(p.system_id,"spike2")) continue;
+            std::string id=p.game_id;
+            ids.insert(id);
+            if (id.size()>8 && id.compare(id.size()-8,8,"_PREMIUM")==0)
+                ids.insert(id.substr(0,id.size()-8)+"_PRE");
+        }
+    }();
+    return games.count(game)!=0;
+}
+
 #ifndef KIKI_IC_FIXTURE
 std::string exchange(const std::string& token, const std::string& action, const std::string& body) {
     return post(token,action,body);
 }
 #endif
+
+// Older servers and cached account histories can still contain local-only games.
+static std::string remoteRows(const std::string& data) {
+    std::istringstream input(data);
+    std::string row, result;
+    while (std::getline(input,row)) {
+        const auto tab=row.find('\t');
+        if (tab!=row.npos && remoteGame(row.substr(0,tab))) result+=row+"\n";
+    }
+    return result;
+}
 
 // Cache the optional cabinet label separately so older readers can still
 // open the five-field offline profile and a game scan can refresh that profile.
@@ -67,12 +100,15 @@ static int32_t cabinetTools(uint32_t action, const std::string& argument, kiki_h
                 }
                 if (reply.compare(0,8,"records\n")==0 && reply.size()<=sizeof(out.avatar)+7 &&
                     reply.find('\0')==std::string::npos) {
-                    std::strcpy(out.avatar,reply.c_str()+8);
+                    const auto rows=remoteRows(reply.substr(8));
+                    if (rows.size()>=sizeof(out.avatar)) return KIKI_HOST_FAILED;
+                    std::strcpy(out.avatar,rows.c_str());
                     return done(*out.avatar ? "Synced with Kiki IC" : "No synced results yet.");
                 }
             }
         }
-        const auto rows=recent(uuid,account);
+        auto rows=recent(uuid,account,remoteGame);
+        if (account) rows=remoteRows(rows);
         if (rows.size()>=sizeof(out.avatar)) return KIKI_HOST_FAILED;
         std::strcpy(out.avatar,rows.c_str());
         if (argument=="synced") return done("Offline. Showing reports saved on this cabinet.");

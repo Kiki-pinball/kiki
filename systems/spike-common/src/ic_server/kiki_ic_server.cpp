@@ -29,6 +29,7 @@ extern "C" {
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if defined(_WIN32)
@@ -119,6 +120,7 @@ struct Context {
     std::map<std::string, std::string> local_config;
     bool force_cloud_offline = false;
     bool record_scores = false;
+    bool local_players_only = false;
     kiki::ic::Profile paired = kiki::ic::linked();
     bool account(const std::string &uuid) const {
         if (uuid.empty()) return false;
@@ -130,7 +132,7 @@ struct Context {
         return profile_cache->guests.count(uuid) || profile_cache->logins.count(uuid);
     }
     std::string login(const std::string &uuid) const {
-        if (!profile_cache || !record_scores || !account(uuid) || !kiki::ic::online()) return {};
+        if (local_players_only || !profile_cache || !record_scores || !account(uuid) || !kiki::ic::online()) return {};
         std::lock_guard<std::mutex> lock(profile_cache->guestMutex);
         auto it = profile_cache->logins.find(uuid);
         return it != profile_cache->logins.end() && it->second.first == paired.uuid
@@ -325,6 +327,13 @@ const char *skipScalar(const char *p) {
     return p;
 }
 
+const char *skipJsonValue(const char *p) {
+    if (*p == '"') return skipJsonString(p);
+    if (*p == '{') return skipBalanced(p, '{', '}');
+    if (*p == '[') return skipBalanced(p, '[', ']');
+    return skipScalar(p);
+}
+
 std::string rawJsonValue(const std::string &source, const std::string &key) {
     const std::string needle = "\"" + key + "\"";
     const size_t pos = source.find(needle);
@@ -333,11 +342,7 @@ std::string rawJsonValue(const std::string &source, const std::string &key) {
     p = skipWs(p);
     if (*p != ':') return {};
     p = skipWs(p + 1);
-    const char *end = nullptr;
-    if (*p == '"') end = skipJsonString(p);
-    else if (*p == '{') end = skipBalanced(p, '{', '}');
-    else if (*p == '[') end = skipBalanced(p, '[', ']');
-    else end = skipScalar(p);
+    const char *end = skipJsonValue(p);
     if (!end) return {};
     while (end > p && std::isspace(static_cast<unsigned char>(end[-1]))) end--;
     return std::string(p, static_cast<size_t>(end - p));
@@ -419,11 +424,7 @@ bool parseJsonObjectMembers(
         cursor = skipWs(keyEnd);
         if (*cursor != ':') return false;
         const char *valueStart = skipWs(cursor + 1);
-        const char *valueEnd = nullptr;
-        if (*valueStart == '"') valueEnd = skipJsonString(valueStart);
-        else if (*valueStart == '{') valueEnd = skipBalanced(valueStart, '{', '}');
-        else if (*valueStart == '[') valueEnd = skipBalanced(valueStart, '[', ']');
-        else valueEnd = skipScalar(valueStart);
+        const char *valueEnd = skipJsonValue(valueStart);
         if (!valueEnd) return false;
 
         const char *memberEnd = valueEnd;
@@ -993,6 +994,7 @@ void achievementWarning(const Context &ctx, const std::string &key, const char *
 
 Response serveAchievementImage(const Context &ctx, const std::string &path) {
     const Response missing{404, "application/json", "{\"success\":false,\"code\":\"NOT_FOUND\"}"};
+    if (ctx.local_players_only) return missing;
     const auto family = achievementGameFamily(ctx.game_id);
     if (!libraryIdentifier(family)) return missing;
     const std::string prefix = std::string(kAchievementImagePath) + family + "/";
@@ -1007,6 +1009,7 @@ Response serveAchievementImage(const Context &ctx, const std::string &path) {
 
 Response achievementDescriptors(const Context &ctx, bool includeImages = true) {
     const Response empty{200, "application/json", "{\"success\":true,\"achievement_descriptors\":[]}"};
+    if (ctx.local_players_only) return empty;
     const auto invalid = [&](const std::string &reason) {
         achievementWarning(ctx, "catalogue", reason.c_str());
         return empty;
@@ -1128,6 +1131,7 @@ std::set<std::string> recognizedAchievementKeys(const Context &ctx) {
 }
 
 std::string recognizedAchievementUpdates(const Context &ctx, const std::string &raw) {
+    if (ctx.local_players_only) return "[]";
     std::vector<std::string> entries;
     if (!AchievementJsonSyntax(raw).valid() || !achievementObjects(raw, entries)) {
         achievementWarning(ctx, "report", "Malformed achievement array ignored");
@@ -1214,7 +1218,7 @@ bool machineRegistered(const Context &ctx) {
 
 // Authentication and configuration both carry a bare array of member UUIDs.
 std::string homeTeamMembersJson(const Context &ctx) {
-    if (!ctx.paired.uuid.empty()) return "[" + jsonQuote(ctx.paired.uuid) + "]";
+    if (!ctx.local_players_only && !ctx.paired.uuid.empty()) return "[" + jsonQuote(ctx.paired.uuid) + "]";
     std::string raw = trim(readFile(pathJoin(ctx.local_ic_dir, "home_team_members.json")));
     if (!raw.empty()) {
         if (raw.front() == '[') return raw;
@@ -1245,6 +1249,31 @@ std::string eventKindForPath(const std::string &path) {
     if (path == "/api/v3/game/session_end") return "session_end";
     if (path == "/api/v3/game/session_update") return "session_update";
     return {};
+}
+
+// Gadget reconstructs local scores from session_end. Keep the score payload
+// while dropping achievement arrays, including those in nested player records.
+std::string scoreOnlyEvent(const std::string &payload) {
+    if (!AchievementJsonSyntax(payload).valid()) return "{}";
+    std::string result;
+    const char *start = payload.c_str();
+    for (const char *p = start; *p;) {
+        if (*p != '"') { ++p; continue; }
+        const char *end = skipJsonString(p);
+        const char *colon = skipWs(end);
+        const std::string_view token(p, end - p);
+        if (*colon != ':' || (token != "\"achievements\"" && token != "\"player_achievements\"")) {
+            p = end;
+            continue;
+        }
+        const char *value = skipWs(colon + 1);
+        result.append(start, value);
+        result += "[]";
+        start = skipJsonValue(value);
+        if (!start) return "{}";
+        p = start;
+    }
+    return result + start;
 }
 
 void appendEvent(const Context &ctx, const std::string &kind,
@@ -1332,7 +1361,7 @@ std::string historyGeneration(const std::string &document, const std::string &ke
 
 void synchronizeAchievementHistory(const Context &ctx, const std::string &uuid,
                                    PlayerState &state, bool newCompletion) {
-    if (ctx.account(uuid)) return;
+    if (ctx.local_players_only || ctx.account(uuid)) return;
     const auto conf = std::filesystem::u8path(pathJoin(ctx.local_ic_dir, "achievement_history.conf"));
     std::error_code ec;
     const bool configured = std::filesystem::exists(conf, ec);
@@ -1631,14 +1660,27 @@ bool writePlayerState(const Context &ctx, const std::string &playerUuid, const P
         << "  \"schema\": 1,\n"
         << "  \"updated_unix\": " << static_cast<long long>(std::time(nullptr)) << ",\n"
         << "  \"user_uuid\": " << jsonQuote(uuid) << ",\n"
-        << (state.achievement_history_generation.empty() ? "" :
+        << (ctx.local_players_only || state.achievement_history_generation.empty() ? "" :
             "  \"achievement_history_generation\": " + jsonQuote(state.achievement_history_generation) + ",\n")
         << "  \"property_checksum\": " << (state.property_checksum.empty() ? "\"offline-empty\"" : state.property_checksum) << ",\n"
         << "  \"persistent_player_data\": " << (state.persistent_player_data.empty() ? "{}" : state.persistent_player_data) << ",\n"
-        << "  \"properties\": " << (state.properties.empty() ? "{}" : state.properties) << ",\n"
-        << "  \"achievements\": " << (state.achievements.empty() ? "[]" : state.achievements) << "\n"
-        << "}\n";
-    return writeFileAtomic(playerDataPath(ctx, uuid), out.str());
+        << "  \"properties\": " << (state.properties.empty() ? "{}" : state.properties);
+    const auto path = playerDataPath(ctx, uuid);
+    if (ctx.local_players_only) {
+        // Only update gameplay fields. Preserve legacy awards and metadata
+        // verbatim, even if they exceed the guest's response limits.
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(std::filesystem::u8path(path), ec);
+        if (ec) return false;
+        const auto previous = exists ? readFile(path) : "{}";
+        std::string merged;
+        if (previous.empty() || previous.size() >= kCurlScratchCapacity ||
+            !mergeJsonObjects(previous, out.str() + "}", kCurlScratchCapacity, merged))
+            return false;
+        return writeFileAtomic(path, merged + "\n");
+    }
+    out << ",\n  \"achievements\": " << (state.achievements.empty() ? "[]" : state.achievements) << "\n}\n";
+    return writeFileAtomic(path, out.str());
 }
 
 std::string readPlayerAuthCache(const Context &ctx) {
@@ -1675,6 +1717,7 @@ PlayerState readVersionPlayerState(const Context &ctx, const std::string &player
         const std::string cachedUuid = playerUuidFromJson(raw);
         if (!cachedUuid.empty() && cachedUuid != uuid) return PlayerState{};
         PlayerState state = extractPlayerState(raw);
+        if (ctx.local_players_only) state.achievements = "[]";
         synchronizeAchievementHistory(ctx, uuid, state, false);
         if (!jsonObjectIsEmpty(state.properties) || !jsonArrayIsEmpty(state.achievements))
             writePlayerState(ctx, uuid, state);
@@ -1714,6 +1757,7 @@ bool hasStoredPlayerState(
 // Session uploads contain only changed achievements. Empty arrays are heartbeats,
 // not a request to clear the player's previously earned achievements.
 bool mergeSessionAchievements(const Context &ctx, const std::string &body) {
+    if (ctx.local_players_only) return true;
     std::vector<JsonObjectMember> members;
     if (!parseJsonObjectMembers(body, members)) return false;
     const std::string delta = topLevelValue(members, "achievements");
@@ -2253,7 +2297,7 @@ uint32_t sessionIdFromText(const std::string &text) {
 // Gadget can install a player_store.conf reference before the first local
 // player exists. Machine registration must also work on a fresh cabinet.
 void machineSnapshot(Context ctx, const std::string &machineUuid, bool immediate = true) {
-    ctx.requested_player_uuid = ctx.paired.uuid;
+    if (!ctx.local_players_only) ctx.requested_player_uuid = ctx.paired.uuid;
     try { writeProfileSnapshot(ctx, machineUuid, offlinePlayerUuid(ctx), immediate); }
     catch (const PlayerSelectionError &) {} // A derived snapshot is optional.
 }
@@ -2314,9 +2358,17 @@ Response handleRequest(const Context &ctx, const Request &req) {
             "{\"success\":false,\"code\":\"SERVICE_UNAVAILABLE\","
             "\"message\":\"Insider Connected cloud is offline\"}"};
     }
+    if (ctx.local_players_only && ctx.account(ctx.requested_player_uuid))
+        return {403, "application/json", "{\"success\":false,\"code\":\"LOCAL_PLAYERS_ONLY\"}"};
     const std::string path = requestPath(url);
     const std::string eventKind = eventKindForPath(path);
-    if (!eventKind.empty()) appendEvent(ctx, eventKind, url, req.body);
+    if (!eventKind.empty()) {
+        if (ctx.local_players_only && (startsWith(eventKind, "session_") ||
+            eventKind == "high_score_events" || eventKind == "player_properties"))
+            appendEvent(ctx, eventKind, url, scoreOnlyEvent(req.body));
+        else
+            appendEvent(ctx, eventKind, url, req.body);
+    }
 
     if (path == "/api-token-auth")
         return {200, "application/json", "{\"token\":\"offline-emulation-api-token\"}"};
@@ -2424,7 +2476,7 @@ Response handleRequest(const Context &ctx, const Request &req) {
                  "\"property_checksum\":" + state.property_checksum + ","
                  "\"groups\":{\"insider\":true,\"all_access\":false,"
                  "\"pro_account\":false,\"team_stern\":false}}}";
-        if (ctx.profile_cache && ctx.record_scores && !ctx.requested_player_uuid.empty() &&
+        if (!ctx.local_players_only && ctx.profile_cache && ctx.record_scores && !ctx.requested_player_uuid.empty() &&
             ctx.account(playerUuid) && kiki::ic::online()) {
             const auto id = playerUuid == ctx.paired.uuid ? kiki::ic::randomHex(16)
                 : ctx.profile_cache->guest(playerUuid, ctx.paired.uuid).grant;
@@ -2839,6 +2891,7 @@ extern "C" int kiki_ic_service_handle(
         ctx.stern_game_number = config->stern_game_number;
     ctx.force_cloud_offline = config->force_cloud_offline != 0;
     ctx.record_scores = config->record_scores != 0;
+    ctx.local_players_only = config->local_players_only != 0;
     const struct {
         const char *key;
         const char *value;

@@ -167,7 +167,7 @@ int32_t open_spike(const kiki_host_profile &profile, const kiki_host_options &op
         // A paired Run ROM can identify itself as a test even with the
         // simulated card reader off. Local mode still does no networking.
         linked->enableIC = (options.flags & (KIKI_HOST_OPTION_ONLINE | KIKI_HOST_OPTION_IC_TESTING)) &&
-            profile.system_id && (!std::strcmp(profile.system_id, "spike2") || !std::strcmp(profile.system_id, "spike3"));
+            desc.platform == KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF;
     }
     machine.reset(linked);
     if (!machine) {

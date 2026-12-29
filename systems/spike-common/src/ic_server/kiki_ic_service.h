@@ -37,6 +37,8 @@ typedef struct kiki_ic_service_config {
 	kiki_ic_profile_cache_t *profile_cache;
 	/* Only for requests that omit a wire title. Null uses the game ID. */
 	const char *wire_title;
+	/* Keep the emulated player service and local results, without cabinet accounts. */
+	uint32_t local_players_only;
 } kiki_ic_service_config_t;
 
 typedef struct kiki_ic_service_request {

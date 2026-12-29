@@ -246,7 +246,8 @@ inline void localStat(const std::string& uuid, const std::string& game,
     } catch (...) {}
 }
 
-inline std::string recent(const std::string& uuid, bool account) {
+inline std::string recent(const std::string& uuid, bool account,
+                          bool (*allowAward)(const std::string&) = nullptr) {
     if (!identifier(uuid)) return {};
     std::error_code ec;
     std::vector<std::string> rows, stats;
@@ -269,6 +270,12 @@ inline std::string recent(const std::string& uuid, bool account) {
         std::istringstream records(game);
         std::string row;
         while (std::getline(records,row)) {
+            // A legacy file may contain both a best and obsolete awards.
+            // Exclude hidden rows before they can consume the reply budget.
+            if (allowAward) {
+                const auto fields=split(row,4);
+                if (fields.size()>=2 && fields[1]=="award" && !allowAward(fields[0])) continue;
+            }
             if (result.size()+row.size()+1>49152) return result;
             result+=row+"\n";
         }

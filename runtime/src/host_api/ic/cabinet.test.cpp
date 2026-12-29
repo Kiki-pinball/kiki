@@ -9,6 +9,15 @@
 #endif
 #include <stdexcept>
 
+// Exercise the production eligibility lookup with two synthetic adapters.
+int32_t KIKI_HOST_CALL kiki_host_profile_at(uint32_t index, kiki_host_profile *p) {
+    static const char* ids[]={"demo","DEMO","DEMO_PREMIUM","LOCAL_GAME"};
+    if (index>=4) return KIKI_HOST_END;
+    p->system_id=index==3 ? "other" : "spike2";
+    p->game_id=ids[index];
+    return KIKI_HOST_OK;
+}
+
 namespace kiki::ic {
 static fs::path root;
 fs::path fixtureDirectory() { return root; }
@@ -27,6 +36,7 @@ std::string exchange(const std::string& token, const std::string& action, const 
 #ifdef KIKI_IC_GAME_FIXTURE
 static std::unique_ptr<kiki_ic_profile_cache_t, decltype(&kiki_ic_profile_cache_destroy)>
     cache(kiki_ic_profile_cache_create(), kiki_ic_profile_cache_destroy);
+static bool localOnly=false;
 static std::string game(const std::string& endpoint, const std::string& body, bool eligible,
                         int expected=200, const std::string& origin="https://api.sternpinball.io") {
     auto path=(kiki::ic::root/"local_ic").u8string();
@@ -38,7 +48,8 @@ static std::string game(const std::string& endpoint, const std::string& body, bo
     config.game_id="DEMO_PREMIUM";
     config.game_version="1.0";
     config.record_scores=eligible;
-    auto url=origin+"/api/v3/game/"+endpoint;
+    config.local_players_only=localOnly;
+    auto url=origin+(endpoint.front()=='/' ? endpoint : "/api/v3/game/"+endpoint);
     kiki_ic_service_request_t input{};
     input.struct_size=sizeof(input);
     input.method=body.empty() ? "GET" : "POST";
@@ -176,6 +187,16 @@ int main() {
         uploadResult="ok";
         client.tick(run,uuid,login);
         check(!fs::exists(file) && scans==1);
+        // A later eligible session must neither send nor discard an old offline result.
+        const auto held=root/"outbox"/(uuid+"-held.result");
+        const auto event=uuid+"\t"+loginId+"\tLOCAL_GAME\taward\tBALL";
+        check(save(held,event));
+        record(uuid,loginId,"demo","score","42");
+        client.tick(run,uuid,login);
+        check(method=="progress" && request==run+"\t"+uuid+"\t"+loginId+"\tdemo\tscore\t42");
+        client.tick(run,uuid,login);
+        check(method=="poll" && read(held)==event);
+        fs::remove(held);
 #ifdef KIKI_IC_GAME_FIXTURE
         // Reproduce a Gadget launch with no locally created player. Even a
         // legacy save with the same UUID must not seed the server identity.
@@ -213,7 +234,7 @@ int main() {
         client.tick(run,uuid,login);
         check(fs::is_empty(root/"outbox"));
         check(save(root/"local_ic"/"achievement_library"/"DEMO"/"achievements.json",
-            R"({"schema_version":1,"game_id":"DEMO","achievements":[{"key":"BALL","objective":"OB_BALL","title":"Ball","description":"Start","category":"Basic","points":1}]})"));
+            R"({"schema_version":1,"game_id":"DEMO","achievements":[{"key":"BALL","objective":"OB_BALL","title":"Ball","description":"Start","category":"Basic","points":1,"image":{"file":"ball.png"}}]})"));
         const auto award="{\"user_uuid\":\""+uuid+"\",\"achievements\":["
              "{\"achievement_key\":\"BALL\",\"completed\":true}]}";
         // A game end does not expire a game-managed login.
@@ -264,8 +285,17 @@ int main() {
         localStat(localId,"DEMO_PRE","award","LOCAL_ONLY");
         check(!call(KIKI_IC_RESULTS,localId) && std::strstr(result.avatar,"DEMO_PRE\tscore\t1000") &&
               std::strstr(result.avatar,"LOCAL_ONLY") && !std::strstr(result.avatar,"\tscore\t300"));
+        // Old per-game files can mix local scores and awards. Filter only
+        // the ineligible awards, without rewriting the shared display index.
+        localStat(localId,"LOCAL_GAME","award","OLD_BADGE");
+        localStat(localId,"LOCAL_GAME","score","7654");
+        const auto snapshot=recent(localId,false);
+        check(snapshot.find("OLD_BADGE")!=std::string::npos);
+        check(!call(KIKI_IC_RESULTS,localId) && !std::strstr(result.avatar,"OLD_BADGE") &&
+              std::strstr(result.avatar,"LOCAL_GAME\tscore\t7654") && std::strstr(result.avatar,"LOCAL_ONLY"));
+        check(recent(localId,false)==snapshot);
         check(!call(KIKI_IC_RESULTS,"paired") && !std::strstr(result.avatar,"LOCAL_ONLY"));
-        response="records\nDEMO\tscore\t7000\nDEMO\taward\tBALL\n";
+        response="records\nLOCAL_GAME\tscore\t1000\nDEMO\tscore\t7000\nDEMO\taward\tBALL\n";
         check(!call(KIKI_IC_RESULTS,"synced") && method=="records" && request==uuid &&
               std::strstr(result.avatar,"\taward\tBALL") && !std::strstr(result.avatar,"1000"));
         response="";
@@ -299,6 +329,80 @@ int main() {
         client.tick(run,uuid,login);
         check(method=="progress" && request.find(grant)!=std::string::npos && request.find("\tscore\t")==std::string::npos &&
               request.find("\taborted\t1000\t")!=std::string::npos && fs::is_empty(root/"outbox"));
+        // The same game and catalogue under a score-only host policy. A
+        // previously authenticated account must not enable awards or sync.
+        const auto descriptors="game_achievement_descriptors";
+        const auto image="/stern-assets/achievements/DEMO/ball.png";
+        const auto loopback="http://127.0.0.1:8345";
+        check(save(local/"achievement_library"/"DEMO"/"images"/"ball.png","\x89PNG\r\n\x1a\n"));
+        check(game(descriptors,"",true).find("BALL")!=std::string::npos);
+        check(!game(image,"",true,200,loopback).empty());
+        localOnly=true;
+        check(game(descriptors,"",true).find("\"achievement_descriptors\":[]")!=std::string::npos);
+        game(image,"",true,404,loopback);
+        check(save(local/"missing-roster.json","{\"schema\":1,\"active_player_id\":\"p\","
+            "\"players\":[{\"id\":\"p\",\"display_name\":\"LocalPlayer\",\"user_uuid\":\""+localId+"\"}]}"));
+        const auto playerFile=local/"player_data"/(localId+".json");
+        const auto history=local/"history"/"DEMO"/(localId+".json");
+        const auto properties="/api/v2/game/player_properties?user_uuid="+localId;
+        const auto awards="/api/v2/game/player_achievements?user_uuid="+localId;
+        const auto localAuth="player_auth?user_uuid="+localId;
+        const std::string completion=R"("achievements":[{"achievement_key":"BALL","completed":true}])";
+        const auto update="{\"user_uuid\":\""+localId+"\","+completion+"}";
+        check(save(local/"achievement_history.conf","history"));
+        check(save(history,"unavailable history")); // Must not block login or saves.
+        check(save(local/"high_scores.conf","bests"));
+        const auto cached="{\"properties\":{\"level\":3},"+completion+"}";
+        check(save(local/"player_auth_cache.json",cached));
+        const auto loginBody=game(localAuth,"",true);
+        check(loginBody.find("LocalPlayer")!=std::string::npos && loginBody.find("\"level\":3")!=std::string::npos);
+        check(loginBody.find("\"achievements\":[]")!=std::string::npos);
+        check(read(playerFile).find("\"level\":3")!=std::string::npos && read(playerFile).find("BALL")==std::string::npos);
+        check(read(local/"player_auth_cache.json")==cached);
+        game("player_auth?user_uuid="+uuid,"",true,403);
+
+        const std::string progress=R"([{"achievement_key":"BALL","completed":false}])";
+        const auto oldState="{\"properties\":{\"level\":4},\"achievement_history_generation\":\"old\","
+            "\"achievements\":"+progress+"}";
+        check(save(playerFile,oldState));
+        check(game(localAuth,"",true).find("BALL")==std::string::npos);
+        check(game(awards,"",true).find("\"player_achievements\":[]")!=std::string::npos);
+        check(read(local/"profile.json").find("BALL")==std::string::npos);
+        const auto oldEvents=read(local/"events.jsonl");
+        game("session_update",update,true);
+        auto localFinal=row(localId,1);
+        localFinal.replace(localFinal.find("1000"),4,"4321");
+        localFinal.insert(1,R"("player_achievements":[{"achievement_key":"NESTED"}],)");
+        game("session_end",nextSession+"\"user_uuid\":\""+localId+"\","+completion+
+            ",\"final\":["+localFinal+","+row(uuid,2)+"]}",true);
+        check(read(playerFile)==oldState);
+        const auto reply=game(properties,"{\"properties\":{\"bonus\":7},"+completion+"}",true);
+        check(reply.find("\"level\":4")!=std::string::npos && reply.find("\"bonus\":7")!=std::string::npos &&
+              reply.find("\"achievements\":[]")!=std::string::npos);
+        const auto stored=read(playerFile);
+        check(stored.find(progress)!=std::string::npos && stored.find("\"old\"")!=std::string::npos &&
+              stored.find("\"bonus\":7")!=std::string::npos);
+        check(read(history)=="unavailable history");
+        const auto events=read(local/"events.jsonl");
+        check(events.compare(0,oldEvents.size(),oldEvents)==0);
+        const auto added=events.substr(oldEvents.size());
+        check(added.find("BALL")==std::string::npos && added.find("NESTED")==std::string::npos &&
+              added.find("4321")!=std::string::npos);
+        check(recent(localId,false).find("\taward\tBALL")==std::string::npos);
+        check(recent(localId,false).find("\taward\tLOCAL_ONLY")!=std::string::npos);
+        check(recent(localId,false).find("\tfinal\t4321\t"+localId+"\t1\t")!=std::string::npos);
+        check(recent(localId,false).find("\tscore\t4321")!=std::string::npos);
+        check(read(local/"bests"/"DEMO_PRE"/(localId+".json")).find("\"score\":4321")!=std::string::npos);
+        check(fs::is_empty(root/"outbox"));
+
+        // Returning to a normal table restores local awards and shared history.
+        localOnly=false;
+        check(fs::remove(history));
+        game("session_update",update,true);
+        check(recent(localId,false).find("\taward\tBALL")!=std::string::npos);
+        check(read(history).find("BALL")!=std::string::npos);
+        check(game(awards,"",true).find("BALL")!=std::string::npos);
+        check(fs::is_empty(root/"outbox"));
         kiki_ic_profile_cache_flush(cache.get());
         game("session_end",score,true);
         check(fs::is_empty(root/"outbox"));

@@ -12,7 +12,7 @@ from check_encoding import problem
 
 class Encoding(unittest.TestCase):
     def test_valid_text(self):
-        for text in ("Pokémon · 6.2 GB → …", "Âge, São Paulo, français — Ελληνικά",
+        for text in ("Caféine · 6.2 GB → …", "Âge, São Paulo, français — Ελληνικά",
                      "日本語 🎮", "\ufeff# Title\r\n", "Ã Â â ð"):
             self.assertIsNone(problem(text.encode()))
 
