@@ -1331,6 +1331,8 @@ class LaunchInputTests(unittest.TestCase):
 
 
     def test_metallica_achievement_family_matches_the_public_profile(self):
+        self.assertIn("MET", public_inventory.GADGET_FAMILIES)
+        self.assertNotIn("METALLICA_REMASTERED", public_inventory.GADGET_FAMILIES)
         seed = b'{"game_id":"METALLICA_REMASTERED","stern_game_code":"MET"}'
         self.assertEqual(public_inventory.binary_errors("app", seed), [])
         other = b'{"game_id":"METALLICA_REMASTERED_OTHER"}'

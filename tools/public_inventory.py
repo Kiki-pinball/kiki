@@ -46,8 +46,8 @@ HOST_EXPORTS = frozenset("""
 GADGET_FAMILIES = frozenset("""
     AEROSMITH AVENGERS_INFINITY BATMAN_66 BEATLES_DIAMOND DEADPOOL DUNGEONS_AND_DRAGONS ELVIRA3
     FOO_FIGHTERS GODZILLA GUARDIANS IRON_MAIDEN JAMES_BOND JAMES_BOND_60TH JAWS JOHN_WICK JPP
-    JURASSIC_PARK KING_KONG LED_ZEPPELIN MANDALORIAN MET METALLICA_REMASTERED MUNSTERS RUSH
-    STAR_WARS STRANGER_THINGS SWH SWORD_OF_RAGE TMNT UNCANNY_XMEN VENOM
+    JURASSIC_PARK KING_KONG LED_ZEPPELIN MANDALORIAN MET MUNSTERS RUSH STAR_WARS
+    STRANGER_THINGS SWH SWORD_OF_RAGE TMNT UNCANNY_XMEN VENOM
 """.split())
 # Playfield layouts the public Gadget ships, by machine, reviewed with the resources.
 PLAYFIELD_GAMES = frozenset("""
@@ -61,6 +61,9 @@ PLAYFIELD_GAMES = frozenset("""
     STRANGER_THINGS_2023_PREMIUM STRANGER_THINGS_LE STRANGER_THINGS_PRO SWORD_OF_RAGE_LE
     SWORD_OF_RAGE_PRO TMNT_LE TMNT_PRO UNCANNY_XMEN_LE UNCANNY_XMEN_PRO VENOM_LE VENOM_PRO
 """.split())
+# Source catalogs use the artwork code MET. Gadget packages its achievements
+# under the matching runtime family, separate from the LE playfield ID.
+GADGET_BINARY_IDS = GADGET_FAMILIES | PLAYFIELD_GAMES | {"METALLICA_REMASTERED"}
 # Runtime identifiers a public Gadget may contain besides the kiki_host_ API, in
 # any letter case: the library, its options and the published status flags.
 RUNTIME_NAMES = frozenset("""
@@ -165,7 +168,7 @@ def binary_errors(name, data):
     errors = []
     ids, unreadable = game_ids(data)
     for value in ids:
-        if value.upper() not in GADGET_FAMILIES | PLAYFIELD_GAMES:
+        if value.upper() not in GADGET_BINARY_IDS:
             errors.append(f"Unlisted game id {value} in {name}")
     if unreadable:
         errors.append(f"Unreadable game id in {name}")
