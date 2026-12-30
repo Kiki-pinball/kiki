@@ -23,6 +23,7 @@ constants = {
     "CAP_METADATA": 4096, "CAP_LOW_LATENCY_AUDIO": 8192,
     # Launch requires a validated installation and fresh run directory.
     "CAP_PREPARED_GAME": 16384,
+    "CAP_CONNECTED_PLAYERS": 32768,
     "OPTION_VIDEO_DECODE": 1, "OPTION_RGBA_BOTTOM_LEFT": 2, "OPTION_RECORD_SCORES": 4, "OPTION_ONLINE": 8,
     "OPTION_SKIP_SECONDARY_DISPLAY": 16, "OPTION_IC_TESTING": 32,
     "LAMP": 1, "GI": 2, "COIL": 3, "MOTOR": 4,

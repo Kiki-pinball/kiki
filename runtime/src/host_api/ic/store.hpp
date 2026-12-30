@@ -253,7 +253,7 @@ inline void report(const std::string& uuid, const std::string& owner, const std:
 }
 
 inline std::string recent(const std::string& uuid, bool account,
-                          bool (*allowAward)(const std::string&) = nullptr, bool accountStats=false) {
+                          bool (*allowed)(const std::string&) = nullptr, bool accountStats=false) {
     if (!identifier(uuid)) return {};
     std::error_code ec;
     std::vector<std::string> rows, stats;
@@ -264,6 +264,7 @@ inline std::string recent(const std::string& uuid, bool account,
         auto fields=split(row);
         if (fields.size()!=7 || !identifier(fields[3]) ||
             row.find_first_of("\r\n")!=std::string::npos || row.find('\0')!=std::string::npos) continue;
+        if (account && allowed && !allowed(fields[0])) continue;
         rows.push_back(std::move(row));
     }
     std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){
@@ -278,9 +279,9 @@ inline std::string recent(const std::string& uuid, bool account,
         while (std::getline(records,row)) {
             // A legacy file may contain both a best and obsolete awards.
             // Exclude hidden rows before they can consume the reply budget.
-            if (allowAward) {
+            if (allowed) {
                 const auto fields=split(row,4);
-                if (fields.size()>=2 && fields[1]=="award" && !allowAward(fields[0])) continue;
+                if (fields.size()>=2 && (account || fields[1]=="award") && !allowed(fields[0])) continue;
             }
             if (result.size()+row.size()+1>49152) return result;
             result+=row+"\n";

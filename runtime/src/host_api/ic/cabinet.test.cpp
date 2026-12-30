@@ -12,9 +12,10 @@
 // Exercise the production eligibility lookup with two synthetic adapters.
 int32_t KIKI_HOST_CALL kiki_host_profile_at(uint32_t index, kiki_host_profile *p) {
     static const char* ids[]={"demo","DEMO","DEMO_PREMIUM","LOCAL_GAME",
-        "DEADPOOL_LE","DUNGEONS_AND_DRAGONS_LE","VENOM_PRO"};
+        "DEADPOOL_LE","DUNGEONS_AND_DRAGONS_LE","VENOM_PRO","EXTRA_LE","EXTRA_PREMIUM"};
     if (index>=sizeof(ids)/sizeof(*ids)) return KIKI_HOST_END;
-    p->system_id=index==3 ? "other" : "spike2";
+    p->system_id=index==3 || index>=7 ? "other" : "spike2";
+    if (index!=3) p->capabilities=KIKI_HOST_CAP_CONNECTED_PLAYERS;
     p->game_id=ids[index];
     return KIKI_HOST_OK;
 }
@@ -22,7 +23,7 @@ int32_t KIKI_HOST_CALL kiki_host_profile_at(uint32_t index, kiki_host_profile *p
 namespace kiki::ic {
 static fs::path root;
 fs::path fixtureDirectory() { return root; }
-static std::string method, request, response, key, uploadResult, loginResult, saveReply, saveResult;
+static std::string method, request, response, key, uploadResult, loginResult, saveReply, saveResult, deniedModel;
 std::string exchange(const std::string& token, const std::string& action, const std::string& body) {
     if (key.empty()) key=token;
     if (token.size()!=64 || token!=key) throw std::runtime_error("device identity changed");
@@ -31,6 +32,8 @@ std::string exchange(const std::string& token, const std::string& action, const 
     if (action=="save-read") return saveReply;
     if (action=="save-write") return saveResult;
     if (action=="sync-login") return loginResult;
+    if (action=="progress" && !deniedModel.empty() && body.find("\t"+deniedModel+"\t")!=body.npos)
+        return "invalid";
     return action=="progress" ? uploadResult : response;
 }
 } // namespace kiki::ic
@@ -241,6 +244,73 @@ static void roaming(const std::string& uuid,const std::string& profile,const std
         check(c.data.find("mixed")==c.data.npos);
     }
 
+    // An opted-in model uses the same login, saves, reports and awards.
+    // The account dashboard must never put a filtered row back from disk.
+    open("connected","EXTRA_LE");
+    Connection connected(currentModel);
+    saveReply=progress::prefix(uuid,currentModel);
+    response="login\t"+uuid+profile+"\t111\t4";
+    connected.tick(run,uuid,scan);
+    check(method=="ack" && request==run+"\tsent\t111");
+    check(save(root/"local_ic"/"achievement_library"/"EXTRA"/"achievements.json",
+        R"({"schema_version":1,"game_id":"EXTRA","achievements":[{"key":"SHOT","objective":"OB_SHOT","title":"Shot","description":"Hit","category":"Basic","points":1,"image":{"file":"demo.png"}}]})"));
+    game("player_auth?user_uuid="+uuid,"",true);
+    game("session_update",play,true);
+    game("session_end","{\"session_uuid\":\""+other+"\",\"final\":[{\"user_uuid\":\""+uuid+
+        "\",\"player_number\":2,\"abort\":false,\"leaderboard\":\"sys_standard\",\"score\":4500}]}",true);
+    game(prop,properties,true);
+    const auto change=progress::pending(uuid);
+    check(change.size()==1 && change.begin()->second.game==currentModel);
+    response="idle";
+    saveResult="saved";
+    connected.tick(run,uuid,scan);
+    check(method=="progress" && request.find("\tEXTRA_LE\tscore\t4500")!=request.npos &&
+          request.find("\tEXTRA_LE\taward\tSHOT\t")!=request.npos &&
+          request.find("\tEXTRA_LE\tfinal\t4500")!=request.npos);
+    check(progress::pending(uuid).empty() && fs::is_empty(root/"outbox"));
+    response="records\nEXTRA_LE\tscore\t4200\nDEMO\tscore\t10\nLOCAL_GAME\tscore\t8\n";
+    check(dashboard()=="DEMO\tscore\t10\nEXTRA_LE\tscore\t4200\n");
+    response.clear();
+    check(dashboard()=="DEMO\tscore\t10\n");
+    response="records\n";
+    check(dashboard().empty());
+
+    // The server denies a guest independently of the paired owner.
+    const auto guestPath=progress::snapshotFile(uuid,other,currentModel);
+    const auto previous=progress::encode(remote,other,currentModel);
+    check(save(guestPath,previous));
+    response="guest\t"+grant+"\t"+guest+"\t112\t4";
+    saveReply="invalid";
+    const auto offer=[](const char* owner,const char* data,const char* proof) {
+        return kiki_ic_offer_guest(cache.get(),owner,data,proof)!=0;
+    };
+    auto held=guestPath;
+    held.replace_extension(".held");
+    check(fs::create_directory(held)); // Cannot set the stale download aside.
+    connected.tick(run,uuid,scan,false,offer);
+    check(method=="ack" && request==run+"\trejected\t112" && read(guestPath)==previous);
+    check(fs::remove(held));
+    response="guest\t"+grant+"\t"+guest+"\t113\t4";
+    connected.tick(run,uuid,scan,false,offer);
+    check(method=="ack" && request==run+"\tsent\t113" && linked().uuid==uuid);
+    currentPlayer=other;
+    check(game("player_auth?user_uuid="+other,"",true).find("\"xp\":77")==std::string::npos);
+    check(!fs::exists(guestPath) && read(held)==previous);
+    game(guestProp,properties,true);
+    const auto denied=progress::pending(uuid);
+    check(denied.size()==1 && denied.begin()->second.login==grant && denied.begin()->second.player==other);
+    response="idle";
+    saveResult="invalid";
+    connected.tick(run,uuid,scan);
+    check(method=="save-write" && request.find(run+"\t"+other+"\t"+grant+"\tEXTRA_LE\t")==0);
+    check(fs::exists(progress::area(uuid)/"outbox"/(denied.begin()->first+".rejected")) &&
+          !fs::exists(progress::snapshotFile(uuid,other,currentModel)));
+    currentPlayer=uuid;
+    game(prop,R"({"properties":{"level":11}})",true);
+    saveResult="saved";
+    connected.tick(run,uuid,scan);
+    check(method=="save-write" && request.find(run+"\t"+uuid+"\t")==0 && progress::pending(uuid).empty());
+
     // No scan, no activity. Never infer a paired upload from a selected
     // player, local-only table, or offline/test play.
     open("local","VENOM_PRO");
@@ -338,6 +408,8 @@ int main() {
         check(!call(KIKI_IC_BEGIN) && result.state==KIKI_IC_CLOSED && std::strstr(result.message,"limit"));
         response="linked\t"+ticket+data+std::string(100,'X');
         check(call(KIKI_IC_ACCEPT,confirm)!=KIKI_HOST_OK && linked().uuid==uuid);
+        check(remoteGame("DEMO_PRE") && remoteGame("EXTRA_LE") && remoteGame("EXTRA_PREMIUM"));
+        check(!remoteGame("EXTRA_PRE") && !remoteGame("EXTRA") && !remoteGame("LOCAL_GAME"));
         const auto loginId=randomHex(16);
         record(ticket,loginId,"demo","score","100");
         record(uuid,"","demo","score","100");
@@ -392,6 +464,21 @@ int main() {
         client.tick(run,uuid,login);
         check(method=="poll" && read(held)==event);
         fs::remove(held);
+        // A denial is terminal only for the submitted model. Simulate the
+        // same login submitting an ordinary score in either directory order.
+        const auto denied=root/"outbox"/(uuid+"-denied.result");
+        const auto allowed=root/"outbox"/(uuid+"-allowed.result");
+        const auto prefix=uuid+"\t"+loginId+"\t";
+        check(save(denied,prefix+"EXTRA_LE\tscore\t19") && save(allowed,prefix+"DEMO\tscore\t21"));
+        deniedModel="EXTRA_LE";
+        for (int i=0;i<2;++i) {
+            client.tick(run,uuid,login);
+            check(method=="progress" && request.find('\n')==request.npos);
+        }
+        deniedModel.clear();
+        const auto rejected=root/"outbox"/(uuid+"-denied.rejected");
+        check(!fs::exists(allowed) && !fs::exists(denied) && read(rejected)==prefix+"EXTRA_LE\tscore\t19");
+        fs::remove(rejected);
 #ifdef KIKI_IC_GAME_FIXTURE
         // Reproduce a Gadget launch with no locally created player. Even a
         // legacy save with the same UUID must not seed the server identity.

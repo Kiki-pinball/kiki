@@ -18,25 +18,44 @@ std::string credential(bool create) {
         ? token : std::string{};
 }
 
-bool remoteGame(const std::string& game) {
-    // Catalog IDs are exact model names. The host catalog is immutable.
+struct GameCatalog {
+    std::set<std::string> connected, standard;
+};
+
+static const GameCatalog& catalog() {
+    // Catalog support permits a request. Only the service can authorize it.
     static const auto games = [] {
-        std::set<std::string> ids;
+        GameCatalog ids;
         for (uint32_t index=0;;++index) {
             kiki_host_profile p{};
             p.size=sizeof(p);
             p.abi=KIKI_HOST_ABI;
             const auto rc=kiki_host_profile_at(index,&p);
             if (rc==KIKI_HOST_END) return ids;
-            if (rc!=KIKI_HOST_OK || !p.system_id || !p.game_id) return std::set<std::string>{};
-            if (std::strcmp(p.system_id,"spike2")) continue;
+            if (rc!=KIKI_HOST_OK || !p.system_id || !p.game_id) return GameCatalog{};
+            if (!(p.capabilities & KIKI_HOST_CAP_CONNECTED_PLAYERS)) continue;
             std::string id=p.game_id;
-            ids.insert(id);
-            if (id.size()>8 && id.compare(id.size()-8,8,"_PREMIUM")==0)
-                ids.insert(id.substr(0,id.size()-8)+"_PRE");
+            ids.connected.insert(id);
+            // Preserve SPIKE 2's offline dashboard and legacy model aliases.
+            // Other account rows must come from the current records response.
+            if (std::strcmp(p.system_id,"spike2")) continue;
+            ids.standard.insert(id);
+            if (id.size()>8 && id.compare(id.size()-8,8,"_PREMIUM")==0) {
+                id=id.substr(0,id.size()-8)+"_PRE";
+                ids.connected.insert(id);
+                ids.standard.insert(id);
+            }
         }
     }();
-    return games.count(game)!=0;
+    return games;
+}
+
+bool remoteGame(const std::string& game) {
+    return catalog().connected.count(game)!=0;
+}
+
+bool standardGame(const std::string& game) {
+    return catalog().standard.count(game)!=0;
 }
 
 #ifndef KIKI_IC_FIXTURE
@@ -46,12 +65,12 @@ std::string exchange(const std::string& token, const std::string& action, const 
 #endif
 
 // Older servers and cached account histories can still contain local-only games.
-static std::string remoteRows(const std::string& data) {
+static std::string remoteRows(const std::string& data, bool (*allowed)(const std::string&) = remoteGame) {
     std::istringstream input(data);
     std::string row, result;
     while (std::getline(input,row)) {
         const auto tab=row.find('\t');
-        if (tab!=row.npos && remoteGame(row.substr(0,tab))) result+=row+"\n";
+        if (tab!=row.npos && allowed(row.substr(0,tab))) result+=row+"\n";
     }
     return result;
 }
@@ -62,7 +81,7 @@ static std::string remoteRows(const std::string& data) {
 static std::string dashboardRows(const std::string& uuid,const std::string& remote) {
     using Fields=std::vector<std::string>;
     std::map<std::string,Fields> sessions,awards,scores;
-    std::istringstream input(remote+"\n"+recent(uuid,true,remoteGame,true));
+    std::istringstream input(remote+"\n"+recent(uuid,true,standardGame,true));
     std::string row;
     auto newer=[](const auto& a,const auto& b) { return a.size()==b.size()?a>b:a.size()>b.size(); };
     while (std::getline(input,row)) {
@@ -173,7 +192,7 @@ static int32_t cabinetTools(uint32_t action, const std::string& argument, kiki_h
                     reply.find('\0')==std::string::npos) {
                     auto rows=remoteRows(reply.substr(8));
                     if (dashboard) {
-                        save(history(uuid,true)/"records.cache","records\n"+rows);
+                        save(history(uuid,true)/"records.cache","records\n"+remoteRows(rows,standardGame));
                         rows=dashboardRows(uuid,rows);
                     }
                     if (rows.size()>=sizeof(out.avatar)) return KIKI_HOST_FAILED;
@@ -186,12 +205,11 @@ static int32_t cabinetTools(uint32_t action, const std::string& argument, kiki_h
         if (dashboard) {
             if (!online() || linked().uuid!=uuid) return KIKI_HOST_NOT_FOUND;
             const auto cached=read(history(uuid,true)/"records.cache");
-            const auto rows=dashboardRows(uuid,cached.compare(0,8,"records\n") ? "" : cached.substr(8));
+            const auto rows=dashboardRows(uuid,cached.compare(0,8,"records\n") ? "" : remoteRows(cached.substr(8),standardGame));
             std::strcpy(out.avatar,rows.c_str());
             return done(syncStatus(uuid,false,rows.empty()).c_str());
         }
-        auto rows=recent(uuid,account,remoteGame);
-        if (account) rows=remoteRows(rows);
+        auto rows=recent(uuid,account,account ? standardGame : remoteGame);
         if (rows.size()>=sizeof(out.avatar)) return KIKI_HOST_FAILED;
         std::strcpy(out.avatar,rows.c_str());
         if (argument=="synced") return done("Offline. Showing reports saved on this cabinet.");

@@ -36,6 +36,8 @@ static int32_t describe(uint32_t index, const machine_profile_t *machine, kiki_h
 	/* Device and renderer compatibility are negotiated after start. */
 	profile.capabilities |= KIKI_HOST_CAP_GPU_NEGOTIATION;
 #endif
+	if (platform->connected_players)
+		profile.capabilities |= KIKI_HOST_CAP_CONNECTED_PLAYERS;
 	if (platform->formats & KIKI_GAME_FORMAT_EXTRACTED)
 		profile.formats |= KIKI_HOST_EXTRACTED;
 	if (platform->formats & KIKI_GAME_FORMAT_ROM_SET)

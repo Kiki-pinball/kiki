@@ -53,6 +53,7 @@ def probe(library, sdk):
         require(at(i, c.byref(row)) == 0 and row.system == b"spike2" and row.index == i
                 and row.id and row.id not in ids, "Catalog drift")
         require(not row.capabilities & 16384, "Direct profile marked prepared")
+        require(row.capabilities & 32768, "Missing connected players support")
         ids.add(row.id)
         other = Profile(c.sizeof(Profile), 4)
         require(find(row.system, row.id, c.byref(other)) == 0 and other.index == i, "Round trip")

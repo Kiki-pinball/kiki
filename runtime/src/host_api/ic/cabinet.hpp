@@ -8,6 +8,7 @@
 namespace kiki::ic {
 // The outbox is shared across games and may contain results from older clients.
 bool remoteGame(const std::string& game);
+bool standardGame(const std::string& game);
 std::string credential(bool create);
 std::string exchange(const std::string& token, const std::string& action, const std::string& body);
 
@@ -32,14 +33,27 @@ class Connection {
     bool active(const std::string& owner) const {
         return !stopping.load() && online() && linked().uuid==owner;
     }
-    bool loadSaves(const std::string& token,const std::string& run,const std::string& owner,
+    enum class SaveRead { unavailable, loaded, stale };
+    SaveRead loadSaves(const std::string& token,const std::string& run,const std::string& owner,
                    const std::string& player,const std::string& grant) {
         if (!progress::model(game) || !remoteGame(game) || !identifier(player) ||
-            !active(owner) || (grant.empty() && owner!=player)) return false;
+            !active(owner) || (grant.empty() && owner!=player)) return SaveRead::unavailable;
         const auto body=exchange(token,"save-read",run+"\t"+player+"\t"+(grant.empty()?"-":grant)+"\t"+game);
+        if (!active(owner)) return SaveRead::unavailable;
+        const auto path=progress::snapshotFile(owner,player,game);
+        if (body=="invalid" && !standardGame(game)) {
+            // A denied read must not reactivate an earlier download on login.
+            // Retain the bytes separately. Local saves and pending edits stay put.
+            std::error_code ec;
+            auto held=path;
+            held.replace_extension(".held");
+            fs::rename(path,held,ec);
+            if (ec && ec!=std::errc::no_such_file_or_directory) return SaveRead::stale;
+            return SaveRead::unavailable;
+        }
         progress::Snapshot entries;
-        if (!active(owner) || !progress::decode(body,player,game,entries)) return false;
-        return save(progress::snapshotFile(owner,player,game),body);
+        return progress::decode(body,player,game,entries) && save(path,body)
+            ? SaveRead::loaded : SaveRead::unavailable;
     }
 
     // Send one committed change at a time. Causal order matters even after a
@@ -139,10 +153,13 @@ public:
             const auto data = response.substr(6,requestAt - 6);
             const auto player = Profile::parse(data);
             // Guests can only be prefetched with a live, per-run grant.
+            auto saves=SaveRead::unavailable;
             if (!player.uuid.empty() && (!grant.empty() || loadedOwner!=uuid) &&
-                std::chrono::steady_clock::now()-before<ttl && loadSaves(token,run,uuid,player.uuid,grant) &&
-                grant.empty()) loadedOwner=uuid;
-            const bool accepted = !player.uuid.empty() && active(uuid) &&
+                std::chrono::steady_clock::now()-before<ttl) {
+                saves=loadSaves(token,run,uuid,player.uuid,grant);
+                if (saves==SaveRead::loaded && grant.empty()) loadedOwner=uuid;
+            }
+            const bool accepted = saves!=SaveRead::stale && !player.uuid.empty() && active(uuid) &&
                 std::chrono::steady_clock::now() - before < ttl && !stopping.load() &&
                 (grant.empty() ? player.uuid==uuid : guest(uuid.c_str(),data.c_str(),grant.c_str())) &&
                 scan(player.uuid.c_str());
@@ -156,7 +173,7 @@ public:
         // handler activates a snapshot only on a matching in-game login.
         if (!game.empty() && loadedOwner!=uuid && before>=retryAfter) {
             retryAfter=before+std::chrono::seconds(15);
-            if (loadSaves(token,run,uuid,uuid,{})) loadedOwner=uuid;
+            if (loadSaves(token,run,uuid,uuid,{})==SaveRead::loaded) loadedOwner=uuid;
         }
         sendSave(token,run,uuid);
         if ((nextBatch && before < *nextBatch) || !active(uuid)) return;
@@ -164,7 +181,7 @@ public:
         // One bounded batch per idle poll. No mixed identities, no blocking
         // the emulation thread, and no replay of a website scan on retry.
         std::vector<std::pair<fs::path,std::string>> files;
-        std::string player, login, batch;
+        std::string player, login, model, batch;
         for (const auto& file : fs::directory_iterator(directory() / "outbox", ec)) {
             if (stopping.load()) return;
             if (file.path().extension()!=".result" ||
@@ -175,8 +192,11 @@ public:
                 fields[5].size()<=10 && fields[5].find_first_not_of("0123456789")==std::string::npos;
             if ((fields.size()!=5 && !datedAward && fields.size()!=9) || !identifier(fields[0]) ||
                 !token32(fields[1]) || !remoteGame(fields[2]) || event.find_first_of("\r\n")!=std::string::npos) continue;
-            if (files.empty()) { player=fields[0]; login=fields[1]; }
+            // Keep standard results together, including legacy model aliases.
+            // Separately authorized games must not invalidate their neighbours.
+            if (files.empty()) { player=fields[0]; login=fields[1]; model=fields[2]; }
             if (player!=fields[0] || login!=fields[1]) continue;
+            if (model!=fields[2] && !(standardGame(model) && standardGame(fields[2]))) continue;
             if (!batch.empty()) batch+='\n';
             batch+=run+"\t"+event;
             files.emplace_back(file.path(),event);

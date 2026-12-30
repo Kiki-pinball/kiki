@@ -1581,6 +1581,12 @@ static void runtime_publish_ic_event(
 	runtime_unlock(runtime);
 }
 
+static int runtime_connected_players(const kiki_runtime_t *runtime)
+{
+	const kiki_linked_platform_t *platform = kiki_platform_by_id(runtime->platform);
+	return platform && platform->connected_players;
+}
+
 int runtime_ic_http_exchange(
 	void *user, const char *method, const char *url,
 	const uint8_t *body, size_t body_bytes,
@@ -1617,7 +1623,7 @@ int runtime_ic_http_exchange(
 	service_config.local_ic_dir = local_ic_dir;
 	service_config.profile_cache = runtime->ic_profile_cache;
 	service_config.game_id = profile->game_id;
-	service_config.local_players_only = runtime->platform != KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF;
+	service_config.local_players_only = !runtime_connected_players(runtime);
 	service_config.game_version = profile->game_version;
 	service_config.profile_id = profile->profile_id;
 	if (runtime->machine && runtime->machine->ic_wire_title)
@@ -8110,12 +8116,17 @@ static int32_t runtime_queue_qr_scan_with_identity(
 	const int linked_scan = !player_uuid_utf8 && kiki_ic_service_linked_uuid(runtime->ic_profile_cache, payload_utf8);
 	/* Run ROM and editor launches may simulate local players, but cannot
 	 * log in a web identity, including via the hardware shortcut. */
-	if (runtime->platform != KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF &&
-	    (linked_scan || (player_uuid_utf8 && kiki_ic_service_linked_uuid(runtime->ic_profile_cache, player_uuid_utf8)))) {
+	const int account = linked_scan || (player_uuid_utf8 &&
+		kiki_ic_service_linked_uuid(runtime->ic_profile_cache, player_uuid_utf8));
+	if (account && !runtime_connected_players(runtime)) {
 		*reason = "local_players_only";
 		return KIKI_STATUS_INVALID_STATE;
 	}
-	if (linked_scan && !(runtime->flags & KIKI_RUNTIME_FLAG_RECORD_SCORES)) {
+	if (account && !(runtime->flags & KIKI_RUNTIME_FLAG_IC_ONLINE)) {
+		*reason = "login_not_available";
+		return KIKI_STATUS_INVALID_STATE;
+	}
+	if (account && !(runtime->flags & KIKI_RUNTIME_FLAG_RECORD_SCORES)) {
 		*reason = "testing_only";
 		return KIKI_STATUS_INVALID_STATE;
 	}
@@ -8228,7 +8239,8 @@ static int32_t runtime_queue_qr_scan_with_identity(
 
 int kiki_spike_offer_guest(kiki_runtime_t *runtime, const char *owner, const char *data, const char *grant)
 {
-	return runtime && runtime->platform == KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF &&
+	return runtime && runtime_connected_players(runtime) &&
+	       (runtime->flags & KIKI_RUNTIME_FLAG_IC_ONLINE) &&
 	       (runtime->flags & KIKI_RUNTIME_FLAG_RECORD_SCORES) &&
 	       kiki_ic_offer_guest(runtime->ic_profile_cache, owner, data, grant);
 }
