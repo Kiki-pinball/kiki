@@ -305,7 +305,6 @@ struct kiki_runtime {
 	kiki_host_fs_root_t game_root_fs;
 	kiki_host_fs_root_t sysroot_fs;
 	kiki_host_fs_root_t state_fs;
-	kiki_host_fs_lock_t state_lock;
 	char error[KIKI_ERROR_CAPACITY];
 	char first_error[KIKI_ERROR_CAPACITY];
 	kiki_diagnostic_recorder_t *diagnostic_recorder;

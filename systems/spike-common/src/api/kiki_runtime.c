@@ -352,11 +352,6 @@ static int create_runtime_state_layout(kiki_runtime_t *runtime)
 			return -2;
 		}
 	}
-	if (!runtime->state_lock.locked &&
-	    kiki_host_fs_lock(
-	        &runtime->state_fs, ".kiki-runtime.lock",
-	        &runtime->state_lock) != 0)
-		return -3;
 	static const char *directories[] = {
 		"connectivity/dump/cores",
 		"data/nv",
@@ -394,9 +389,6 @@ int32_t prepare_runtime_state(kiki_runtime_t *runtime)
 	if (layout_result == -2)
 		return kiki_internal_fail(runtime, KIKI_STATUS_INVALID_ARGUMENT,
 		            "writable state must be outside the read-only Stern and game roots");
-	if (layout_result == -3)
-		return kiki_internal_fail(runtime, KIKI_STATUS_INVALID_STATE,
-		            "writable state is already owned by another runtime");
 	if (layout_result != 0)
 		return kiki_internal_fail(runtime, KIKI_STATUS_IO_ERROR,
 		            "could not create the runtime state directory layout");
@@ -5444,7 +5436,6 @@ void KIKI_CALL kiki_runtime_destroy(kiki_runtime_t *runtime)
 	if (runtime->game_file)
 		fclose(runtime->game_file);
 	kiki_ic_profile_cache_destroy(runtime->ic_profile_cache);
-	kiki_host_fs_unlock(&runtime->state_lock);
 	guest_mem_destroy(&runtime->game_memory);
 	runtime_release_display_sharing(runtime);
 	kiki_gl_renderer_destroy(runtime->gl_renderer);

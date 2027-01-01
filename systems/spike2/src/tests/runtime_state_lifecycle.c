@@ -165,7 +165,7 @@ int main(int argc, char **argv)
 	      "create through the public runtime lifecycle");
 	kiki_runtime_t *competing = NULL;
 	check(test_runtime_create(&config, &competing) == KIKI_STATUS_OK && competing,
-	      "create a second runtime before either owns writable state");
+	      "create a second runtime using the same save directory");
 	check(join_path(path, sizeof(path), argv[1], "replacement-game") == 0 &&
 	          write_fixture(path, digest) == 0,
 	      "create a replacement executable after runtime creation");
@@ -185,8 +185,11 @@ int main(int argc, char **argv)
 	check(runtime && kiki_runtime_load(runtime) == KIKI_STATUS_OK,
 	      "load maps the pinned original despite path replacement");
 	check(competing &&
-	          kiki_runtime_load(competing) == KIKI_STATUS_INVALID_STATE,
-	      "a second runtime cannot own the same writable state");
+	          kiki_runtime_load(competing) == KIKI_STATUS_OK,
+	      "another runtime can load the same writable state");
+	check(join_path(path, sizeof(path), state_path, ".kiki-runtime.lock") == 0 &&
+	          kiki_path_stat(path, &rejected_state_metadata) != 0,
+	      "loading a game creates no save lock file");
 	if (competing) kiki_runtime_destroy(competing);
 	check(runtime && read_repaired_marker(eeprom_path),
 	      "restore and persist EEPROM before the loaded transition");
