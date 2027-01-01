@@ -14,6 +14,8 @@ import re
 import sys
 
 SUPPORTED = {
+    "HOME",  # macOS and Linux per-user saves, documented in runtime/README.md
+    "XDG_STATE_HOME",  # Linux per-user saves, overrides the HOME default
     "KIKI_BOOT_FAST_FORWARD",  # disable boot virtual-clock fast-forwarding (0)
     "KIKI_CPU_BACKEND",  # documented CPU override (VPX plugin README)
     "KIKI_LOG_NODEBUS",  # Gadget runtime debug environment, VPX plugin debug
