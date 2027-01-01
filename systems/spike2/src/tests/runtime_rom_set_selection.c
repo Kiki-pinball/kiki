@@ -57,7 +57,7 @@ static int32_t create(
 
 static void check_accepted(
 	const char *game_path, const char *sysroot_path, const char *profile_id,
-	uint32_t expected_platform, const char *description)
+	uint32_t expected_platform, const char *expected_profile, const char *description)
 {
 	kiki_runtime_t *runtime = NULL;
 	int32_t status = create(game_path, sysroot_path, profile_id, 0, &runtime);
@@ -66,7 +66,8 @@ static void check_accepted(
 	descriptor.struct_size = sizeof(descriptor);
 	check(status == KIKI_STATUS_OK && runtime &&
 	      kiki_runtime_get_descriptor(runtime, &descriptor) == KIKI_STATUS_OK &&
-	      descriptor.platform == expected_platform &&
+	      descriptor.platform == expected_platform && descriptor.profile_id_utf8 &&
+	      (!expected_profile || !strcmp(expected_profile, descriptor.profile_id_utf8)) &&
 	      descriptor.profile_selection ==
 	          (profile_id && !strcmp(profile_id, descriptor.profile_id_utf8)
 	              ? KIKI_RUNTIME_PROFILE_SELECTION_EXPLICIT : KIKI_RUNTIME_PROFILE_SELECTION_INFERRED),
@@ -103,13 +104,13 @@ int main(void)
 
 	printf("accepted:\n");
 	check_accepted(archive, archive, "GODZILLA_LE/1.14.0",
-	               KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
+	               KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF, "GODZILLA_LE/1.14.0",
 	               "a self-contained set with an explicit Spike 2 profile");
 	check_accepted(archive, folder, "GODZILLA_LE/1.14.0",
-	               KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
+	               KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF, "GODZILLA_LE/1.14.0",
 	               "a set with a separate Stern root directory");
 	check_accepted("C:/fixtures/games/godzilla_le/game", NULL, "GODZILLA_LE/1.14.0",
-	               KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
+	               KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF, "GODZILLA_LE/1.14.0",
 	               "an extracted executable path still selects its directory root");
 
 	const uint32_t formats = KIKI_GAME_FORMAT_EXTRACTED | KIKI_GAME_FORMAT_ROM_SET;
@@ -137,9 +138,9 @@ int main(void)
 		if (seen[p]++) continue;
 		check(kiki_runtime_game_formats(info.platform) == linked[p].formats,
 		      "platform advertises its declared game formats");
-		check_accepted(archive, archive, info.profile_id_utf8, info.platform,
+		check_accepted(archive, archive, info.profile_id_utf8, info.platform, info.profile_id_utf8,
 		               "linked platform can mount both roots from a set");
-		check_accepted(archive, folder, info.profile_id_utf8, info.platform,
+		check_accepted(archive, folder, info.profile_id_utf8, info.platform, info.profile_id_utf8,
 		               "linked platform can use a separate root directory");
 	}
 	for (size_t p = 0; p < platforms; ++p)
@@ -167,13 +168,23 @@ int main(void)
 	compact[0].data = game;
 	compact[0].data_length = sizeof(game);
 	check(write_archive(named, compact, 2, 0, NULL, 0), "write a renamed set with an embedded directory");
-	check_accepted(named, NULL, NULL, KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
+	check_accepted(named, NULL, NULL, KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF, "GODZILLA_LE/1.14.0",
 	               "compact set uses its own root and a profile from its contents");
-	check_accepted(named, NULL, "UNREGISTERED/9.99.0", KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
+	check_accepted(named, NULL, "UNREGISTERED/9.99.0", KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF, "GODZILLA_LE/1.14.0",
 	               "stale registration falls back to the remembered ROM");
+	FILE *ini = fopen(associations, "ab");
+	check(ini != NULL, "open the remembered profile for editing");
+	if (ini) {
+		fputs("override=GODZILLA_LE/1.13.0\n", ini);
+		fclose(ini);
+	}
+	check_accepted(named, NULL, NULL, KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF, "GODZILLA_LE/1.13.0",
+	               "automatic selection honors a manual override");
+	check_accepted(named, NULL, "GODZILLA_LE/1.14.0", KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
+	               "GODZILLA_LE/1.14.0", "an explicit host profile takes priority over the INI");
 	check(remove(named) == 0, "released the compact archive");
 	check(remove(associations) == 0, "the detected profile is stored beside the ROM");
-	check_accepted(archive, NULL, "GODZILLA_LE/1.99.0", KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
+	check_accepted(archive, NULL, "GODZILLA_LE/1.99.0", KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF, NULL,
 	               "an unlisted version can use a likely cabinet");
 	printf("refused:\n");
 	check_refused(archive, archive, "NOT_A_GAME/1.0.0", 0,

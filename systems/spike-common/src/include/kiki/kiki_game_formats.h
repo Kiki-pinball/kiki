@@ -148,19 +148,25 @@ inline const Machine *gameMachine(Read read) {
             const unsigned bytes = length - offset < chunk ? length - offset : chunk;
             std::string data(bytes + overlap, '\0');
             if (!read(start + offset - overlap, &data[0], data.size())) break;
-            // Prefer a full lowercase directory. Compilers can merge a
-            // string into the suffix of another, e.g. "prefix_directory".
-            for (char boundary : {'\0', '_'}) {
+            // Search for the name first. NUL padding is common enough to
+            // make looking for a leading NUL expensive in modified ROMs.
+            const auto findDirectory = [&](bool allowSuffix) -> const Machine * {
+                const Machine *suffix = nullptr;
                 for (const auto &m : machines) {
-                    const std::string token = boundary + std::string(m.directory) + '\0';
-                    if (data.find(token) != std::string::npos) return &m;
+                    const auto needleSize = std::string_view(m.directory).size() + 1; // include the NUL
+                    std::size_t at = 0;
+                    while ((at = data.find(m.directory, at, needleSize)) != std::string::npos) {
+                        if (at == 0 ? offset == 0 : data[at - 1] == '\0') return &m;
+                        // A compiler may merge the string into "prefix_directory".
+                        if (allowSuffix && !suffix && at && data[at - 1] == '_') suffix = &m;
+                        ++at;
+                    }
                 }
-            }
+                return suffix;
+            };
+            if (const auto *m = findDirectory(true)) return m;
             data = lower(std::move(data));
-            for (const auto &m : machines) {
-                const std::string token = '\0' + std::string(m.directory) + '\0';
-                if (data.find(token) != std::string::npos) return &m;
-            }
+            if (const auto *m = findDirectory(false)) return m;
         }
         break;
     }

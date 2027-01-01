@@ -154,7 +154,10 @@ inline std::filesystem::path findRomSet(const std::filesystem::path &root,
             game = named.profileGame;
             revision = named.version;
         } else {
-            const auto match = identify(file);
+            // A remembered cabinet is enough for folder lookup, even if
+            // the player chose another execution profile for that ZIP.
+            auto match = RomAssociation(file).detected;
+            if (match.empty()) match = identify(file);
             const auto sep = match.find('/');
             if (sep == std::string::npos) continue;
             game = lower(match.substr(0, sep));

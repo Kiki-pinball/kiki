@@ -1246,6 +1246,8 @@ class LaunchInputTests(unittest.TestCase):
             catalog = "".join(f"KIKI_HOST_API int32_t KIKI_HOST_CALL {name}(void);\n"
                               for name in sorted(public_inventory.HOST_EXPORTS))
             write(generated / "kiki_host_catalog.h", catalog.encode())
+            write(generated / "kiki_spike2_machines.inc", "".join(
+                f'    {{"game_{i}", "game_{i}", "1.0"}},\n' for i in range(len(profiles))).encode())
             pairs = generated / "kiki_profile_pairs.inc"
             write(pairs, "".join(f'    {{"spike2", "{p}"}},\n' for p in profiles).encode())
             write(generated / "kiki_platforms.inc", b'#include "platforms/spike2/api/catalog.inc"\n')
@@ -1418,7 +1420,8 @@ class LaunchInputTests(unittest.TestCase):
 
     def test_host_exports_are_one_set(self):
         # All editions expose the same API, including cabinet pairing without a game.
-        self.assertEqual(len(public_inventory.HOST_EXPORTS), 42)
+        self.assertEqual(len(public_inventory.HOST_EXPORTS), 43)
+        self.assertIn("kiki_host_spike_resolve_rom", public_inventory.HOST_EXPORTS)
         self.assertIn("kiki_host_ic_pair", public_inventory.HOST_EXPORTS)
         self.assertIn("kiki_host_prepare", public_inventory.HOST_EXPORTS)
         self.assertTrue(all(name.startswith("kiki_host_") for name in public_inventory.HOST_EXPORTS))
