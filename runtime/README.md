@@ -45,6 +45,37 @@ It provides hardware inventories, board configuration, diagnostic snapshots,
 lighting replay and checkpoints. Live checkpoint support depends on the
 selected machine and its configuration. The engine owns the device throughout.
 
+## SPIKE 2 ROMs
+
+Use `kiki_host_spike_resolve_rom` with a ZIP path and an optional profile hint
+when the host needs the machine inventory before opening the session. For a
+direct `kiki_host_open`, supply the ZIP as the game path. The system root
+defaults to the same ZIP. A missing or unknown SPIKE 2 profile requests
+inference. Existing callers can still select an exact profile explicitly.
+
+A standard set name usually resolves without opening the archive. For
+renamed sets Kiki samples the game executable and uses the closest available
+profile. These hints also work for modified sets. They do not certify a
+particular revision. Compact and full sets use the same guest interfaces.
+
+### Rebuilding the ARM guest
+
+The checked-in SPIKE 2 guest supplies the sound, graphics and media entry
+points expected by the game. From `systems/spike2/src`, use an ARM hard-float
+Linux toolchain with 32-bit time and file offsets to match the game ABI.
+
+```sh
+h=platforms/spike2/guest/headless
+out=resources/platforms/spike2/armhf
+arm-linux-gnueabihf-gcc -std=gnu11 -U_TIME_BITS -D_TIME_BITS=32 \
+  -U_FILE_OFFSET_BITS -D_FILE_OFFSET_BITS=32 -O2 -Wall -Wextra -Werror \
+  -ffreestanding -fno-stack-protector -fPIC -shared -nostdlib \
+  -Wl,--hash-style=both,--build-id=none,-z,max-page-size=4096,-soname,libasound.so.2,--version-script=$h/spike2_headless.map \
+  -s -I. -I../../spike-common/src "$h/spike2_headless.c" "$h/spike2_gl_guest.c" \
+  -o "$out/kiki_spike2_headless.so"
+(cd "$out" && sha256sum kiki_spike2_headless.so > kiki_spike2_headless.so.sha256)
+```
+
 ## Diagnostics in the environment
 
 Release builds read only the options hosts set on purpose from the environment, such as `KIKI_RUNTIME_OPTIONS`, `KIKI_RUN_DIR` and `KIKI_LOG_NODEBUS`; `runtime/tests/environment_options.py` lists them. Developer traces, profiles, pacing and backend overrides take effect only when the process also has `KIKI_DIAGNOSTICS=1`, so a variable left in a user's environment cannot slow the engine or change its timing. Set both for a diagnostic run, for example `KIKI_DIAGNOSTICS=1` and `KIKI_VIDEO_TIMING=1`. Any other value of `KIKI_DIAGNOSTICS` leaves them off.

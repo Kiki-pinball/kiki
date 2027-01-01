@@ -1,141 +1,79 @@
 #include "platforms/spike2/guest/headless/spike2_media_protocol.h"
 
-/* Keep real library objects for the game's ABI, but never start their streaming
- * tasks. A single delivery thread asks the host for one decoded frame at a time. */
+/* One worker requests decoded frames from the host. The game controls
+ * presentation time, frame lifetime, pause, seek and clip changes. */
 struct direct_media {
-	struct direct_media *next;
-	void *pipeline, *source, *sink, *pad, *caps;
-	void *mutex, *condition;
-	unsigned long thread;
+	struct media_object pipeline;
+	struct media_object *source, *sink;
+	struct media_caps *caps;
+	pthread_mutex_t mutex;
+	pthread_cond_t condition;
+	pthread_t thread;
 	int state, quit, opened, eof, failed, memory_source, seek_pending;
 	int accepting_input, callback_active, control_active;
 	unsigned users;
 	int destroy_pending;
-	unsigned long control_thread;
+	pthread_t control_thread;
 	int clock_paused;
 	uint64_t pause_started_ns, paused_ns;
-	unsigned long callback_thread;
-	const uint8_t *input;
-	void *input_buffer;
-	uint32_t input_bytes;
+	pthread_t callback_thread;
+	struct media_buffer *input_buffer;
 	int64_t duration, position, seek_position;
 	uint16_t width, height;
-	/* One atomic snapshot: zero is unavailable, otherwise duration + 1.
-	 * Queries cannot pair a new readiness flag with an old/torn duration. */
 	uint64_t published_duration __attribute__((aligned(8)));
 	double rate;
-	struct kiki_video_decoder proxy;
+	uint64_t last_pts, frame_duration;
 };
-static struct direct_media *direct_pipelines;
-struct direct_element { struct direct_element *next; void *object; int kind; };
-static struct direct_element *direct_elements;
-/* Protect registry links only. Media I/O, callbacks and thread joins run
- * outside this lock; the caller retains the GStreamer object it operates on. */
-static int direct_registry_busy;
-static void direct_registry_lock(void)
-{
-	while (__sync_lock_test_and_set(&direct_registry_busy, 1)) video_sleep_ms(1);
-}
-static void direct_registry_unlock(void)
-{
-	__sync_lock_release(&direct_registry_busy);
-}
-static void *(*dm_mutex_new)(void);
-static void (*dm_mutex_lock)(void *);
-static void (*dm_mutex_unlock)(void *);
-static void (*dm_mutex_free)(void *);
-static void *(*dm_cond_new)(void);
-static void (*dm_cond_wait)(void *, void *);
-static int (*dm_cond_timed_wait)(void *, void *, void *);
-static void (*dm_cond_signal)(void *);
-static void (*dm_cond_broadcast)(void *);
-static void (*dm_cond_free)(void *);
-static void (*dm_emit)(void *, const char *, ...);
-static void (*dm_get)(void *, const char *, ...);
-static int (*dm_join)(unsigned long, void **);
-static int (*dm_detach)(unsigned long);
-static unsigned long (*dm_self)(void);
 
-/* The runtime supplies this selection when constructing the guest process.
- * Resolve it once, rather than searching its environment on every query. */
-static int direct_selection;
-static int direct_enabled(void)
+static struct direct_media *direct_find(struct media_object *object)
 {
-	int selection = __atomic_load_n(&direct_selection, __ATOMIC_RELAXED);
-	if (selection) return selection == 1;
-	const char *choice = getenv("KIKI_SPIKE2_VIDEO");
-	selection = !choice || !text_equal(choice, "gstreamer") ? 1 : 2;
-	__atomic_store_n(&direct_selection, selection, __ATOMIC_RELAXED);
-	return selection == 1;
+	if (object && object->parent) object = object->parent;
+	return object && object->type == &pipeline_type ? (struct direct_media *)object : NULL;
 }
 
-static int direct_query_duration(struct direct_media *p, int64_t *value)
+static void release_video_sentinel(void *value)
 {
-	uint64_t snapshot = __atomic_load_n(&p->published_duration, __ATOMIC_ACQUIRE);
-	*value = snapshot ? (int64_t)(snapshot - 1) : 0;
-	return snapshot != 0;
+	kiki_video_release_payload_t request = { (uint32_t)(uintptr_t)value };
+	exchange_video_message(KIKI_VIDEO_OP_RELEASE_FRAME, &request, sizeof(request), NULL, 0);
 }
 
-static int direct_symbols(void)
+static void deliver_frame(struct direct_media *p, const kiki_video_acquire_response_t *frame)
 {
-	static int ready;
-	direct_registry_lock();
-	if (ready) { direct_registry_unlock(); return 1; }
-#define DM_RESOLVE(name, symbol) *(void **)(&name) = dlsym((void *)(intptr_t)-1, symbol)
-	DM_RESOLVE(dm_mutex_new, "g_mutex_new");
-	DM_RESOLVE(dm_mutex_lock, "g_mutex_lock");
-	DM_RESOLVE(dm_mutex_unlock, "g_mutex_unlock");
-	DM_RESOLVE(dm_mutex_free, "g_mutex_free");
-	DM_RESOLVE(dm_cond_new, "g_cond_new");
-	DM_RESOLVE(dm_cond_wait, "g_cond_wait");
-	DM_RESOLVE(dm_cond_timed_wait, "g_cond_timed_wait");
-	DM_RESOLVE(dm_cond_signal, "g_cond_signal");
-	DM_RESOLVE(dm_cond_broadcast, "g_cond_broadcast");
-	DM_RESOLVE(dm_cond_free, "g_cond_free");
-	DM_RESOLVE(dm_emit, "g_signal_emit_by_name");
-	DM_RESOLVE(dm_get, "g_object_get");
-	DM_RESOLVE(dm_join, "pthread_join");
-	DM_RESOLVE(dm_detach, "pthread_detach");
-	DM_RESOLVE(dm_self, "pthread_self");
-#undef DM_RESOLVE
-	ready = dm_mutex_new && dm_mutex_lock && dm_mutex_unlock && dm_mutex_free &&
-		dm_cond_new && dm_cond_wait && dm_cond_timed_wait && dm_cond_signal &&
-		dm_cond_broadcast && dm_cond_free && dm_emit && dm_get && dm_join && dm_detach && dm_self &&
-		kiki_pthread_create && kiki_g_object_weak_ref && kiki_gst_object_unref &&
-		kiki_gst_object_has_ancestor && kiki_gst_element_get_static_pad &&
-		kiki_gst_caps_from_string && kiki_gst_caps_unref && kiki_gst_mini_object_unref;
-	direct_registry_unlock();
-	return ready;
+	struct media_buffer *buffer = gst_buffer_new();
+	if (!buffer) {
+		release_video_sentinel((void *)(uintptr_t)frame->sentinel);
+		return;
+	}
+	uint64_t pts = frame->pts >= 0 ? (uint64_t)frame->pts : UINT64_MAX;
+	if (pts != UINT64_MAX) {
+		if (p->last_pts < pts && pts - p->last_pts < UINT64_C(1000000000))
+			p->frame_duration = pts - p->last_pts;
+		p->last_pts = pts;
+	}
+	buffer->allocation = buffer->data = (uint8_t *)(uintptr_t)frame->sentinel;
+	buffer->size = frame->width * frame->height * 3u / 2u;
+	buffer->timestamp = pts;
+	buffer->duration = p->frame_duration ? p->frame_duration : UINT64_C(33366667);
+	buffer->release = release_video_sentinel;
+	buffer->caps = media_caps_ref(p->caps);
+	if (p->sink->handoff) p->sink->handoff(p->sink, buffer, p->sink, p->sink->user);
+	gst_mini_object_unref(buffer);
 }
 
 /* State/seek callers wait for an already committed callback. Callbacks may
  * themselves query, pause or seek, so do not wait on their own delivery. */
 static void direct_wait_callback(struct direct_media *p)
 {
-	while (p->callback_active && p->callback_thread != dm_self())
-		dm_cond_wait(p->condition, p->mutex);
+	while (p->callback_active && p->callback_thread != pthread_self())
+		pthread_cond_wait(&p->condition, &p->mutex);
 }
 
 static void direct_callback_done(struct direct_media *p)
 {
-	dm_mutex_lock(p->mutex);
+	pthread_mutex_lock(&p->mutex);
 	p->callback_active = 0;
-	dm_cond_broadcast(p->condition);
-	dm_mutex_unlock(p->mutex);
-}
-
-static struct direct_media *direct_find(void *object)
-{
-	struct direct_media *found = (void *)0;
-	direct_registry_lock();
-	for (struct direct_media *p = direct_pipelines; p; p = p->next) {
-		if (p->pipeline == object || p->source == object || p->pad == object ||
-		    (kiki_gst_object_has_ancestor && kiki_gst_object_has_ancestor(object, p->pipeline))) {
-			found = p; break;
-		}
-	}
-	direct_registry_unlock();
-	return found;
+	pthread_cond_broadcast(&p->condition);
+	pthread_mutex_unlock(&p->mutex);
 }
 
 static int direct_command(struct direct_media *p, unsigned op, int64_t value,
@@ -150,11 +88,11 @@ static int direct_info(struct direct_media *p, unsigned op, int64_t value)
 	kiki_media_info_t info;
 	if (direct_command(p, op, value, &info, sizeof(info)) || info.status) return -1;
 	if (op == KIKI_MEDIA_OPEN || op == KIKI_MEDIA_OPEN_FD) {
-		dm_mutex_lock(p->mutex);
+		pthread_mutex_lock(&p->mutex);
 		p->duration = info.duration_ns;
 		p->width = info.width;
 		p->height = info.height;
-		dm_mutex_unlock(p->mutex);
+		pthread_mutex_unlock(&p->mutex);
 	}
 	return 0;
 }
@@ -165,18 +103,19 @@ static int direct_info(struct direct_media *p, unsigned op, int64_t value)
 static void direct_unlock_release(struct direct_media *p)
 {
 	int dispose = --p->users == 0 && p->destroy_pending;
-	dm_mutex_unlock(p->mutex);
+	pthread_mutex_unlock(&p->mutex);
 	if (!dispose) return;
 	if (p->opened) direct_info(p, KIKI_MEDIA_CLOSE, 0);
-	if (p->input_buffer) kiki_gst_mini_object_unref(p->input_buffer);
-	if (p->pad) kiki_gst_object_unref(p->pad);
-	if (p->caps) kiki_gst_caps_unref(p->caps);
-	dm_cond_free(p->condition); dm_mutex_free(p->mutex); free(p);
+	gst_mini_object_unref(p->input_buffer);
+	gst_caps_unref(p->caps);
+	pthread_cond_destroy(&p->condition);
+	pthread_mutex_destroy(&p->mutex);
+	media_dispose(&p->pipeline);
 }
 
 static void direct_release(struct direct_media *p)
 {
-	dm_mutex_lock(p->mutex);
+	pthread_mutex_lock(&p->mutex);
 	direct_unlock_release(p);
 }
 
@@ -192,14 +131,9 @@ static int direct_append(struct direct_media *p, const uint8_t *bytes, uint32_t 
 static int direct_open(struct direct_media *p)
 {
 	if (!p->memory_source) {
-		char *path = (void *)0;
-		if (direct_adapter.owns && direct_adapter.owns(p->source))
-			path = direct_adapter.location(p->source);
-		else
-			dm_get(p->source, "location", &path, (void *)0);
+		const char *path = p->source->location;
 		/* O_LARGEFILE is needed on the ARM32 guest for large concert clips. */
 		int fd = path ? open(path, 0100000) : -1;
-		free(path);
 		if (fd < 0) return -1;
 		int result = direct_info(p, KIKI_MEDIA_OPEN_FD, fd);
 		close(fd);
@@ -207,32 +141,31 @@ static int direct_open(struct direct_media *p)
 		return result;
 	}
 	int result = -1;
-	dm_mutex_lock(p->mutex); p->accepting_input = 1; dm_mutex_unlock(p->mutex);
-	dm_emit(p->source, "need-data", 65536u);
-	/* The application supplies a complete GstBuffer. Retain its ownership
-	 * until the bounded transfer finishes instead of duplicating it. */
-	for (unsigned i = 0; i < 5000; ++i) {
-		dm_mutex_lock(p->mutex);
-		int ready = p->input_buffer != (void *)0 || p->destroy_pending;
-		dm_mutex_unlock(p->mutex);
-		if (ready) break;
-		video_sleep_ms(1);
-	}
-	dm_mutex_lock(p->mutex);
+	pthread_mutex_lock(&p->mutex); p->accepting_input = 1; pthread_mutex_unlock(&p->mutex);
+	if (p->source->need_data)
+		p->source->need_data(p->source, 65536u, p->source->user);
+	/* A memory source supplies one complete buffer, synchronously or on
+	 * its loader thread. Hold the reference through the bounded transfer. */
+	struct timespec until;
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec += 5;
+	pthread_mutex_lock(&p->mutex);
+	while (!p->input_buffer && !p->destroy_pending)
+		if (pthread_cond_timedwait(&p->condition, &p->mutex, &until)) break;
 	p->accepting_input = 0;
-	uint32_t length = p->input_bytes;
-	dm_mutex_unlock(p->mutex);
+	uint32_t length = p->input_buffer ? p->input_buffer->size : 0;
+	pthread_mutex_unlock(&p->mutex);
 	if (!length || direct_info(p, KIKI_MEDIA_BEGIN, length)) goto done;
 	for (uint32_t offset = 0; offset < length;) {
 		uint32_t count = length - offset;
 		if (count > 65536) count = 65536;
-		if (direct_append(p, p->input + offset, count, offset)) goto done;
+		if (direct_append(p, p->input_buffer->data + offset, count, offset)) goto done;
 		offset += count;
 	}
 	result = direct_info(p, KIKI_MEDIA_OPEN, 0);
 done:
-	if (p->input_buffer) kiki_gst_mini_object_unref(p->input_buffer);
-	p->input_buffer = (void *)0; p->input = (void *)0; p->input_bytes = 0;
+	if (p->input_buffer) gst_mini_object_unref(p->input_buffer);
+	p->input_buffer = NULL;
 	if (result) direct_info(p, KIKI_MEDIA_CLOSE, 0);
 	return result;
 }
@@ -246,39 +179,15 @@ static void direct_finish_locked(struct direct_media *p, const char *failure)
 		p->failed = 1;
 		__atomic_store_n(&p->published_duration, 0, __ATOMIC_RELEASE);
 	}
-	p->callback_active = 1;
-	p->callback_thread = dm_self();
-	dm_mutex_unlock(p->mutex);
-
-	void *(*bus_get)(void *) = dlsym((void *)(intptr_t)-1, "gst_pipeline_get_bus");
-	void *(*eos_new)(void *) = dlsym((void *)(intptr_t)-1, "gst_message_new_eos");
-	int (*post)(void *, void *) = dlsym((void *)(intptr_t)-1, "gst_bus_post");
-	void *bus = bus_get && post ? bus_get(p->pipeline) : NULL;
-	if (bus) {
-		void *message = NULL;
-		if (failure) {
-			unsigned (*domain)(void) = dlsym((void *)(intptr_t)-1, "gst_stream_error_quark");
-			void *(*make)(unsigned, int, const char *) = dlsym((void *)(intptr_t)-1, "g_error_new_literal");
-			void (*release)(void *) = dlsym((void *)(intptr_t)-1, "g_error_free");
-			void *(*error_new)(void *, void *, const char *) = dlsym((void *)(intptr_t)-1, "gst_message_new_error");
-			if (domain && make && release && error_new) {
-				void *error = make(domain(), 1 /* GST_STREAM_ERROR_FAILED */, failure);
-				message = error_new(p->pipeline, error, NULL);
-				release(error);
-			}
-		}
-		if (!message && eos_new) message = eos_new(p->pipeline);
-		if (message) post(bus, message);
-		kiki_gst_object_unref(bus);
-	}
-	direct_callback_done(p);
+	post_message(&p->pipeline, failure ? 2 : 1, 0, 0, failure);
+	pthread_mutex_unlock(&p->mutex);
 }
 
 static uint64_t direct_now_ns(void)
 {
-	struct kiki_timespec now;
-	clock_gettime(1, &now);
-	return (uint64_t)now.seconds * 1000000000u + now.nanoseconds;
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (uint64_t)now.tv_sec * 1000000000u + now.tv_nsec;
 }
 
 /* Called with the state mutex held. Condition waits release it so a pause,
@@ -288,7 +197,7 @@ static int direct_wait_time(struct direct_media *p, int64_t pts, int64_t resume_
 {
 	while (!p->quit && !p->seek_pending) {
 		if (p->state != 4) {
-			dm_cond_wait(p->condition, p->mutex);
+			pthread_cond_wait(&p->condition, &p->mutex);
 			continue;
 		}
 		uint64_t ns = direct_now_ns();
@@ -305,12 +214,12 @@ static int direct_wait_time(struct direct_media *p, int64_t pts, int64_t resume_
 		/* Bound conversion and each requested wait. Presentation deadlines
 		 * use the monotonic clock. */
 		uint64_t wait = delay > 100000000.0 ? 100000000u : (uint64_t)delay;
-		struct kiki_timespec wall;
-		clock_gettime(0, &wall);
-		uint64_t deadline = (uint64_t)wall.seconds * 1000000000u + wall.nanoseconds + wait;
-		long timeval[2] = {(long)(deadline / 1000000000u),
-			(long)((deadline % 1000000000u) / 1000)};
-		dm_cond_timed_wait(p->condition, p->mutex, timeval);
+		struct timespec wall;
+		clock_gettime(CLOCK_REALTIME, &wall);
+		uint64_t deadline = (uint64_t)wall.tv_sec * 1000000000u + wall.tv_nsec + wait;
+		struct timespec until = {(long)(deadline / 1000000000u),
+			(long)(deadline % 1000000000u)};
+		pthread_cond_timedwait(&p->condition, &p->mutex, &until);
 	}
 	return 0;
 }
@@ -318,7 +227,7 @@ static int direct_wait_time(struct direct_media *p, int64_t pts, int64_t resume_
 static void *direct_worker(void *argument)
 {
 	struct direct_media *p = argument;
-	dm_mutex_lock(p->mutex); ++p->users; dm_mutex_unlock(p->mutex);
+	pthread_mutex_lock(&p->mutex); ++p->users; pthread_mutex_unlock(&p->mutex);
 	uint64_t origin = 0, accounted_pause = 0;
 	int64_t base_pts = 0;
 	int rebase = 1;
@@ -326,19 +235,19 @@ static void *direct_worker(void *argument)
 	 * until play, or discards it on an actual seek or stop. */
 	int preroll = 1;
 	for (;;) {
-		dm_mutex_lock(p->mutex);
+		pthread_mutex_lock(&p->mutex);
 		while (!p->quit && !p->seek_pending &&
 		       (p->eof || (p->state != 4 && !(preroll && p->state == 3))))
-			dm_cond_wait(p->condition, p->mutex);
-		if (p->quit) { dm_mutex_unlock(p->mutex); break; }
+			pthread_cond_wait(&p->condition, &p->mutex);
+		if (p->quit) { pthread_mutex_unlock(&p->mutex); break; }
 		if (p->seek_pending) {
 			int64_t position = p->seek_position;
 			p->seek_pending = 0;
-			dm_mutex_unlock(p->mutex);
+			pthread_mutex_unlock(&p->mutex);
 			int failed = direct_info(p, KIKI_MEDIA_SEEK, position);
-			dm_mutex_lock(p->mutex);
+			pthread_mutex_lock(&p->mutex);
 			if (p->quit || p->seek_pending) {
-				dm_mutex_unlock(p->mutex);
+				pthread_mutex_unlock(&p->mutex);
 				continue;
 			}
 			if (failed) {
@@ -348,22 +257,22 @@ static void *direct_worker(void *argument)
 			p->eof = 0;
 			p->position = position;
 			rebase = 1;
-			dm_mutex_unlock(p->mutex);
+			pthread_mutex_unlock(&p->mutex);
 			continue;
 		}
 		preroll = 0;
 		double rate = p->rate;
-		dm_mutex_unlock(p->mutex);
+		pthread_mutex_unlock(&p->mutex);
 		kiki_video_acquire_response_t frame;
 		int rc = direct_command(p, KIKI_MEDIA_NEXT, 0, &frame, sizeof(frame));
 		if (rc || frame.status != KIKI_VIDEO_FRAME_RESPONSE_READY) {
-			dm_mutex_lock(p->mutex);
+			pthread_mutex_lock(&p->mutex);
 			if (p->quit || p->seek_pending) {
-				dm_mutex_unlock(p->mutex);
+				pthread_mutex_unlock(&p->mutex);
 				continue;
 			}
 			if (rc || frame.status != KIKI_VIDEO_FRAME_RESPONSE_EOF) {
-				video_trace("direct-decode-failed", (uintptr_t)p->pipeline, rc,
+				video_trace("direct-decode-failed", (uintptr_t)&p->pipeline, rc,
 					rc ? 0 : frame.status);
 				direct_finish_locked(p, "Video decode failed");
 				break;
@@ -373,31 +282,26 @@ static void *direct_worker(void *argument)
 			if (direct_wait_time(p, end, p->position,
 				&origin, &accounted_pause, &base_pts, &rebase, rate))
 				direct_finish_locked(p, NULL);
-			else dm_mutex_unlock(p->mutex);
+			else pthread_mutex_unlock(&p->mutex);
 			continue;
 		}
-		dm_mutex_lock(p->mutex);
+		pthread_mutex_lock(&p->mutex);
 		/* Retain the pending frame and its remaining delay across pause. */
 		int deliver = direct_wait_time(p, frame.pts, frame.pts,
 			&origin, &accounted_pause, &base_pts, &rebase, rate);
 		if (deliver) {
 			p->position = frame.pts;
-			p->callback_active = 1; p->callback_thread = dm_self();
+			p->callback_active = 1; p->callback_thread = pthread_self();
 		}
 		else rebase = 1;
-		dm_mutex_unlock(p->mutex);
+		pthread_mutex_unlock(&p->mutex);
 		if (deliver) {
-			live_sentinel_note(frame.sentinel, 1, &p->proxy);
-			void *buffer = decoder_make_proxy(&p->proxy, &frame);
-			if (buffer) {
-				dm_emit(p->sink, "handoff", buffer, p->pad);
-				kiki_gst_mini_object_unref(buffer);
-			} else release_video_sentinel(frame.sentinel);
+			deliver_frame(p, &frame);
 			direct_callback_done(p);
-		} else release_video_sentinel(frame.sentinel);
+		} else release_video_sentinel((void *)(uintptr_t)frame.sentinel);
 	}
 	direct_release(p);
-	return (void *)0;
+	return NULL;
 }
 
 static int direct_seek(struct direct_media *p, double rate, int format,
@@ -407,7 +311,7 @@ static int direct_seek(struct direct_media *p, double rate, int format,
 	if (format != 3 || !(rate > 0.0 && rate <= __DBL_MAX__) ||
 	    (start_type != 0 && start_type != 2) || stop_type != 0 ||
 	    (start_type == 2 && start < 0)) return 0;
-	dm_mutex_lock(p->mutex);
+	pthread_mutex_lock(&p->mutex);
 	++p->users;
 	direct_wait_callback(p);
 	if (p->destroy_pending || p->failed) {
@@ -417,7 +321,7 @@ static int direct_seek(struct direct_media *p, double rate, int format,
 	p->rate = rate;
 	p->seek_position = start_type == 2 ? start : p->position;
 	p->seek_pending = 1;
-	dm_cond_broadcast(p->condition);
+	pthread_cond_broadcast(&p->condition);
 	direct_unlock_release(p);
 	return 1;
 }
@@ -425,98 +329,88 @@ static int direct_seek(struct direct_media *p, double rate, int format,
 static int direct_transition(struct direct_media *p, int state)
 {
 	if (state < 1 || state > 4) return 0;
-	dm_mutex_lock(p->mutex);
+	pthread_mutex_lock(&p->mutex);
 	direct_wait_callback(p);
 	if ((p->destroy_pending || p->failed) && state > 2) {
-		dm_mutex_unlock(p->mutex);
+		pthread_mutex_unlock(&p->mutex);
 		return 0;
 	}
 	int opened = p->opened;
 	int unchanged = !p->destroy_pending && state == p->state && (state <= 2 || opened);
-	int self_stop = state <= 2 && p->thread && p->thread == dm_self();
-	dm_mutex_unlock(p->mutex);
+	int self_stop = state <= 2 && p->thread && p->thread == pthread_self();
+	pthread_mutex_unlock(&p->mutex);
 	if (self_stop) return 0; /* A streaming callback cannot join its own thread. */
 	if (unchanged) return 1;
-	video_trace("direct-state", (uintptr_t)p->pipeline, state, opened);
+	video_trace("direct-state", (uintptr_t)&p->pipeline, state, opened);
 	if (state <= 2) {
-		dm_mutex_lock(p->mutex); direct_wait_callback(p);
+		pthread_mutex_lock(&p->mutex); direct_wait_callback(p);
 		p->quit = 1; p->state = state;
-		unsigned long worker = p->thread;
-		dm_cond_broadcast(p->condition); dm_mutex_unlock(p->mutex);
-		if (worker) dm_join(worker, (void *)0);
-		direct_info(p, KIKI_MEDIA_CLOSE, 0);
-		dm_mutex_lock(p->mutex);
+		pthread_t worker = p->thread;
+		pthread_cond_broadcast(&p->condition); pthread_mutex_unlock(&p->mutex);
+		if (worker) pthread_join(worker, NULL);
+		if (opened) direct_info(p, KIKI_MEDIA_CLOSE, 0);
+		pthread_mutex_lock(&p->mutex);
 		p->thread = 0;
 		p->quit = p->destroy_pending;
 		p->opened = p->eof = p->failed = p->seek_pending = 0;
 		p->clock_paused = 0; p->pause_started_ns = p->paused_ns = 0;
 		void *input = p->input_buffer;
-		p->input_buffer = (void *)0; p->input = (void *)0; p->input_bytes = 0;
+		p->input_buffer = NULL;
 		p->position = p->duration = 0;
 		__atomic_store_n(&p->published_duration, 0, __ATOMIC_RELEASE);
-		dm_mutex_unlock(p->mutex);
-		if (input) kiki_gst_mini_object_unref(input);
+		pthread_mutex_unlock(&p->mutex);
+		if (input) gst_mini_object_unref(input);
 		return 1;
 	}
 	if (!opened) {
-		direct_registry_lock();
-		for (struct direct_element *entry = direct_elements; entry; entry = entry->next) {
-			void *e = entry->object;
-			if (e && kiki_gst_object_has_ancestor(e, p->pipeline)) {
-				if (entry->kind == 3) p->sink = e;
-				else { p->source = e; p->memory_source = entry->kind == 2; }
-			}
+		for (struct media_object *e = p->pipeline.children; e; e = e->next) {
+			if (e->sink) p->sink = e;
+			if (e->source) { p->source = e; p->memory_source = e->source == 2; }
 		}
-		direct_registry_unlock();
 		if (!p->source || !p->sink || direct_open(p)) {
 			video_trace("direct-open-failed", (uintptr_t)p->source, (uintptr_t)p->sink, 0);
 			return 0;
 		}
-		dm_mutex_lock(p->mutex);
+		pthread_mutex_lock(&p->mutex);
 		int destroyed = p->destroy_pending;
-		dm_mutex_unlock(p->mutex);
+		pthread_mutex_unlock(&p->mutex);
 		if (destroyed) {
 			direct_info(p, KIKI_MEDIA_CLOSE, 0);
 			return 0;
 		}
 		/* OPEN already supplies format metadata. Only the delivery worker
 		 * decodes frames, starting at the current stream position. */
-		char caps[128];
-		int (*format)(char *, size_t, const char *, ...) = dlsym((void *)(intptr_t)-1, "snprintf");
-		if (!format || !p->width || !p->height) {
+		struct media_caps *caps = malloc(sizeof(*caps));
+		if (!caps || !p->width || !p->height) {
+			free(caps);
 			direct_info(p, KIKI_MEDIA_CLOSE, 0);
 			return 0;
 		}
-		format(caps, sizeof(caps), "video/x-raw-yuv,format=(fourcc)I420,width=(int)%u,height=(int)%u",
-			(unsigned)p->width, (unsigned)p->height);
-		if (p->caps) kiki_gst_caps_unref(p->caps);
-		p->caps = kiki_gst_caps_from_string(caps);
-		p->proxy.caps = p->caps;
-		if (!p->pad) p->pad = kiki_gst_element_get_static_pad(p->sink, "sink");
-		if (!p->caps || !p->pad) {
-			direct_info(p, KIKI_MEDIA_CLOSE, 0);
-			return 0;
-		}
+		*caps = (struct media_caps){1, p->width, p->height};
+		pthread_mutex_lock(&p->mutex);
+		gst_caps_unref(p->caps);
+		p->caps = caps;
+		p->last_pts = UINT64_MAX;
+		p->frame_duration = 0;
 		/* Publish readiness only after successful creation. The worker's
 		 * first mutex acquisition observes the handle and opened together,
 		 * while state still holds the prior NULL/READY value. */
-		unsigned long worker = 0;
-		dm_mutex_lock(p->mutex);
-		int failed = kiki_pthread_create(&worker, (void *)0, direct_worker, p);
+		pthread_t worker = 0;
+		int failed = pthread_create(&worker, NULL, direct_worker, p);
 		if (!failed) {
 			p->thread = worker; p->opened = 1;
 			__atomic_store_n(&p->published_duration, (uint64_t)p->duration + 1,
 				__ATOMIC_RELEASE);
 		}
 		else { p->thread = 0; p->duration = 0; }
-		dm_mutex_unlock(p->mutex);
+		pthread_mutex_unlock(&p->mutex);
 		if (failed) {
 			direct_info(p, KIKI_MEDIA_CLOSE, 0);
 			return 0;
 		}
 	}
-	dm_mutex_lock(p->mutex); direct_wait_callback(p);
-	if (p->destroy_pending) { dm_mutex_unlock(p->mutex); return 0; }
+	pthread_mutex_lock(&p->mutex); direct_wait_callback(p);
+	if (p->destroy_pending) { pthread_mutex_unlock(&p->mutex); return 0; }
 	if (p->state == 4 && state == 3) {
 		p->pause_started_ns = direct_now_ns();
 		p->clock_paused = 1;
@@ -525,7 +419,7 @@ static int direct_transition(struct direct_media *p, int state)
 		p->clock_paused = 0;
 	}
 	p->state = state;
-	dm_cond_broadcast(p->condition); dm_mutex_unlock(p->mutex);
+	pthread_cond_broadcast(&p->condition); pthread_mutex_unlock(&p->mutex);
 	return 1;
 }
 
@@ -535,16 +429,16 @@ static int direct_transition(struct direct_media *p, int state)
 static int direct_state(struct direct_media *p, int state)
 {
 	if (state < 1 || state > 4) return 0;
-	dm_mutex_lock(p->mutex);
+	pthread_mutex_lock(&p->mutex);
 	++p->users;
 	while (p->control_active) {
-		unsigned long self = dm_self();
+		pthread_t self = pthread_self();
 		if (p->control_thread == self ||
 		    (p->callback_active && p->callback_thread == self)) {
 			direct_unlock_release(p);
 			return 0;
 		}
-		dm_cond_wait(p->condition, p->mutex);
+		pthread_cond_wait(&p->condition, &p->mutex);
 	}
 	/* Games repeatedly set parked pipelines to READY on each display tick.
 	 * A settled, unchanged state needs neither a transition nor a wakeup.
@@ -558,124 +452,156 @@ static int direct_state(struct direct_media *p, int state)
 		direct_unlock_release(p);
 		return 1;
 	}
-	p->control_active = 1; p->control_thread = dm_self();
-	dm_mutex_unlock(p->mutex);
+	int previous = p->state;
+	p->control_active = 1; p->control_thread = pthread_self();
+	pthread_mutex_unlock(&p->mutex);
 	int result = direct_transition(p, state);
-	dm_mutex_lock(p->mutex);
+	pthread_mutex_lock(&p->mutex);
+	if (result && previous != state && !p->destroy_pending)
+		post_message(&p->pipeline, 0x40, previous, state, NULL);
 	p->control_active = 0;
-	dm_cond_broadcast(p->condition);
+	pthread_cond_broadcast(&p->condition);
 	direct_unlock_release(p);
 	return result;
 }
 
-static void direct_destroy(void *data, void *object)
+static void direct_destroy(struct media_object *object)
 {
-	struct direct_media *p = data;
-	(void)object;
-	direct_registry_lock();
-	struct direct_media **link = &direct_pipelines;
-	while (*link && *link != p) link = &(*link)->next;
-	if (*link) *link = p->next;
-	direct_registry_unlock();
-	dm_mutex_lock(p->mutex);
-	++p->users; /* Keep weak notification alive through a synchronous join. */
+	struct direct_media *p = (struct direct_media *)object;
+	pthread_mutex_lock(&p->mutex);
+	++p->users; /* Keep the pipeline alive through a synchronous join. */
 	p->destroy_pending = p->quit = 1;
 	__atomic_store_n(&p->published_duration, 0, __ATOMIC_RELEASE);
-	unsigned long worker = p->thread;
-	int self = worker && worker == dm_self();
+	pthread_t worker = p->thread;
+	int self = worker && worker == pthread_self();
 	/* No later state caller may join this detached worker. Its own retain
 	 * keeps the adapter alive until callback return and loop termination. */
 	if (self) p->thread = 0;
-	dm_cond_broadcast(p->condition);
-	dm_mutex_unlock(p->mutex);
-	if (self) dm_detach(worker);
+	pthread_cond_broadcast(&p->condition);
+	pthread_mutex_unlock(&p->mutex);
+	if (self) pthread_detach(worker);
 	else direct_state(p, 1);
 	direct_release(p);
 }
 
-__attribute__((visibility("default")))
-void *gst_pipeline_new(const char *name)
+struct media_object *gst_pipeline_new(const char *name)
 {
-	void *(*real)(const char *) = dlsym((void *)(intptr_t)-1, "gst_pipeline_new");
-	void *object = real ? real(name) : (void *)0;
-	if (!object || !direct_enabled()) return object;
-	resolve_video_symbols();
-	if (!direct_symbols()) {
-		if (kiki_gst_object_unref) kiki_gst_object_unref(object);
-		return (void *)0;
-	}
-	struct direct_media *p = malloc(sizeof(*p));
-	if (!p) { kiki_gst_object_unref(object); return (void *)0; }
-	memset(p, 0, sizeof(*p));
-	p->pipeline = object; p->state = 1; p->rate = 1.0;
-	p->mutex = dm_mutex_new(); p->condition = dm_cond_new();
-	if (!p->mutex || !p->condition) {
-		if (p->mutex) dm_mutex_free(p->mutex);
-		if (p->condition) dm_cond_free(p->condition);
-		kiki_gst_object_unref(object); free(p);
-		return (void *)0;
-	}
-	direct_registry_lock();
-	p->next = direct_pipelines; direct_pipelines = p;
-	direct_registry_unlock();
-	kiki_g_object_weak_ref(object, direct_destroy, p);
-	return object;
+	struct direct_media *p = calloc(1, sizeof(*p));
+	if (!p) return NULL;
+	p->pipeline.type = &pipeline_type;
+	p->pipeline.refs = 1;
+	p->pipeline.name = strdup(name ? name : "pipeline");
+	p->pipeline.bus = media_object_new(&object_type, "bus");
+	if (!p->pipeline.bus) { media_dispose(&p->pipeline); return NULL; }
+	p->state = 1;
+	p->rate = 1.0;
+	pthread_mutex_init(&p->mutex, NULL);
+	pthread_cond_init(&p->condition, NULL);
+	return &p->pipeline;
 }
 
-static void direct_element_gone(void *data, void *object)
+struct media_caps *gst_pad_get_negotiated_caps(struct media_object *pad)
 {
-	(void)data;
-	direct_registry_lock();
-	struct direct_element **link = &direct_elements;
-	while (*link && (*link)->object != object) link = &(*link)->next;
-	if (*link) { struct direct_element *entry = *link; *link = entry->next; free(entry); }
-	direct_registry_unlock();
+	struct direct_media *p = direct_find(pad);
+	if (!p) return NULL;
+	pthread_mutex_lock(&p->mutex);
+	struct media_caps *caps = media_caps_ref(p->caps);
+	pthread_mutex_unlock(&p->mutex);
+	return caps;
 }
 
-static void direct_track(void *object, const char *factory)
+int gst_app_src_push_buffer(struct media_object *source, struct media_buffer *buffer)
 {
-	int kind = text_equal(factory, "filesrc") ? 1 : text_equal(factory, "appsrc") ? 2 :
-		text_equal(factory, "fakesink") ? 3 : 0;
-	if (!object || !kind) return;
-	struct direct_element *entry = malloc(sizeof(*entry));
-	if (!entry) return;
-	entry->object = object; entry->kind = kind;
-	direct_registry_lock();
-	entry->next = direct_elements; direct_elements = entry;
-	direct_registry_unlock();
-	kiki_g_object_weak_ref(object, direct_element_gone, (void *)0);
-}
-
-__attribute__((visibility("default")))
-void *gst_pad_get_negotiated_caps(void *pad)
-{
-	struct direct_media *p = direct_enabled() ? direct_find(pad) : (void *)0;
-	if (p && p->caps) {
-		void *(*ref)(void *) = dlsym((void *)(intptr_t)-1, "gst_caps_ref");
-		return ref ? ref(p->caps) : (void *)0;
-	}
-	resolve_video_symbols();
-	return kiki_gst_pad_get_negotiated_caps ? kiki_gst_pad_get_negotiated_caps(pad) : (void *)0;
-}
-
-__attribute__((visibility("default")))
-int gst_app_src_push_buffer(void *source, void *buffer)
-{
-	struct direct_media *p = direct_enabled() ? direct_find(source) : (void *)0;
+	struct direct_media *p = direct_find(source);
 	if (p) {
-		uint32_t size = KIKI_GST_BUFFER_SIZE(buffer);
-		dm_mutex_lock(p->mutex);
-		if (!p->accepting_input || p->input) {
-			dm_mutex_unlock(p->mutex);
-			kiki_gst_mini_object_unref(buffer);
-			return -1;
+		pthread_mutex_lock(&p->mutex);
+		if (p->accepting_input && !p->input_buffer) {
+			p->input_buffer = buffer;
+			pthread_cond_signal(&p->condition);
+			pthread_mutex_unlock(&p->mutex);
+			return 0; /* Ownership transferred to direct_open. */
 		}
-		p->input_bytes = size;
-		p->input = KIKI_GST_BUFFER_DATA(buffer);
-		p->input_buffer = buffer;
-		dm_mutex_unlock(p->mutex);
-		return 0; /* Ownership transferred; direct_open releases it. */
+		pthread_mutex_unlock(&p->mutex);
 	}
-	resolve_video_symbols();
-	return kiki_gst_app_src_push_buffer ? kiki_gst_app_src_push_buffer(source, buffer) : -1;
+	gst_mini_object_unref(buffer);
+	return -1;
+}
+
+int gst_app_src_end_of_stream(struct media_object *source)
+{
+	return direct_find(source) ? 0 : -1;
+}
+
+int gst_element_set_state(struct media_object *element, int state)
+{
+	struct direct_media *p = direct_find(element);
+	return p ? direct_state(p, state) : 0;
+}
+
+int gst_element_get_state(struct media_object *element, int *state, int *pending, uint64_t timeout)
+{
+	(void)timeout;
+	struct direct_media *p = direct_find(element);
+	if (!p) return 0;
+	pthread_mutex_lock(&p->mutex);
+	if (state) *state = p->state;
+	if (pending) *pending = 0;
+	int success = !p->failed;
+	pthread_mutex_unlock(&p->mutex);
+	return success;
+}
+
+int gst_element_query_duration(struct media_object *element, int *format, int64_t *value)
+{
+	struct direct_media *p = direct_find(element);
+	if (!p || !format || *format != 3 || !value) return 0;
+	uint64_t snapshot = __atomic_load_n(&p->published_duration, __ATOMIC_ACQUIRE);
+	*value = snapshot ? (int64_t)(snapshot - 1) : 0;
+	return snapshot != 0;
+}
+
+int gst_element_query_position(struct media_object *element, int *format, int64_t *value)
+{
+	struct direct_media *p = direct_find(element);
+	if (!p || !format || *format != 3 || !value) return 0;
+	pthread_mutex_lock(&p->mutex);
+	*value = p->position;
+	int opened = p->opened && !p->failed;
+	pthread_mutex_unlock(&p->mutex);
+	return opened;
+}
+
+int gst_element_seek(struct media_object *element, double rate, int format, int flags,
+	int start_type, int64_t start, int stop_type, int64_t stop)
+{
+	(void)flags; (void)stop;
+	struct direct_media *p = direct_find(element);
+	if (unit_rate_enabled() && rate > 0.0) rate = 1.0;
+	return p && direct_seek(p, rate, format, start_type, start, stop_type);
+}
+
+struct media_seek *gst_event_new_seek(double rate, int format, int flags,
+	int start_type, int64_t start, int stop_type, int64_t stop)
+{
+	(void)flags; (void)stop;
+	struct media_seek *event = calloc(1, sizeof(*event));
+	if (event) {
+		event->base.type = &seek_type;
+		event->base.refs = 1;
+		event->rate = rate;
+		event->format = format;
+		event->begin_type = start_type;
+		event->begin = start;
+		event->end_type = stop_type;
+	}
+	return event;
+}
+
+int gst_element_send_event(struct media_object *element, struct media_seek *event)
+{
+	int result = event && event->base.type == &seek_type &&
+		gst_element_seek(element, event->rate, event->format, 0,
+			event->begin_type, event->begin, event->end_type, 0);
+	gst_mini_object_unref(event);
+	return result;
 }

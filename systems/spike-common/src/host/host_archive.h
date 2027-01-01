@@ -13,7 +13,7 @@
  * Trust boundary: the archive is user-supplied. Opening it validates every
  * central-directory record and member path; opening a member validates its
  * local header and that its bytes lie before the central directory. Member
- * contents are not checksummed here (installers verify them); bounds are, so
+ * contents are read directly. Member bounds are checked so
  * a malformed archive cannot direct a read outside the archive.
  *
  * Accepted: method 0 (stored) members, ZIP64 sizes and offsets, explicit or

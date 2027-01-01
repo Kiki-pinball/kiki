@@ -132,6 +132,12 @@ static int resolve_entry(
 		if (direct_ok) {
 			const kiki_host_archive_entry_t *found =
 				kiki_host_archive_lookup(root->archive, lookup_path);
+			/* In a compact set the boot partition is a sibling of root/.
+			 * Expose just the kernel and its directory to the boot mount. */
+			if (!found && relative[0] == 'b' &&
+			    (!strcmp(relative, "boot/zImage") || !strcmp(relative, "boot")) &&
+			    !strcmp(top_path, KIKI_ROM_SET_ROOT_DIRECTORY))
+				found = kiki_host_archive_lookup(root->archive, relative);
 			if (found) {
 				if (root->archive_hidden_count > 0) {
 					size_t first_len = strcspn(relative, "/");

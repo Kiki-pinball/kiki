@@ -336,7 +336,7 @@ int runtime_initialize_spike2_devices(
 			"[kiki] ignored %zu invalid Spike-2 driver-feedback mapping(s) "
 			"in profile %s\n",
 			invalid_feedback,
-			runtime->profile_id[0] ? runtime->profile_id : "(unknown)");
+			runtime->profile->profile_id);
 	spike2_uart_config_t uart_config = {
 		.profile = runtime->profile,
 		.optional_feature_mask = runtime->optional_node_features,

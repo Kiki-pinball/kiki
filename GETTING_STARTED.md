@@ -8,12 +8,10 @@ Use Visual Pinball X 10.9 BGFX for Windows x64. Check the table author's
 instructions for the game edition and software version. For example,
 `GAME_LE/1.15.0` requests the LE edition running version 1.15.0.
 
-Check the edition and version in the [SPIKE 2 catalog](https://github.com/Kiki-pinball/kiki/tree/main/systems/spike2/src/games/spike2).
-
-You need a compatible table and your own **prepared game and matching
-system files**. Use [Gadget](https://github.com/Kiki-pinball/kiki-gadget#first-run)
-to manage your library and set up tables. Keep any keys private. The plugin does not convert card images. If you only have a raw
-card download, you still need a prepared installation before you can play.
+Use your own compact VPMU SPIKE 2 ZIP, a full Kiki ZIP or an existing
+extracted installation. [Gadget](https://github.com/Kiki-pinball/kiki-gadget)
+can prepare a compact set from a card image. Keep any keys private.
+The plugin reads prepared sets directly.
 
 ## 2. Install the plugin and runtime together
 
@@ -27,10 +25,26 @@ and runtime from the same ZIP.
 ## 3. Prepare the game
 
 If the edition and version already work, keep your existing paths and saves.
-Otherwise find the exact profile the table requests. Lowercase its name and
-replace the slash with a dash. For example, `GODZILLA_LE/1.16.0` becomes
-`godzilla_le-1.16.0`. Use that ID for **one** of the following layouts on
-either generation.
+For an existing table, lowercase its profile and replace the slash with a
+dash to get the installation ID. For example, `GODZILLA_LE/1.16.0` becomes
+`godzilla_le-1.16.0`.
+
+### Use a prepared ROM set
+
+Put the ZIP in `kiki/images/` next to the table or point `ImagesPath` at
+your ROM folder. Leave it zipped. A compact SPIKE 2 set contains `game`
+and its assets at the top level, the system libraries under `root/` and
+`boot/zImage`. ZIP entries must be stored without compression or encryption.
+Kiki supplies the audio, graphics and video interfaces. There is no extra
+system download.
+
+The plugin looks for a standard set name such as `dpool_116h.zip` for
+`DEADPOOL_LE/1.16.0`, then `deadpool_le-1.16.0.zip`, then an existing
+extracted installation. If none is present, it can also select a nearby
+version or a single modified set. With several variants, specify the desired
+[set name in the table](https://github.com/Kiki-pinball/kiki-vpx-plugin/blob/main/docs/installed-systems.md).
+Kiki chooses a likely profile at launch. A different revision can still
+behave differently from the one the table author tested.
 
 ### Use an extracted installation
 
@@ -57,21 +71,6 @@ The internal game directory comes from the game itself. Keep its original
 name, contents and links. The four writable directories shown above supply
 the initial state. Empty replacements cannot supply missing game data.
 
-### Use a prepared ROM set
-
-Put the complete ZIP in `kiki/images/` and leave it zipped. For example,
-`GODZILLA_LE/1.14.0` uses `kiki/images/godzilla_le-1.14.0.zip`.
-The plugin also recognizes established set names such as `dpool_116h.zip`
-for `DEADPOOL_LE/1.16.0`. A recognized set name takes priority, followed by
-the installation-ID ZIP and then the extracted installation. A broken
-preferred copy stops startup. Check that copy before trying another.
-
-A Kiki ROM set uses stored, unencrypted ZIP entries. The game executable
-`game` and its files are at the top level. The matching system is under
-`root/`, including `root/data/`, `root/connectivity/`, `root/tmp/` and
-`root/var/tmp/`. Preserve the original boot files, permissions and links during preparation.
-Renaming an SD card download or a partial PinMAME ZIP will not supply these files.
-
 ### Keep saves separate
 
 On first launch Kiki creates `kiki/states/<installation-id>/` beside the table.
@@ -83,7 +82,7 @@ Never copy the marker between profiles.
 For shared folders, set `ImagesPath` and `StatesPath` under `[Plugin.Kiki]`
 in the table INI. Each points to a **parent** folder, either absolute or
 relative to the table. For example, `ImagesPath = D:\Pinball\Images` puts
-the Godzilla ZIP at `D:\Pinball\Images\godzilla_le-1.14.0.zip`. If neither
+the Godzilla ZIP at `D:\Pinball\Images\godzilla_le-1.16.0.zip`. If neither
 setting is present, an existing `kiki/root` and `kiki/state` layout still works.
 
 ## 4. Open the table
@@ -100,6 +99,5 @@ Open the table directly in VPX. An existing Kiki table already
 specifies its profile. Leave its script unchanged.
 
 If it fails to start, check that VPX is using the
-installation from step 2 and that the table's profile matches the installed
-edition and version. See the [plugin configuration guide](https://github.com/Kiki-pinball/kiki-vpx-plugin#configuration)
+installation from step 2 and the game edition the table expects. See the [plugin configuration guide](https://github.com/Kiki-pinball/kiki-vpx-plugin#configuration)
 or [report the problem](https://github.com/Kiki-pinball/kiki/issues/new).

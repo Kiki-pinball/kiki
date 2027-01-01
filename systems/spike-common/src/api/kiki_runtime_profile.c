@@ -98,9 +98,7 @@ const machine_profile_t *kiki_runtime_profile_resolve(
 	const char *profile_id, const char *game_path)
 {
 	if (profile_id && profile_id[0]) {
-		/* Explicit ids are literal registered identities and intentionally have
-		 * no alias or path fallback. Unknown and non-canonical ids must fail
-		 * loudly rather than bind another version. */
+		/* Catalog queries retain their exact-id semantics. */
 		const machine_profile_t *profile =
 			shim_machine_profile_by_id(profile_id);
 		if (!profile || !profile->profile_id ||

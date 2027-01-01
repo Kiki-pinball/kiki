@@ -44,10 +44,8 @@ extern "C" {
 /* Host attests this is an eligible gameplay session. Absent by default for
  * editor, diagnostic and unknown launches. Never enabled by environment. */
 #define KIKI_RUNTIME_FLAG_RECORD_SCORES (1u << 6)
-/* Experimental image-only Spike bootstrap. Requires an empty profile id
- * and a matching extracted sysroot. Never looks up registered profiles or
- * applies their patches/guest-memory hooks. Machine wiring and gameplay are
- * not yet qualified; hosts must opt in explicitly, never via environment. */
+/* Reserved for source compatibility. Passing this retired flag is invalid.
+ * Omit the profile id to infer the machine from a SPIKE 2 ROM set. */
 #define KIKI_RUNTIME_FLAG_PROFILE_FREE (1u << 7)
 /* Publish GL LCD displays as bottom-left-origin opaque RGBA32 (4 bytes/pixel)
  * instead of top-left RGB24, matching GPU texture layouts without host Y-flip
@@ -68,7 +66,6 @@ extern "C" {
 	 KIKI_RUNTIME_FLAG_FACTORY_CONFIG_INVALID | \
 	 KIKI_RUNTIME_FLAG_QR_READER_DISCONNECTED | \
 	 KIKI_RUNTIME_FLAG_IC_ONLINE | KIKI_RUNTIME_FLAG_RECORD_SCORES | \
-	 KIKI_RUNTIME_FLAG_PROFILE_FREE | \
 	 KIKI_RUNTIME_FLAG_DISPLAY_RGBA32_BOTTOM_LEFT | \
 	 KIKI_RUNTIME_FLAG_SKIP_SECONDARY_DISPLAY)
 #define KIKI_SWITCH_BATCH_MAX 128u
@@ -116,8 +113,7 @@ typedef enum {
 typedef enum {
 	KIKI_RUNTIME_PROFILE_SELECTION_UNKNOWN = 0,
 	KIKI_RUNTIME_PROFILE_SELECTION_EXPLICIT = 1,
-	/* Retained as a stable historical value. ABI v9 create does not emit
-	 * path-inferred profile selection. */
+	/* The caller omitted the id or supplied a hint instead of an exact id. */
 	KIKI_RUNTIME_PROFILE_SELECTION_INFERRED = 2,
 	KIKI_RUNTIME_PROFILE_SELECTION_DISCOVERED = 3,
 } kiki_runtime_profile_selection_t;
@@ -342,12 +338,8 @@ typedef struct {
 typedef struct {
 	uint32_t struct_size;
 	uint32_t abi_magic;
-	/* Required exact machine-profile id (e.g. "GODZILLA_LE/1.14.0"). This is a
-	 * literal, case-sensitive registered id; aliases and separator variants are
-	 * rejected. It is authoritative and is never inferred from the game path.
-	 * NULL, empty, and unknown ids fail create: per-version guest addresses
-	 * cannot be selected safely from a directory name. The experimental
-	 * PROFILE_FREE flag instead requires NULL/empty and bypasses the registry. */
+	/* An exact id selects that machine. For a SPIKE 2 ZIP this may be a
+	 * title/version hint or NULL to select the most likely profile. */
 	const char *profile_id_utf8;
 	uint32_t flags;
 	uint32_t abi_version;
@@ -357,17 +349,15 @@ typedef struct {
 	 * game_path_utf8 is the game executable below an extracted games/<dir>/
 	 * tree, or a stored ROM-set ZIP (recognised by its leading ZIP
 	 * local-header signature, never by name): uncompressed, ZIP64 when large,
-	 * with the game directory's files at its top level, the Stern root
-	 * partition below root/ and optional boot files below boot/. The guest sees
+	 * with the game directory's files at its top level. A compact SPIKE 2
+	 * set carries system files under root/ and the kernel at boot/zImage.
+	 * Older full roots and their boot files also work. The guest sees
 	 * the set's top level, without root/ and boot/, as the game directory
-	 * named by the profile. A set requires an explicit compatible profile_id_utf8
-	 * and is refused (KIKI_STATUS_UNSUPPORTED_GUEST) for profile-free runs.
-	 * Members are read and mapped in place.
+	 * named by the profile. Members are streamed in place.
 	 *
-	 * sysroot_path_utf8 is the extracted Stern root directory, or a
-	 * self-contained ROM set (the same file or another) whose root/ holds the
-	 * complete root partition. A set is held open, and on Windows
-	 * write-protected, for the runtime lifetime. */
+	 * sysroot_path_utf8 may be an extracted root or a separate ROM set.
+	 * Omit it to use the same ZIP, including a compact SPIKE 2 set.
+	 * Windows holds the ZIP open for shared reading during the session. */
 	const char *game_path_utf8;
 	const char *sysroot_path_utf8;
 	/* Writable upper layer for mutable guest paths. The runtime resolves it over

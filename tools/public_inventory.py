@@ -37,7 +37,7 @@ HOST_EXPORTS = frozenset("""
     kiki_host_set_switch kiki_host_set_switch_batch kiki_host_set_switch_id
     kiki_host_spike_audio_stats kiki_host_spike_coils kiki_host_spike_event_queue_diagnostics
     kiki_host_spike_levels kiki_host_spike_load kiki_host_spike_profile_probes
-    kiki_host_spike_queue_qr kiki_host_spike_reload kiki_host_spike_set_log
+    kiki_host_spike_queue_qr kiki_host_spike_reload kiki_host_spike_resolve_rom kiki_host_spike_set_log
     kiki_host_spike_start_diagnostics kiki_host_spike_startup_status
     kiki_host_spike_switch_diagnostics kiki_host_spike_switch_role kiki_host_spike_tools
     kiki_host_start kiki_host_stop kiki_host_switch_rule

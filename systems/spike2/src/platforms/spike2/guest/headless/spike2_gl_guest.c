@@ -184,9 +184,6 @@ struct kiki_viv_direct_texture {
 	size_t bytes;
 	int width;
 	int height;
-	int video_width;
-	int video_height;
-	uint32_t video_stream_cookie;
 	uint32_t readers;
 	uint8_t retired;
 };
@@ -226,8 +223,6 @@ static struct kiki_viv_direct_texture *direct_texture_for_bound_target_locked(
 static void request_latest_video_frame(
 	unsigned target, int width, int height, uint32_t token,
 	uint32_t stream_cookie);
-extern uint32_t kiki_video_stream_cookie_for_token(uint32_t token);
-extern uint32_t kiki_video_token_is_frame_sentinel(uint32_t token);
 
 struct kiki_mapped_buffer {
 	unsigned target;
@@ -1590,43 +1585,6 @@ KIKI_GL_EXPORT void glDeleteSync(void *sync)
 
 KIKI_GL_EXPORT void kiki_gl_guest_present(void)
 {
-	struct kiki_direct_refresh {
-		unsigned texture;
-		int width;
-		int height;
-		uint32_t stream_cookie;
-	} refreshes[KIKI_VIV_DIRECT_TEXTURE_CAPACITY];
-	size_t refresh_count = 0;
-	direct_lock();
-	unsigned restore = kiki_gl_active_texture_unit < KIKI_GL_TEXTURE_UNIT_CAPACITY
-		? kiki_gl_bound_texture_2d[kiki_gl_active_texture_unit] : 0;
-	for (size_t index = 0;
-	     index < KIKI_VIV_DIRECT_TEXTURE_CAPACITY; index++) {
-		struct kiki_viv_direct_texture *direct =
-			&kiki_viv_direct_textures[index];
-		if (!direct->texture)
-			continue;
-		if (!direct->video_stream_cookie || direct->video_width <= 0 ||
-		    direct->video_height <= 0)
-			continue;
-		refreshes[refresh_count++] = (struct kiki_direct_refresh){
-			direct->texture, direct->video_width, direct->video_height,
-			direct->video_stream_cookie,
-		};
-	}
-	direct_unlock();
-	for (size_t index = 0; index < refresh_count; index++) {
-		struct kiki_direct_refresh *refresh = &refreshes[index];
-		struct gl_payload_bind bind = { 0x0de1u, refresh->texture };
-		SEND_STRUCT(GL_OP_GL_BIND_TEXTURE, bind);
-		request_latest_video_frame(
-			0x0de1u, refresh->width, refresh->height,
-			0, refresh->stream_cookie);
-	}
-	if (refresh_count) {
-		struct gl_payload_bind bind = { 0x0de1u, restore };
-		SEND_STRUCT(GL_OP_GL_BIND_TEXTURE, bind);
-	}
 	resolve_display_geometry();
 	struct gl_payload_present request = {
 		0,
@@ -1749,9 +1707,6 @@ unsigned kiki_gl_guest_tex_direct(
 	direct->height = height;
 	/* A new direct allocation has no decoder-stream affinity until its first
 	 * map. Do not let a reused texture name refresh from the previous clip. */
-	direct->video_width = 0;
-	direct->video_height = 0;
-	direct->video_stream_cookie = 0;
 	if (pixels)
 		*pixels = buffer;
 	direct->readers++;
@@ -1775,47 +1730,10 @@ unsigned kiki_gl_guest_tex_direct_map(
 	    (size_t)width > SIZE_MAX / (size_t)height ||
 	    (size_t)width * (size_t)height > SIZE_MAX / 4u)
 		return UINT32_C(0x0505);
-	/* The identity substitute hands the compressed GstBuffer data pointer back
-	 * as *logical. It is a correlation token only and must never be read as an
-	 * RGBA allocation. Resolve it immediately to the stable decoder-stream
-	 * cookie: packet pointers and the host's bounded token routes are both
-	 * shorter-lived than the direct texture. Present-time refreshes ask for that
-	 * stream's newest frame without crossing same-sized clips. The game maps
-	 * persistent decoder textures once and reuses them across later clips, so
-	 * their affinity remains live until glDeleteTextures retires the texture.
-	 * Video map dimensions are kept separate from any CPU allocation dimensions
-	 * so an invalidate can never over-read the allocation. Map-only entries remain
-	 * refreshable until the owning texture is deleted. */
+	/* The game passes the handle of the frame it chose for this texture.
+	 * The host retains that frame until the last guest reference is gone. */
 	uint32_t token = logical ? (uint32_t)(uintptr_t)*logical : 0;
-	/* A decoded-frame proxy from the vpudec substitute carries the host's
-	 * frame sentinel. The texture then shows exactly that frame and is not
-	 * refreshed to the stream's newest frame at present time: the game's own
-	 * pipeline already chose the frame and when to show it. */
-	if (token && kiki_video_token_is_frame_sentinel(token)) {
-		direct_lock();
-		struct kiki_viv_direct_texture *direct =
-			direct_texture_for_bound_target_locked(target, 1);
-		if (direct) {
-			direct->video_width = width;
-			direct->video_height = height;
-			direct->video_stream_cookie = 0;
-		}
-		direct_unlock();
-		request_latest_video_frame(target, width, height, token, 0);
-		return 0;
-	}
-	uint32_t stream_cookie = kiki_video_stream_cookie_for_token(token);
-	direct_lock();
-	struct kiki_viv_direct_texture *direct =
-		direct_texture_for_bound_target_locked(target, stream_cookie != 0);
-	if (direct && stream_cookie) {
-		direct->video_width = width;
-		direct->video_height = height;
-		direct->video_stream_cookie = stream_cookie;
-	}
-	direct_unlock();
-	request_latest_video_frame(
-		target, width, height, token, stream_cookie);
+	if (token) request_latest_video_frame(target, width, height, token, 0);
 	return 0;
 }
 
@@ -1831,19 +1749,12 @@ unsigned kiki_gl_guest_tex_direct_invalidate(unsigned target)
 	uint8_t *upload = direct->pixels;
 	int width = direct->width;
 	int height = direct->height;
-	int video_width = direct->video_width;
-	int video_height = direct->video_height;
-	uint32_t stream_cookie = direct->video_stream_cookie;
 	direct->readers++;
 	direct_unlock();
 	glTexSubImage2D(
 		target, 0, 0, 0, width, height,
 		0x1908, 0x1401, upload);
 	direct_reader_release(direct);
-	if (stream_cookie && video_width > 0 && video_height > 0)
-		request_latest_video_frame(
-			canonical_texture_target(target),
-			video_width, video_height, 0, stream_cookie);
 	return 0;
 }
 

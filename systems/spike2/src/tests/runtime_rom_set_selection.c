@@ -1,11 +1,8 @@
 /*
  * ROM-set selection at kiki_spike_create (api/kiki_runtime.c).
  *
- * A game_path_utf8 or sysroot_path_utf8 that names a stored ROM-set archive is
- * recognised by its leading ZIP signature, never by its file name. The set
- * needs an explicit profile to name the /games directory.
- * Unknown profiles and profile-free launches must be
- * refused before a runtime exists. The archive is generated; no asset is used.
+ * A ZIP is selected by its signature. Its filename or the game's own
+ * metadata can select a profile without an explicit id. No ROM is required.
  */
 
 #include <kiki/kiki_runtime.h>
@@ -69,7 +66,10 @@ static void check_accepted(
 	descriptor.struct_size = sizeof(descriptor);
 	check(status == KIKI_STATUS_OK && runtime &&
 	      kiki_runtime_get_descriptor(runtime, &descriptor) == KIKI_STATUS_OK &&
-	      descriptor.platform == expected_platform,
+	      descriptor.platform == expected_platform &&
+	      descriptor.profile_selection ==
+	          (profile_id && !strcmp(profile_id, descriptor.profile_id_utf8)
+	              ? KIKI_RUNTIME_PROFILE_SELECTION_EXPLICIT : KIKI_RUNTIME_PROFILE_SELECTION_INFERRED),
 	      description);
 	if (status == KIKI_STATUS_OK && runtime)
 		kiki_runtime_destroy(runtime);
@@ -145,11 +145,21 @@ int main(void)
 	for (size_t p = 0; p < platforms; ++p)
 		check(seen[p] != 0, "catalog covers each declared platform");
 
+	char named[256];
+	snprintf(named, sizeof(named), "%s/godzilla_114h_color_v2.zip", games);
+	check(rename(archive, named) == 0, "released the first archive");
+	check_accepted(named, NULL, NULL, KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
+	               "compact set uses its own root and a profile from the modded name");
+	check_accepted(named, NULL, "UNREGISTERED/9.99.0", KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
+	               "stale registration falls back to the ROM");
+	check(rename(named, archive) == 0, "released the compact archive");
+	check_accepted(archive, NULL, "GODZILLA_LE/1.99.0", KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
+	               "an unlisted version can use a likely cabinet");
 	printf("refused:\n");
 	check_refused(archive, archive, "NOT_A_GAME/1.0.0", 0,
 	              "a set with an unknown profile");
 	check_refused(archive, archive, NULL, KIKI_RUNTIME_FLAG_PROFILE_FREE,
-	              "a set without an explicit profile");
+	              "the retired profile-free flag is still invalid");
 
 	remove(archive);
 	test_rmdir(games);

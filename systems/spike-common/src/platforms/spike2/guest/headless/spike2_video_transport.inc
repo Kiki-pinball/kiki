@@ -27,8 +27,7 @@ static void video_channel_destroy(void *value)
 
 __attribute__((constructor)) static void video_channel_initialize(void)
 {
-	if (pthread_key_create && pthread_setspecific && pthread_getspecific &&
-	    pthread_key_create(&video_channel_key, video_channel_destroy) == 0)
+	if (pthread_key_create(&video_channel_key, video_channel_destroy) == 0)
 		video_channel_key_ready = 1;
 }
 
@@ -138,14 +137,6 @@ static int transfer_video_message(
 	if (!owner)
 		free(message);
 	return success ? 0 : -1;
-}
-
-static int send_video_message(
-	uint16_t operation, const void *payload, uint32_t payload_bytes,
-	const void *trailing, uint32_t trailing_bytes)
-{
-	return transfer_video_message(operation, payload, payload_bytes,
-		trailing, trailing_bytes, (void *)0, 0);
 }
 
 /* Synchronous host exchange: the runtime answers acquire, release, reset and

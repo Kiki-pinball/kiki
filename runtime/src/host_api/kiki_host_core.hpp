@@ -1,5 +1,6 @@
 #pragma once
 #include "session.hpp"
+#include <cstring>
 
 #ifndef KIKI_HOST_EMBEDDED
 int32_t KIKI_HOST_CALL kiki_host_open(const kiki_host_options *options, kiki_host_session **result)
@@ -18,7 +19,14 @@ int32_t KIKI_HOST_CALL kiki_host_open(const kiki_host_options *options, kiki_hos
     kiki_host_profile profile{};
     profile.size = sizeof(profile);
     profile.abi = KIKI_HOST_ABI;
-    rc = kiki_host_find_profile(options->system_id, options->profile_id, &profile);
+    const char *system = options->system_id && *options->system_id ? options->system_id : nullptr;
+    rc = kiki_host_find_profile(system, options->profile_id, &profile);
+#ifdef KIKI_HOST_SPIKE_ROM
+    // Existing exact IDs (including VPE callers and other systems) stay authoritative.
+    if ((rc == KIKI_HOST_NOT_FOUND || !options->profile_id || !*options->profile_id) &&
+        (!system || !std::strcmp(system, "spike2")))
+        rc = kiki_host_spike_resolve_rom(options->game_path, options->profile_id, &profile);
+#endif
     if (rc != KIKI_HOST_OK) return rc;
     if (options->required_capabilities & ~profile.capabilities) return KIKI_HOST_UNSUPPORTED;
     std::unique_ptr<kiki_host_session> s(new (std::nothrow) kiki_host_session);

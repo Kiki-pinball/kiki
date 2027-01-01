@@ -95,13 +95,10 @@ kiki_runtime_platform_t kiki_runtime_profile_platform(
  * backend on the returned profile's platform. */
 const machine_profile_t *kiki_runtime_profile_lookup(const char *game_path);
 
-/* Resolve the profile the runtime should load. An explicit, non-empty
- * profile_id (e.g. "GODZILLA_LE/1.14.0") is authoritative: it must equal one
- * registered id literally and NEVER falls back to aliases or path inference,
- * so a supplied-but-unknown or non-canonical id resolves to NULL rather than
- * silently binding a different version. NULL/empty retains the internal legacy
- * inference used by focused profile-resolution tests; the public runtime create
- * contract rejects that mode. */
+/* Select a likely SPIKE 2 cabinet from a set's name or lightweight
+ * executable hints. The exact lookup below stays literal for existing APIs. */
+const machine_profile_t *kiki_spike2_rom_profile(const char *path, const char *hint);
+
 const machine_profile_t *kiki_runtime_profile_resolve(
 	const char *profile_id, const char *game_path);
 

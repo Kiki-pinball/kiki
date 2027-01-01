@@ -195,11 +195,7 @@ static const machine_nodebus_profile_t jaws_le_1_02_0_nodebus = {
  *  - Service menu reporting factory configuration invalid: with the flag,
  *    selecting Stern Insider Connected shows "This machine has an invalid
  *    Factory Config. Contact your distributor."; the control run without it
- *    opens Stern Insider Connected Setup (About, game JAWS PRE/LE 1.02.0).
- *
- * The GStreamer fallback (FFmpeg-less build) is not a valid harness for this
- * title: a commissioned state reaches attract video and the guest calls
- * exit_group(5) about 15 s later. VPX's FFmpeg path does not. */
+ *    opens Stern Insider Connected Setup (About, game JAWS PRE/LE 1.02.0). */
 /* Factory-Key DRM bypass — 5 BL callers of the factory-key query twin sub_59a1a8
  * (twin of D&D sub_2aa484), each -> mov r0,#1. bl_expected is the exact live word. */
 static const machine_bl_patch_t jaws_le_1_02_0_factory_config_bl_sites[] = {

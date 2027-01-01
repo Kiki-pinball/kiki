@@ -40,10 +40,6 @@ static const char *const spike2_environment[] = {
 	"CONAGENT=/games/conagent",
 	"GAME=/games/game",
 	"LD_PRELOAD=" KIKI_SPIKE2_HEADLESS_GUEST_PATH,
-	"GST_PLUGIN_PATH=/usr/lib/kiki-gstreamer-0.10",
-	"GST_PLUGIN_SYSTEM_PATH=/usr/lib/kiki-gstreamer-0.10",
-	"GST_REGISTRY=/tmp/kiki/gstreamer-registry.bin",
-	"GST_REGISTRY_FORK=no",
 	NULL,
 };
 

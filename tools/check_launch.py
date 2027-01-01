@@ -238,7 +238,7 @@ def check_source_paths(component, paths):
 REQUIRED_TESTS = frozenset("""
     control_address kiki_ic_data_store
     video_pixels_bounds video_rgba video_decoder_policy video_ff_packet
-    spike2_video_decoder spike2_video_buffer_flags kiki_video_ff_probe
+    spike2_video_decoder spike2_guest_media spike2_rom_names kiki_video_ff_probe
     host_session host_fixture
     runtime_abi_load runtime_abi_load_release runtime_machine_catalog
     runtime_state_lifecycle runtime_cpu_backend runtime_discovery runtime_rom_set_selection

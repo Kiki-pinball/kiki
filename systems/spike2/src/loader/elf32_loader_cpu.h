@@ -18,8 +18,6 @@ typedef struct {
 	uint32_t flags;
 	uint16_t type;
 	char interp[256];
-	/* Digest of the exact loaded file/member bytes; empty for inspection only. */
-	char sha256[65];
 } elf32_image_t;
 
 int elf32_inspect(const char *path, elf32_image_t *image, const char **error);

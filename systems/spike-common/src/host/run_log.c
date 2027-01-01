@@ -621,16 +621,6 @@ int kiki_run_log_evidence_printf(const char *log_name, const char *format, ...)
 	return result;
 }
 
-void kiki_run_log_evidence_write(
-	const char *log_name, const void *bytes, size_t length)
-{
-	if (!evidence_ring_for(log_name))
-		return;
-	lock_run_log();
-	evidence_append_unlocked(log_name, bytes, length);
-	unlock_run_log();
-}
-
 int kiki_run_log_evidence_dump(const char *directory_utf8, const char *reason)
 {
 	if (!directory_utf8 || !directory_utf8[0])

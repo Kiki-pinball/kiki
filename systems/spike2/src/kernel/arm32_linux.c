@@ -1,4 +1,5 @@
 #include "kernel/arm32_linux_cpu.h"
+#include "api/kiki_guest_resource.h"
 #include "host/diagnostic_env.h"
 #include "kernel/arm32_linux_internal.h"
 #include "kernel/arm32_agent_startup.h"
@@ -1000,6 +1001,7 @@ struct arm32_linux_impl {
 	arm32_fixed_region_t fixed_regions[ARM32_LINUX_FIXED_MAX];
 	size_t fixed_region_count;
 	guest_vfs_t vfs;
+	int spike2_guest;
 	char executable[ARM32_LINUX_PATH_MAX];
 	char executable_target[ARM32_LINUX_PATH_MAX];
 	char last_missing_open[ARM32_LINUX_PATH_MAX];
@@ -3685,7 +3687,27 @@ static int guest_cstr(arm32_linux_impl_t *impl, uint32_t address,
 static int normalize_guest_path(arm32_linux_impl_t *impl, const char *input,
 	                            char *output, size_t capacity)
 {
-	return guest_vfs_normalize_path(&impl->vfs, input, output, capacity);
+	if (guest_vfs_normalize_path(&impl->vfs, input, output, capacity) != 0)
+		return -1;
+	/* The preloaded guest shim implements these eight board libraries.
+	 * Resolve all their sonames to the same inode, so ld.so loads it once
+	 * even when a legacy image also contains the original libraries. */
+	if (impl->spike2_guest && output[0] == '/') {
+		const char *name = !strncmp(output, "/lib/", 5) ? output + 5 :
+			!strncmp(output, "/usr/lib/", 9) ? output + 9 : NULL;
+		if (name && !strncmp(name, "lib", 3)) {
+			static const char *const provided[] = {
+				"libEGL.so.1", "libGLESv2.so.2", "libasound.so.2",
+				"libglib-2.0.so.0", "libgobject-2.0.so.0",
+				"libgstreamer-0.10.so.0", "libgstapp-0.10.so.0",
+				"libgstvideo-0.10.so.0"
+			};
+			for (size_t i = 0; i < sizeof(provided) / sizeof(provided[0]); i++)
+				if (!strcmp(name, provided[i]))
+					return copy_text(output, capacity, KIKI_SPIKE2_HEADLESS_GUEST_PATH);
+		}
+	}
+	return 0;
 }
 
 static int join_host_path(const char *root, const char *guest,
@@ -7002,20 +7024,6 @@ static int32_t sys_write(arm32_linux_impl_t *impl, int fd, uint32_t address,
 		case FD_HOST_FILE: count = fwrite(buffer, 1, chunk, impl->fds[fd].file); break;
 		case FD_STDOUT:
 		case FD_STDERR: {
-			/* The guest shim's video trace ([gst-trace] lines) always runs;
-			 * it stays in the evidence ring unless KIKI_VIDEO_TIMING=1 asks
-			 * for it in game.log and on the console. */
-			static int trace_to_log = -1;
-			if (trace_to_log < 0) {
-				const char *timing = kiki_diagnostic_getenv("KIKI_VIDEO_TIMING");
-				trace_to_log = timing && timing[0] == '1' && timing[1] == '\0';
-			}
-			if (!trace_to_log && chunk >= 11u &&
-			    !memcmp(buffer, "[gst-trace]", 11u)) {
-				kiki_run_log_evidence_write("game.log", buffer, chunk);
-				count = chunk;
-				break;
-			}
 			(void)kiki_run_log_write("game.log", buffer, chunk);
 			count = chunk;
 			if (kiki_run_log_console_enabled()) {
@@ -19404,64 +19412,20 @@ int arm32_linux_init_internal(
 	} else if (kiki_host_fs_root_init(
 	               &impl->vfs.sysroot_fs, impl->vfs.sysroot, 0) != 0)
 		FAIL("cannot securely open the ARM32 sysroot");
+	impl->spike2_guest = config->spike2_boot_partition_view;
 	if (config->spike2_boot_partition_view) {
-		kiki_host_fs_metadata_t staged_boot;
-		int staged_boot_result = kiki_host_fs_metadata(
-			&impl->vfs.sysroot_fs, "mnt/boot/zImage", 1,
-			&staged_boot);
-		int staged_boot_error = staged_boot_result == 0 ? 0 : errno;
-		if ((staged_boot_result != 0 && staged_boot_error != ENOENT) ||
-		    (staged_boot_result == 0 &&
-		     (staged_boot.is_directory || staged_boot.size == 0)))
-			FAIL("cannot inspect the Spike 2 boot partition view");
-		if (staged_boot_result != 0) {
-			kiki_host_fs_metadata_t staged_directory;
-			int staged_directory_result = kiki_host_fs_metadata(
-				&impl->vfs.sysroot_fs, "mnt/boot", 1,
-				&staged_directory);
-			int staged_directory_error =
-				staged_directory_result == 0 ? 0 : errno;
-			if (staged_directory_result == 0) {
-				if (!staged_directory.is_directory)
-					FAIL("Spike 2 boot mountpoint is not a directory");
-				kiki_host_fs_directory_t *directory = NULL;
-				if (kiki_host_fs_directory_open(
-				        &impl->vfs.sysroot_fs, "mnt/boot", 1,
-				        &directory) != 0)
-					FAIL("cannot inspect the Spike 2 boot mountpoint");
-				char name[ARM32_LINUX_PATH_MAX];
-				uint8_t type = 0;
-				int next = kiki_host_fs_directory_next(
-					directory, name, sizeof(name), &type, NULL);
-				kiki_host_fs_directory_close(directory);
-				if (next < 0)
-					FAIL("cannot inspect the Spike 2 boot mountpoint");
-				if (next > 0)
-					FAIL("Spike 2 boot partition is incomplete");
-			} else if (staged_directory_error != ENOENT)
-				FAIL("cannot inspect the Spike 2 boot mountpoint");
-
-			kiki_host_fs_metadata_t packaged_boot;
-			int packaged_boot_result = kiki_host_fs_metadata(
-				&impl->vfs.sysroot_fs, "boot/zImage", 1,
-				&packaged_boot);
-			int packaged_boot_error =
-				packaged_boot_result == 0 ? 0 : errno;
-			if ((packaged_boot_result != 0 && packaged_boot_error != ENOENT) ||
-			    (packaged_boot_result == 0 &&
-			     (packaged_boot.is_directory || packaged_boot.size == 0)))
-				FAIL("cannot inspect the packaged Spike 2 boot image");
-			if (packaged_boot_result != 0)
+		/* A full installation may already have a mounted kernel. Compact
+		 * sets expose their single boot/zImage through the boot mount. */
+		kiki_host_fs_metadata_t boot;
+		if (kiki_host_fs_metadata(&impl->vfs.sysroot_fs, "mnt/boot/zImage", 1, &boot) != 0) {
+			if (errno != ENOENT ||
+			    kiki_host_fs_metadata(&impl->vfs.sysroot_fs, "boot/zImage", 1, &boot) != 0)
 				FAIL("Spike 2 boot image is missing");
-			/* Spike 2 libc system() cannot launch /bin/mount because this
-			 * in-process kernel has no child-process model. Keep the two-file
-			 * boot partition visible for the session instead; real staged
-			 * partition contents always win over the package fallback. */
-			if (packaged_boot_result == 0 &&
-			    guest_vfs_set_readonly_mount(
-			        &impl->vfs, "/mnt/boot", "/boot") != 0)
+			if (guest_vfs_set_readonly_mount(&impl->vfs, "/mnt/boot", "/boot") != 0)
 				FAIL("cannot configure the Spike 2 boot partition view");
 		}
+		if (boot.is_directory || !boot.size)
+			FAIL("Spike 2 boot image is empty");
 	}
 	/* The extracted Stern trees are read-only for the run's lifetime (writable
 	 * opens outside the state overlay fail EROFS), so the host probe cache may

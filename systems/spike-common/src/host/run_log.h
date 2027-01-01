@@ -68,9 +68,6 @@ int kiki_run_log_host_printf(
  * session — can still be explained afterwards. Appends are a bounded memcpy.
  */
 int kiki_run_log_evidence_printf(const char *log_name, const char *format, ...);
-/* Raw bytes into a ring only (no file, no console, no prefix). */
-void kiki_run_log_evidence_write(
-	const char *log_name, const void *bytes, size_t length);
 /* Writes every ring to <directory>/<log_name> plus <directory>/reason.txt.
  * Creates the directory (one level). Returns 0 when at least one file was
  * written. */

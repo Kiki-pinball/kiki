@@ -48,6 +48,12 @@ foreach(name IN ITEMS runtime_machine_catalog runtime_discovery runtime_rom_set_
   set_tests_properties(${name} PROPERTIES TIMEOUT 60)
 endforeach()
 
+# The standalone board and switch inspector is only a developer tool.
+# It is not part of ROM selection or the shipping runtime.
+target_sources(runtime_discovery PRIVATE
+  "${common}/api/kiki_runtime_discovery.c"
+  "${common}/api/kiki_runtime_discovery_hardware.c")
+
 # This test includes the ARM32 headers directly. GNU modes predefine `linux`,
 # which conflicts with the parameter names in those headers.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
@@ -65,7 +71,14 @@ add_test(NAME environment_options COMMAND "${Python3_EXECUTABLE}" -B
   "${runtime_root}/tests/environment_options.py" "${common}" "${root_spike2}")
 add_test(NAME environment_options_fixture COMMAND "${Python3_EXECUTABLE}" -B
   "${runtime_root}/tests/environment_options.py" --self-test)
-spike2_check(spike2_video_buffer_flags platforms/spike2/spike2_video_buffer_flags.c)
+spike2_check(spike2_rom_names platforms/spike2/spike2_rom_names.cpp)
+if(MINGW OR UNIX)
+  find_package(Threads REQUIRED)
+  spike2_test_target(spike2_guest_media
+    "${root_spike2}/platforms/spike2/guest/headless/test/harness.c" Threads::Threads)
+  add_test(NAME spike2_guest_media COMMAND spike2_guest_media)
+  set_tests_properties(spike2_guest_media PROPERTIES TIMEOUT 30)
+endif()
 spike2_check(video_pixels_bounds video_pixels_bounds.c kiki_video_pixels)
 spike2_test_target(spike2_video_decoder "${common}/tests/platforms/spike2/spike2_video_decoder.c" kiki_video_decoder)
 add_test(NAME spike2_video_decoder COMMAND spike2_video_decoder)

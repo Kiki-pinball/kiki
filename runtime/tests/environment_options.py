@@ -23,7 +23,6 @@ SUPPORTED = {
     "KIKI_RUNTIME_OPTIONS",  # Gadget launch options
     "KIKI_SHIM_TERM_DUMP",  # Gadget runtime debug environment
     "KIKI_SPIKE2_SERIAL",  # Gadget ROM launch
-    "KIKI_SPIKE2_VIDEO",  # Gadget ROM launch
     "KIKI_STDIO_TTY",  # Gadget runtime debug environment
     "KIKI_WINDOWS_TIMER_POLICY",  # Gadget settings
 }

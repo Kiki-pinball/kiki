@@ -55,5 +55,34 @@ int main(int argc, char **argv)
     CHECK(kiki_host_open(&options, &session) == KIKI_HOST_OK && session);
     CHECK(kiki_host_stop(session) == KIKI_HOST_OK);
     CHECK(kiki_host_destroy(session) == KIKI_HOST_OK);
+#ifdef KIKI_HOST_SPIKE_ROM
+    if (!strcmp(profile.system_id, "spike2")) {
+        /* Derive a modified set name from the linked catalog. No ZIP or
+           private game data is needed for the usual filename path. */
+        char name[256];
+        int n = snprintf(name, sizeof(name), "%s_mod.zip", profile.profile_id);
+        CHECK(n > 0 && (size_t)n < sizeof(name));
+        char *separator = strchr(name, '/');
+        CHECK(separator);
+        *separator = '-';
+        kiki_host_profile inferred = INIT(kiki_host_profile);
+        CHECK(kiki_host_spike_resolve_rom(name, NULL, &inferred) == KIKI_HOST_OK);
+        CHECK(!strcmp(inferred.profile_id, profile.profile_id));
+        session = NULL;
+        options.game_path = name;
+        options.profile_id = NULL;
+        CHECK(kiki_host_open(&options, &session) == KIKI_HOST_OK && session);
+        CHECK(kiki_host_stop(session) == KIKI_HOST_OK);
+        CHECK(kiki_host_destroy(session) == KIKI_HOST_OK);
+        session = NULL;
+        options.system_id = "unlinked";
+        options.profile_id = "unlisted";
+        CHECK(kiki_host_open(&options, &session) == KIKI_HOST_NOT_FOUND && !session);
+        options.system_id = "";
+        CHECK(kiki_host_open(&options, &session) == KIKI_HOST_OK && session);
+        CHECK(kiki_host_stop(session) == KIKI_HOST_OK);
+        CHECK(kiki_host_destroy(session) == KIKI_HOST_OK);
+    }
+#endif
     return 0;
 }

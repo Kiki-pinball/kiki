@@ -2453,10 +2453,6 @@ int32_t KIKI_CALL kiki_spike_create(
 	    config->reserved16 != 0 || config->reserved32 != 0 ||
 	    !config->game_path_utf8)
 		return KIKI_STATUS_INVALID_ARGUMENT;
-	int profile_free = (config->flags & KIKI_RUNTIME_FLAG_PROFILE_FREE) != 0;
-	int has_profile = config->profile_id_utf8 && config->profile_id_utf8[0];
-	if (profile_free || !has_profile)
-		return KIKI_STATUS_INVALID_ARGUMENT;
 	const char *machine_hostname_utf8 = config->machine_hostname_utf8;
 	uint16_t control_port = config->control_port;
 	const char *game_sha256_utf8 = config->game_sha256_utf8;
@@ -2518,7 +2514,6 @@ int32_t KIKI_CALL kiki_spike_create(
 	if (copy_path(runtime->game_path, sizeof(runtime->game_path), config->game_path_utf8) != 0 ||
 	    copy_path(runtime->sysroot_path, sizeof(runtime->sysroot_path), config->sysroot_path_utf8) != 0 ||
 	    copy_path(runtime->state_path, sizeof(runtime->state_path), config->state_path_utf8) != 0 ||
-	    copy_path(runtime->profile_id, sizeof(runtime->profile_id), config->profile_id_utf8) != 0 ||
 	    copy_path(runtime->game_sha256, sizeof(runtime->game_sha256), game_sha256_utf8) != 0 ||
 	    copy_path(runtime->player1_uuid, sizeof(runtime->player1_uuid), player1_uuid_utf8) != 0 ||
 	    copy_path(runtime->control_bind_address,
@@ -2537,22 +2532,20 @@ int32_t KIKI_CALL kiki_spike_create(
 	}
 	runtime->control_port = control_port;
 	runtime->game_rom_set = runtime_path_is_rom_set(runtime->game_path);
-	runtime->sysroot_rom_set = runtime_path_is_rom_set(runtime->sysroot_path);
-	/* An explicit profile names the game's mount under /games. */
-	if ((runtime->game_rom_set || runtime->sysroot_rom_set) &&
-	    (profile_free || !runtime->profile_id[0] ||
-	     !(kiki_runtime_game_formats(kiki_runtime_profile_platform(
-	         kiki_runtime_profile_resolve(runtime->profile_id, runtime->game_path))) &
-	       KIKI_GAME_FORMAT_ROM_SET))) {
-		host_cond_destroy(&runtime->query_idle);
-		host_mutex_destroy(&runtime->display_share_mutex);
-		host_mutex_destroy(&runtime->startup_mutex);
-		host_mutex_destroy(&runtime->mutex);
-		free(runtime);
-		return KIKI_STATUS_UNSUPPORTED_GUEST;
-	}
-	runtime->profile = kiki_runtime_profile_resolve(runtime->profile_id, NULL);
+	if (runtime->game_rom_set && !runtime->sysroot_path[0])
+		copy_path(runtime->sysroot_path, sizeof(runtime->sysroot_path), runtime->game_path);
+	runtime->sysroot_rom_set = runtime->game_rom_set &&
+		!strcmp(runtime->sysroot_path, runtime->game_path);
+	if (!runtime->sysroot_rom_set)
+		runtime->sysroot_rom_set = runtime_path_is_rom_set(runtime->sysroot_path);
+	runtime->profile = kiki_runtime_profile_resolve(config->profile_id_utf8,
+		runtime->game_rom_set ? NULL : runtime->game_path);
+	if (!runtime->profile && runtime->game_rom_set)
+		runtime->profile = kiki_spike2_rom_profile(runtime->game_path, config->profile_id_utf8);
 	if (runtime->profile) {
+		runtime->profile_selection = config->profile_id_utf8 &&
+		        !strcmp(config->profile_id_utf8, runtime->profile->profile_id)
+		    ? KIKI_RUNTIME_PROFILE_SELECTION_EXPLICIT : KIKI_RUNTIME_PROFILE_SELECTION_INFERRED;
 		runtime->platform = kiki_runtime_profile_platform(runtime->profile);
 		runtime->machine = runtime_machine_for_platform(runtime->platform);
 	}
@@ -2560,7 +2553,9 @@ int32_t KIKI_CALL kiki_spike_create(
 #ifdef KIKI_MACHINE_ONLY
 	    !runtime->machine ||
 #endif
-	    (runtime->machine && runtime->profile != &runtime->discovery.machine &&
+	    ((runtime->game_rom_set || runtime->sysroot_rom_set) &&
+	     !(kiki_runtime_game_formats(runtime->platform) & KIKI_GAME_FORMAT_ROM_SET)) ||
+	    (runtime->machine &&
 	     (!runtime->machine->profile_matches || !runtime->machine->profile_matches(runtime->profile)))) {
 		host_cond_destroy(&runtime->query_idle);
 		host_mutex_destroy(&runtime->display_share_mutex);
@@ -2800,16 +2795,6 @@ int32_t KIKI_CALL kiki_spike_create(
 		kiki_runtime_destroy(runtime);
 		return pin_result;
 	}
-	if (profile_free)
-		kiki_run_log_fprintf(stderr, "runtime.log",
-			"[discovery] experimental image-only %s bootstrap: %s; "
-			"registry bypassed; structural boards=%zu switches=%zu omitted=%u; "
-			"software-country DIP bank=%u; "
-			"no guest patches, guest-memory anchors or mechanism policies qualified\n",
-			runtime->profile->platform, runtime->profile->game_dir_name,
-			runtime->discovery.nodebus.populated_slot_count,
-			runtime->discovery.machine.switch_count,runtime->discovery.omitted_boards,
-			runtime->discovery.software_country_dip_bank);
 	runtime->ic_profile_cache = kiki_ic_profile_cache_create();
 #ifndef KIKI_MACHINE_ONLY
 	runtime_initialize_node_lcd_display(runtime);
@@ -2853,10 +2838,7 @@ int32_t KIKI_CALL kiki_runtime_get_descriptor(
 	descriptor->descriptor_version = KIKI_RUNTIME_DESCRIPTOR_VERSION;
 	descriptor->abi_version = KIKI_RUNTIME_ABI_VERSION;
 	descriptor->platform = (uint32_t)runtime->platform;
-	descriptor->profile_selection =
-		(runtime->flags & KIKI_RUNTIME_FLAG_PROFILE_FREE)
-		? KIKI_RUNTIME_PROFILE_SELECTION_DISCOVERED
-		: KIKI_RUNTIME_PROFILE_SELECTION_EXPLICIT;
+	descriptor->profile_selection = runtime->profile_selection;
 	descriptor->runtime_instance_id = runtime->instance_id;
 	descriptor->session_generation = runtime->session_generation;
 	size_t profile_length = strlen(profile->profile_id);
@@ -3205,38 +3187,11 @@ int32_t KIKI_CALL kiki_runtime_load(kiki_runtime_t *runtime)
 		runtime_destroy_cpu(runtime);
 		guest_mem_destroy(&runtime->game_memory);
 	}
-	if (runtime->flags & KIKI_RUNTIME_FLAG_PROFILE_FREE) {
-		kiki_runtime_discovery_t checked;
-		if ((runtime->flags & ~(KIKI_RUNTIME_FLAG_PROFILE_FREE |
-		                       KIKI_RUNTIME_FLAG_VIDEO_DECODE |
-		                       KIKI_RUNTIME_FLAG_UNKNOWN_SYSCALL_ENOSYS |
-		                       KIKI_RUNTIME_FLAG_DISPLAY_RGBA32_BOTTOM_LEFT)) != 0)
-			return kiki_internal_fail(runtime, KIKI_STATUS_UNSUPPORTED_GUEST,
-			            "profile-free bootstrap supports only video, display format, and syscall diagnostic flags");
-		if (kiki_runtime_discover(runtime->game_file, runtime->game_path,
-		                         &checked) != 0 ||
-		    strcmp(checked.machine.platform, runtime->profile->platform) ||
-		    strcmp(checked.directory, runtime->discovery.directory))
-			return kiki_internal_fail(runtime, KIKI_STATUS_UNSUPPORTED_GUEST,
-			            "pinned image does not match discovered platform and game directory");
-	} else {
-		runtime->profile =
-			kiki_runtime_profile_resolve(runtime->profile_id, runtime->game_path);
-	}
-	if (runtime->profile &&
-	    runtime->platform != kiki_runtime_profile_platform(runtime->profile))
-		return kiki_internal_fail(runtime, KIKI_STATUS_UNSUPPORTED_GUEST,
-			"resolved platform changed since runtime creation");
+	/* Creation selected the machine once. Loading reuses that decision. */
 	kiki_devbus_reset(runtime->devbus, runtime->profile);
-	if (!runtime->profile)
-		return kiki_internal_fail(runtime, KIKI_STATUS_UNSUPPORTED_GUEST,
-		            runtime->profile_id[0]
-		            ? "the requested machine profile id is not a known Spike game"
-		            : "no compatible profiled Spike game matches the executable path");
 	/* SPIKE 2 needs patches for executable bindings. Reject catalog-only
 	 * profiles before reading the image or creating a CPU. */
 	if (runtime->platform == KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF &&
-	    !(runtime->flags & KIKI_RUNTIME_FLAG_PROFILE_FREE) &&
 	    !runtime->profile->patches) {
 		char message[sizeof(runtime->error)];
 		snprintf(message, sizeof(message),
@@ -3309,8 +3264,7 @@ int32_t KIKI_CALL kiki_runtime_load(kiki_runtime_t *runtime)
 		(runtime->flags & KIKI_RUNTIME_FLAG_IC_ONLINE) != 0
 			? KIKI_SPIKE2_IC_LOCAL_SERVICE
 			: KIKI_SPIKE2_IC_FORCED_OFFLINE;
-	if (!(runtime->flags & KIKI_RUNTIME_FLAG_PROFILE_FREE) &&
-	    kiki_spike2_apply_profile_patches(
+	if (kiki_spike2_apply_profile_patches(
 	        runtime->profile, runtime->image.load_bias,
 	        &runtime->game_memory, factory_config_mode,
 	        ic_mode,
@@ -3638,9 +3592,8 @@ static void runtime_configure_startup(kiki_runtime_t *runtime, arm32_linux_cpu_c
     if (!profile || !profile->startup || !profile->startup->verified ||
         !profile->event_queue || !profile->event_queue->verified) goto done;
     runtime->startup.reason = KIKI_STARTUP_REASON_LINEAGE;
-    if (!profile->startup->game_sha256 ||
-        strcmp(profile->startup->game_sha256, runtime->image.sha256) != 0 ||
-        kiki_startup_resolve(profile->startup, runtime->platform, runtime->image.load_bias, &runtime->startup_profile) ||
+    /* Observe only the startup sites that the runtime will actually use. */
+    if (kiki_startup_resolve(profile->startup, runtime->platform, runtime->image.load_bias, &runtime->startup_profile) ||
         kiki_event_queue_diagnostics_resolve_profile(profile->event_queue, runtime->platform,
             runtime->image.load_bias, &runtime->startup_queue)) goto done;
     const machine_startup_profile_t *p = &runtime->startup_profile;
@@ -3737,7 +3690,7 @@ static void runtime_start_control_server(kiki_runtime_t *runtime)
 			runtime, runtime->profile,
 			runtime->control_port,
 			runtime->control_bind_address,
-			runtime->profile_id,
+			runtime->profile->profile_id,
 			KIKI_RUNTIME_ABI_VERSION);
 }
 
@@ -4031,12 +3984,9 @@ int32_t KIKI_CALL kiki_runtime_start(kiki_runtime_t *runtime)
 #ifdef KIKI_MACHINE_ONLY
 	return KIKI_STATUS_UNSUPPORTED_GUEST;
 #else
-	const char *video_path = getenv("KIKI_SPIKE2_VIDEO");
-	if ((!video_path || strcmp(video_path, "gstreamer") != 0) &&
-	    !kiki_video_direct_media_available())
+	if (!kiki_video_direct_media_available())
 		return kiki_internal_fail(runtime, KIKI_STATUS_MISSING_RUNTIME,
-		            "Direct Spike 2 video is unavailable in this runtime build; "
-		            "select GStreamer video or build with static FFmpeg support");
+		            "Spike 2 video requires a runtime with static FFmpeg support");
 
 	if (!runtime->guest_game_path[0] || !runtime->game_root_path[0])
 		return kiki_internal_fail(runtime, KIKI_STATUS_UNSUPPORTED_GUEST,
@@ -4153,35 +4103,14 @@ int32_t KIKI_CALL kiki_runtime_start(kiki_runtime_t *runtime)
 			(unsigned)runtime->primary_display_height);
 		spike2_envp[spike2_env_count++] = primary_display_environment;
 	}
-	/* Keep lifecycle evidence by default. Detailed successful operations are
-	 * opt-in on both sides of the bridge; =0 disables the guest trace too. */
-	{
-		const char *timing = kiki_diagnostic_getenv("KIKI_VIDEO_TIMING");
-		if (timing && (timing[0] == '0' || timing[0] == '1') &&
-		    timing[1] == '\0' &&
-		    spike2_env_count + 2u <
-		        sizeof(spike2_envp) / sizeof(spike2_envp[0]))
-			spike2_envp[spike2_env_count++] = timing[0] == '1'
-				? "KIKI_GST_TRACE=1" : "KIKI_GST_TRACE=0";
-	}
-	{
-		const char *video = getenv("KIKI_SPIKE2_VIDEO");
-		if (video && strcmp(video, "gstreamer") == 0 && spike2_env_count + 2u <
-		    sizeof(spike2_envp) / sizeof(spike2_envp[0]))
-			spike2_envp[spike2_env_count++] = "KIKI_SPIKE2_VIDEO=gstreamer";
-		const char *adapter = kiki_diagnostic_getenv("KIKI_SPIKE2_VIDEO_ADAPTER");
-		if (adapter && !strcmp(adapter, "0") && spike2_env_count + 2u <
-		    sizeof(spike2_envp) / sizeof(spike2_envp[0]))
-			spike2_envp[spike2_env_count++] = "KIKI_SPIKE2_VIDEO_ADAPTER=0";
-	}
-	/* Diagnostic override for comparing playback at unit rate. */
-	{
-		const char *unit_rate = kiki_diagnostic_getenv("KIKI_VIDEO_UNIT_RATE");
-		if (unit_rate && unit_rate[0] == '1' && unit_rate[1] == '\0' &&
-		    spike2_env_count + 2u <
-		        sizeof(spike2_envp) / sizeof(spike2_envp[0]))
-			spike2_envp[spike2_env_count++] = "KIKI_VIDEO_UNIT_RATE=1";
-	}
+	/* Only request guest diagnostics when explicitly enabled on the host. */
+	const char *timing = kiki_diagnostic_getenv("KIKI_VIDEO_TIMING");
+	const char *unit_rate = kiki_diagnostic_getenv("KIKI_VIDEO_UNIT_RATE");
+	const size_t capacity = sizeof(spike2_envp) / sizeof(spike2_envp[0]);
+	if (timing && !strcmp(timing, "1") && spike2_env_count + 1 < capacity)
+		spike2_envp[spike2_env_count++] = "KIKI_VIDEO_TIMING=1";
+	if (unit_rate && !strcmp(unit_rate, "1") && spike2_env_count + 1 < capacity)
+		spike2_envp[spike2_env_count++] = "KIKI_VIDEO_UNIT_RATE=1";
 	spike2_envp[spike2_env_count] = NULL;
 	if (arm32_process_setup_stack_cpu(
 	        runtime->cpu, &runtime->stack_memory, &runtime->image,
@@ -4195,7 +4124,7 @@ int32_t KIKI_CALL kiki_runtime_start(kiki_runtime_t *runtime)
 	/* Put the dynamic arena immediately above the relocated interpreter and
 	 * reserve one page for the timer trampoline installed by arm32_linux_init.
 	 * A fixed 0x20000000 floor discarded nearly 256 MiB of usable 32-bit address
-	 * space, which prevented late GStreamer pthread stacks from being reserved
+	 * space, which prevented late media thread stacks from being reserved
 	 * after large D&D asset mappings had loaded. */
 	uint64_t mmap_base = (uint64_t)runtime->interpreter_memory.base +
 		runtime->interpreter_memory.size + KIKI_PAGE_SIZE;
@@ -4281,8 +4210,6 @@ int32_t KIKI_CALL kiki_runtime_start(kiki_runtime_t *runtime)
 		KIKI_CONAGENT_RESPONSE_CAPACITY;
 	const machine_frame_timer_profile_t *frame_timer =
 		runtime->profile->frame_timer;
-	linux_config.discover_frame_timer =
-		(runtime->flags & KIKI_RUNTIME_FLAG_PROFILE_FREE) != 0;
 	if (frame_timer && frame_timer->verified) {
 		machine_frame_timer_profile_t resolved;
 		if (kiki_runtime_profile_resolve_frame_timer(
@@ -5014,7 +4941,7 @@ int32_t KIKI_CALL kiki_runtime_checkpoint_create(
 	checkpoint->session_generation = runtime->session_generation;
 	if (copy_path(
 	        checkpoint->profile_id, sizeof(checkpoint->profile_id),
-	        runtime->profile_id) != 0) {
+	        runtime->profile->profile_id) != 0) {
 		free(checkpoint);
 		return runtime_nonfatal_error(
 			runtime, KIKI_STATUS_INVALID_ARGUMENT,
@@ -5090,7 +5017,7 @@ int32_t KIKI_CALL kiki_runtime_checkpoint_restore(
 	    checkpoint->runtime_instance_id != runtime->instance_id ||
 	    checkpoint->session_generation != runtime->session_generation ||
 	    checkpoint->platform != (uint32_t)runtime->platform ||
-	    strcmp(checkpoint->profile_id, runtime->profile_id) != 0)
+	    strcmp(checkpoint->profile_id, runtime->profile->profile_id) != 0)
 		return runtime_nonfatal_error(
 			runtime, KIKI_STATUS_INVALID_STATE,
 			"checkpoint belongs to a different runtime session");
@@ -7739,7 +7666,7 @@ static void runtime_publish_switch_change(
 {
 	kiki_devbus_note_switch(runtime->devbus, sw, closed, "host_switch");
 	if (sw && runtime->log_nodebus)
-		kiki_switch_input_record_always(runtime->profile->platform, runtime->profile_id,
+		kiki_switch_input_record_always(runtime->profile->platform, runtime->profile->profile_id,
 			sw->address, sw->manual_id, sw->name, sw->channel, sw->bit_idx, closed);
 }
 
@@ -7755,7 +7682,7 @@ void runtime_publish_spike2_switch_change(
 	runtime_publish_switch_change(runtime, sw, closed);
 	runtime_log_volume_switch(sw, closed, "host_switch");
 	if (!sw && runtime->log_nodebus)
-		kiki_switch_input_record_always(runtime->profile->platform, runtime->profile_id,
+		kiki_switch_input_record_always(runtime->profile->platform, runtime->profile->profile_id,
 			NULL, NULL, NULL, channel, bit_index, closed);
 }
 #endif

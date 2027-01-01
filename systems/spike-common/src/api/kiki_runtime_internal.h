@@ -24,7 +24,6 @@
 #include "api/kiki_output_ring.h"
 #include "api/kiki_output_levels_reader.h"
 #include "api/kiki_runtime_profile.h"
-#include "api/kiki_runtime_discovery.h"
 #include "api/kiki_runtime_game_path.h"
 #include "api/kiki_runtime_display_text_profile.h"
 #include "api/kiki_runtime_display_text_equal.h"
@@ -260,8 +259,7 @@ struct kiki_runtime {
 	char guest_game_path[KIKI_PATH_CAPACITY];
 	char sysroot_path[KIKI_PATH_CAPACITY];
 	char state_path[KIKI_PATH_CAPACITY];
-	char profile_id[KIKI_PATH_CAPACITY];
-	kiki_runtime_discovery_t discovery;
+	kiki_runtime_profile_selection_t profile_selection;
 	char game_sha256[65];
 	char player1_uuid[KIKI_PLAYER_UUID_CAPACITY];
 	char player1_name[KIKI_PLAYER_NAME_CAPACITY];

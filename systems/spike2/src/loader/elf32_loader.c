@@ -175,11 +175,6 @@ int elf32_load_cpu_verified_extent_at(
 		free(file);
 		return -1;
 	}
-	/* Keep provenance from these loaded bytes, not a later reopen of the path. */
-	if (expected_sha256)
-		memcpy(image->sha256, computed_sha256, sizeof(computed_sha256));
-	else
-		kiki_sha256_hex(file, length, image->sha256);
 
 	uint32_t natural_map_base = ALIGN_DOWN(image->min_vaddr);
 	uint32_t natural_map_end = ALIGN_UP(image->load_end);

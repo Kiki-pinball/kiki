@@ -1,5 +1,6 @@
 // Session-bound Spike operations. No pointer to the emulated device leaves this library.
 #include "session.hpp"
+#include "api/kiki_runtime_profile.h"
 #include "kiki_host_linked.hpp"
 
 using namespace kiki::host;
@@ -23,6 +24,14 @@ template<class T, class F> int32_t output(void *dst, uint32_t bytes, F call) {
     if (rc == KIKI_HOST_OK) std::memcpy(dst, &record, sizeof(record));
     return rc;
 }
+}
+
+int32_t KIKI_HOST_CALL kiki_host_spike_resolve_rom(
+    const char *path, const char *hint, kiki_host_profile *out)
+{
+    if (!path || !*path || !out) return KIKI_HOST_INVALID;
+    const auto *p = kiki_spike2_rom_profile(path, hint);
+    return p ? kiki_host_find_profile("spike2", p->profile_id, out) : KIKI_HOST_NOT_FOUND;
 }
 
 int32_t KIKI_HOST_CALL kiki_host_spike_set_log(uint32_t enabled) {

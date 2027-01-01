@@ -56,9 +56,9 @@ platforms (`windows-x64`, `linux-x64`, `macos-x64`, `macos-arm64`).
 
 ## Play a table
 
-You need VPX 10.9 BGFX, a compatible table and your own prepared game and
-system files. Check the table author's instructions for the exact edition
-and firmware version. Some games in the [profile list](https://kiki-pinball.com/#profiles)
+You need VPX 10.9 BGFX, a compatible table and your own game files.
+Kiki reads compact VPMU SPIKE 2 sets, full Kiki ZIPs and existing extracted
+installations. Check which edition and firmware the table author tested. Some games in the [profile list](https://kiki-pinball.com/#profiles)
 have no playable VPX table yet.
 
 The downloads don't include games, keys or tables. The VPX plugin can't

@@ -7,6 +7,14 @@
 #include <cstdlib>
 #include <thread>
 
+#ifdef KIKI_HOST_SPIKE_ROM
+int32_t KIKI_HOST_CALL kiki_host_spike_resolve_rom(const char *, const char *, kiki_host_profile *)
+{
+    // Every fixture session supplies a valid explicit profile.
+    std::abort();
+}
+#endif
+
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expr); std::abort(); } } while (0)
 #define INIT(type) { sizeof(type), KIKI_HOST_ABI }
 

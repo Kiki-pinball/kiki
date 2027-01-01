@@ -164,7 +164,7 @@ static kiki_runtime_config_t runtime_config(
 	config.game_path_utf8 = game;
 	config.sysroot_path_utf8 = root;
 	config.state_path_utf8 = state;
-	/* Rejection cases test exact and profile-free admission separately. */
+	/* Test the retired flag separately from profile selection. */
 	config.profile_id_utf8 = cases[model].rejected_profile ?
 		cases[model].rejected_profile : "GODZILLA_LE/1.14.0";
 	return config;
@@ -453,7 +453,8 @@ int main(int argc, char **argv)
 		CHECK(kiki_spike_create(&absent, &denied) == KIKI_STATUS_INVALID_ARGUMENT && !denied);
 		absent.profile_id_utf8 = NULL;
 		absent.flags = 0;
-		CHECK(kiki_spike_create(&absent, &denied) == KIKI_STATUS_INVALID_ARGUMENT && !denied);
+		/* A synthetic directory gives the resolver no title hint. */
+		CHECK(kiki_spike_create(&absent, &denied) == KIKI_STATUS_UNSUPPORTED_GUEST && !denied);
 		snprintf(suffix, sizeof(suffix), "state-env-%u", model);
 		CHECK(path_join(selection_state, argv[1], suffix) == 0);
 		CHECK(environment_checks(game, root, selection_state, model) == 0);

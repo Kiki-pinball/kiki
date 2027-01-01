@@ -53,7 +53,7 @@ include(cmake/KikiCatalog.cmake)
 kiki_add_catalog(kiki_runtime_profiles "${generated}" ${platforms})
 add_library(kiki_spike_common STATIC api/kiki_runtime.c api/kiki_machine_registry.c
   api/kiki_bridge_registry.c api/kiki_lighting_replay.c
-  host_api/catalog.c host_api/spike.cpp host_api/extensions.cpp)
+  host_api/catalog.c host_api/rom.cpp host_api/spike.cpp host_api/extensions.cpp)
 target_link_libraries(kiki_spike_common PRIVATE kiki_contract ${platform_services}
   kiki_emu_host_thread kiki_output_ring kiki_coil_ring kiki_nodebus_output kiki_spike_i2c
   kiki_audio_ring kiki_spike_audio_gain kiki_display_frame kiki_gl_renderer kiki_video_decoder

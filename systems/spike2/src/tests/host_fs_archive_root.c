@@ -190,6 +190,9 @@ static void check_system_view(const char *archive)
 	check(read_extent_text(&root, "lib/ld-linux.so.3", 1, text, sizeof(text)) &&
 	      !strcmp(text, "loader"),
 	      "a followed link opens its target");
+	check(read_extent_text(&root, "boot/zImage", 1, text, sizeof(text)) &&
+	      !strcmp(text, "kernel"),
+	      "a compact root opens the single kernel from the boot partition");
 	kiki_host_fs_extent_t extent;
 	errno = 0;
 	check(!kiki_host_fs_open_extent(&root, "lib/ld-linux.so.3", 0, "rb", &extent) &&

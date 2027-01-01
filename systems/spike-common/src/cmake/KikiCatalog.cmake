@@ -103,8 +103,6 @@ function(kiki_add_catalog target output)
 
   add_library(${target} STATIC
     api/kiki_runtime_platform.c
-    api/kiki_runtime_discovery.c
-    api/kiki_runtime_discovery_hardware.c
     api/kiki_runtime_profile.c
     ${KIKI_MACHINE_PROFILE_SOURCES})
   set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
