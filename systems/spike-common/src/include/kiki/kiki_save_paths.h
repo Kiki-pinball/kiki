@@ -177,11 +177,12 @@ inline void mergePlayers(const fs::path &older, const fs::path &stage) {
 }
 } // namespace detail
 
-// Only call for a known historical default, never a custom root. Move a sole
-// save in place. Cross-volume moves and competing saves publish a verified tree.
-inline void adopt(const fs::path &old, const fs::path &destination) {
+// A host combining compatible revisions must verify ownership and identify
+// the files that represent progress, independently of caches and support data.
+template<class ProgressTime>
+inline void adoptRelated(const fs::path &old, const fs::path &destination, ProgressTime progressTime) {
     if (old.empty() || old == destination || !fs::exists(old)) return;
-    if (old.filename() != destination.filename() || !old.is_absolute() || !destination.is_absolute())
+    if (!old.is_absolute() || !destination.is_absolute())
         throw std::runtime_error("Mismatched save installation");
     detail::checkMarker(old);
     if (fs::is_empty(old)) return;
@@ -192,7 +193,7 @@ inline void adopt(const fs::path &old, const fs::path &destination) {
         if (fs::equivalent(old, destination)) return;
         detail::checkMarker(destination);
     }
-    const auto previous = detail::progressTime(old);
+    const auto previous = progressTime(old);
     if (previous == (fs::file_time_type::min)()) return;
     if (!both) {
         std::error_code ec;
@@ -200,7 +201,7 @@ inline void adopt(const fs::path &old, const fs::path &destination) {
         if (!ec) return;
         if (ec != std::errc::cross_device_link) throw fs::filesystem_error("Moving saved progress", old, destination, ec);
     }
-    const auto current = both ? detail::progressTime(destination) : (fs::file_time_type::min)();
+    const auto current = both ? progressTime(destination) : (fs::file_time_type::min)();
     const bool keepCurrent = both && current >= previous;
     const auto stage = detail::uniqueSibling(destination, "-new-");
     const auto retained = detail::uniqueSibling(destination, "-previous-");
@@ -210,7 +211,7 @@ inline void adopt(const fs::path &old, const fs::path &destination) {
     try {
         detail::copyTree(keepCurrent ? destination : old, stage, false);
         if (both) detail::mergePlayers(keepCurrent ? old : destination, stage);
-        if (detail::progressTime(old) != previous || (both && detail::progressTime(destination) != current))
+        if (progressTime(old) != previous || (both && progressTime(destination) != current))
             throw std::runtime_error("Saved progress changed during migration");
         if (both) fs::rename(destination, retained);
         try { fs::rename(stage, destination); }
@@ -225,6 +226,13 @@ inline void adopt(const fs::path &old, const fs::path &destination) {
     fs::create_directories(retired.parent_path());
     detail::plain(retired.parent_path());
     fs::rename(old, retired);
+}
+
+// Only call for a known historical default, never a custom root.
+inline void adopt(const fs::path &old, const fs::path &destination) {
+    if (old.filename() != destination.filename() && !old.empty() && fs::exists(old))
+        throw std::runtime_error("Mismatched save installation");
+    adoptRelated(old, destination, detail::progressTime);
 }
 
 // Decimal strings avoid overflow and compare 1.10 after 1.9. This orders
