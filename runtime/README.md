@@ -45,6 +45,19 @@ It provides hardware inventories, board configuration, diagnostic snapshots,
 lighting replay and checkpoints. Live checkpoint support depends on the
 selected machine and its configuration. The engine owns the device throughout.
 
+## Saving progress
+
+For SPIKE sessions, leave `state_path` null or empty to use the current
+user`s Kiki saves. An explicit path still selects a specific save folder.
+The game and release determine the folder, independent of the table name
+and frontend. For example, `DEADPOOL_LE/1.16.0` uses `deadpool_le-1.16.0`.
+
+The root is `%LOCALAPPDATA%\Kiki\Saves` on Windows,
+`~/Library/Application Support/Kiki/Saves` on macOS, and
+`$XDG_STATE_HOME/kiki/saves` on Linux with `~/.local/state` as the fallback
+for `XDG_STATE_HOME`. On first use, a newer numeric revision can inherit a
+matching earlier save. Launching an earlier revision leaves later data alone.
+
 ## SPIKE 2 ROMs
 
 Use `kiki_host_spike_resolve_rom` with a ZIP path and an optional profile hint

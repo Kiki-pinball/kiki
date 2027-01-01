@@ -1189,7 +1189,7 @@ class LaunchInputTests(unittest.TestCase):
         write(sdk / "revision.txt", b"1" * 40 + b"\n")
         for name in ("libkiki_runtime.dll.a", "tests/host_abi.py", "include/kiki/kiki_runtime.h",
                      "include/kiki/kiki_game_formats.h",
-                     "include/kiki/kiki_rom_profiles.h", "include/host_api/tools.hpp", "include/host_api/tools.inc"):
+                     "include/kiki/kiki_rom_profiles.h", "include/kiki/kiki_save_paths.h", "include/host_api/tools.hpp", "include/host_api/tools.inc"):
             write(sdk / name, b"staged")
         write(sdk / "cmake/KikiSdk.cmake", (HOME / "runtime/cmake/KikiSdk.cmake").read_bytes())
         for name in extra:

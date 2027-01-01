@@ -21,7 +21,7 @@ EXPECTED = {
     "generated/kiki_profile_pairs.inc", "generated/kiki_spike2_machines.inc",
     "include/kiki/kiki_runtime.h",
     "include/kiki/kiki_game_formats.h",
-    "include/kiki/kiki_rom_profiles.h", "include/host_api/tools.hpp", "include/host_api/tools.inc",
+    "include/kiki/kiki_rom_profiles.h", "include/kiki/kiki_save_paths.h", "include/host_api/tools.hpp", "include/host_api/tools.inc",
     "tests/host_abi.py", "cmake/KikiSdk.cmake", "kiki_runtime.dll", "libkiki_runtime.dll.a", "revision.txt",
     "notices/LICENSING.md", "notices/THIRD_PARTY_COMPONENTS.md", "notices/runtime-cpu-notices.json",
     *("notices/" + name for _, _, name in stage_sdk.CPU_NOTICES),

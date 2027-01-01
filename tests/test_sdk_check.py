@@ -19,7 +19,7 @@ REVISION = "1" * 40
 SOURCES = ("tests/host_abi.py", "generated/kiki_host_catalog.h", "generated/kiki_profile_manifest_ids.inc",
            "generated/kiki_profile_pairs.inc", "generated/kiki_spike2_machines.inc",
            "include/kiki/kiki_runtime.h", "include/kiki/kiki_game_formats.h",
-           "include/kiki/kiki_rom_profiles.h",
+           "include/kiki/kiki_rom_profiles.h", "include/kiki/kiki_save_paths.h",
            "include/host_api/tools.hpp", "include/host_api/tools.inc")
 
 

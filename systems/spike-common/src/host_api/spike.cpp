@@ -1,5 +1,6 @@
 #include "kiki_host_linked.hpp"
 #include "adapter.hpp"
+#include "include/kiki/kiki_save_paths.h"
 #include "ic/cabinet.hpp"
 #include <cstring>
 
@@ -24,9 +25,23 @@ public:
     ic::Connection connection;
     bool enableIC = false, testing = true;
     const char* gameId = nullptr;
+    std::filesystem::path sharedState, tableFolder;
     using Linked::Linked;
 
     int32_t start() noexcept override {
+        if (!sharedState.empty()) {
+            try {
+                saves::importTable(tableFolder, sharedState);
+                saves::carryForward(sharedState);
+                std::filesystem::create_directories(sharedState.parent_path());
+                if (std::filesystem::create_directory(sharedState)) {
+                    std::ofstream marker(sharedState / ".kiki-state-v1", std::ios::binary);
+                    marker << "format=1\ninstallation_id=" << sharedState.filename().string() << "\n";
+                    marker.close();
+                    if (!marker) return KIKI_HOST_INTERNAL;
+                } else saves::detail::checkMarker(sharedState);
+            } catch (...) { return KIKI_HOST_INTERNAL; }
+        }
         auto rc = Linked::start();
         if (rc == KIKI_HOST_OK && enableIC) {
             connection.start(testing, [this](const char* uuid) {
@@ -102,7 +117,22 @@ int32_t open_spike(const kiki_host_profile &profile, const kiki_host_options &op
     config.profile_id_utf8 = profile.profile_id;
     config.game_path_utf8 = options.game_path;
     config.sysroot_path_utf8 = options.sysroot_path;
+    std::string defaultState;
+    std::filesystem::path tableFolder, sharedState;
     config.state_path_utf8 = options.state_path;
+    if (!config.state_path_utf8 || !*config.state_path_utf8) {
+        try {
+            const auto path = saves::forProfile(profile.profile_id);
+            const auto folder = std::filesystem::u8path(options.game_path).parent_path();
+            if ((folder.filename() == "roms" && folder.parent_path().filename() == "pinmame") ||
+                (folder.filename() == "images" && folder.parent_path().filename() == "kiki"))
+                tableFolder = std::filesystem::absolute(folder.parent_path().parent_path());
+            sharedState = path;
+            const auto bytes = path.u8string();
+            defaultState.assign(bytes.begin(), bytes.end());
+            config.state_path_utf8 = defaultState.c_str();
+        } catch (...) { return KIKI_HOST_INVALID; }
+    }
     config.run_dir_utf8 = options.run_dir;
     config.game_sha256_utf8 = options.game_sha256;
     if (options.control_port > 65535 || options.topper > 2) return KIKI_HOST_INVALID;
@@ -165,6 +195,8 @@ int32_t open_spike(const kiki_host_profile &profile, const kiki_host_options &op
     auto* linked = new (std::nothrow) GraphicsLinked(runtime, api, false);
     if (linked) {
         linked->gameId = profile.game_id;
+        linked->tableFolder = std::move(tableFolder);
+        linked->sharedState = std::move(sharedState);
         linked->testing = !(options.flags & KIKI_HOST_OPTION_RECORD_SCORES);
         // A paired Run ROM can identify itself as a test even with the
         // simulated card reader off. Local mode still does no networking.

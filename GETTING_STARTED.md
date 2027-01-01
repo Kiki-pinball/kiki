@@ -76,13 +76,13 @@ The internal game directory comes from the game itself. Keep its original
 name, contents and links. The four writable directories shown above supply
 the initial state. Empty replacements cannot supply missing game data.
 
-### Keep saves separate
+### Keep your progress
 
-On first launch Kiki creates `kiki/states/<installation-id>/` beside the table.
-Leave the new version's save folder absent until then. Back up existing saves,
-including `.kiki-state-v1`. If Kiki reports a missing or mismatched identity,
-preserve the original folder and choose a fresh save location to test.
-Never copy the marker between profiles.
+On Windows, Kiki uses `%LOCALAPPDATA%\Kiki\Saves\<installation-id>` for each
+game revision. Tables running the same revision share that progress. On first
+use, Kiki brings saves forward from the old table folder. A newer revision
+can start from an earlier save while the original revision keeps its own copy.
+Include `.kiki-state-v1` when backing up saves.
 
 For shared folders, set `ImagesPath` and `StatesPath` under `[Plugin.Kiki]`
 in the table INI. Each points to a **parent** folder, either absolute or

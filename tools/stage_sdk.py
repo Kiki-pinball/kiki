@@ -18,7 +18,7 @@ import runtime_revision
 GENERATED = ("identity.txt", "kiki_host_catalog.h", "kiki_profile_manifest_ids.inc",
              "kiki_profile_pairs.inc", "kiki_spike2_machines.inc")
 HEADERS = ("include/kiki/kiki_runtime.h", "include/kiki/kiki_game_formats.h",
-           "include/kiki/kiki_rom_profiles.h", "host_api/tools.hpp", "host_api/tools.inc")
+           "include/kiki/kiki_rom_profiles.h", "include/kiki/kiki_save_paths.h", "host_api/tools.hpp", "host_api/tools.inc")
 LICENSES = ("LICENSING.md", "THIRD_PARTY_COMPONENTS.md")
 CHECK = "cmake/KikiSdk.cmake"
 # Notices of the configured Dynarmic sources: cache key, source notice, staged name.
