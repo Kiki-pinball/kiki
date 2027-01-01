@@ -14,6 +14,7 @@ KIKI_API uint32_t KIKI_CALL kiki_runtime_game_formats(uint32_t platform);
 #endif
 
 #ifdef __cplusplus
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -26,6 +27,7 @@ struct Machine {
     const char *directory;
     const char *game;
     const char *latest;
+    std::initializer_list<const char *> profiles;
 };
 
 inline constexpr Machine machines[] = {

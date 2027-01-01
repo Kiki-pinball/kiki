@@ -1247,7 +1247,8 @@ class LaunchInputTests(unittest.TestCase):
                               for name in sorted(public_inventory.HOST_EXPORTS))
             write(generated / "kiki_host_catalog.h", catalog.encode())
             write(generated / "kiki_spike2_machines.inc", "".join(
-                f'    {{"game_{i}", "game_{i}", "1.0"}},\n' for i in range(len(profiles))).encode())
+                f'    {{"game_{i}", "game_{i}", "1.0", {{"{profile}"}}}},\n'
+                for i, profile in enumerate(profiles)).encode())
             pairs = generated / "kiki_profile_pairs.inc"
             write(pairs, "".join(f'    {{"spike2", "{p}"}},\n' for p in profiles).encode())
             write(generated / "kiki_platforms.inc", b'#include "platforms/spike2/api/catalog.inc"\n')

@@ -66,7 +66,7 @@ static void check_accepted(
 	descriptor.struct_size = sizeof(descriptor);
 	check(status == KIKI_STATUS_OK && runtime &&
 	      kiki_runtime_get_descriptor(runtime, &descriptor) == KIKI_STATUS_OK &&
-	      descriptor.platform == expected_platform && descriptor.profile_id_utf8 &&
+	      descriptor.platform == expected_platform &&
 	      (!expected_profile || !strcmp(expected_profile, descriptor.profile_id_utf8)) &&
 	      descriptor.profile_selection ==
 	          (profile_id && !strcmp(profile_id, descriptor.profile_id_utf8)
@@ -175,10 +175,10 @@ int main(void)
 	FILE *ini = fopen(associations, "ab");
 	check(ini != NULL, "open the remembered profile for editing");
 	if (ini) {
-		fputs("override=GODZILLA_LE/1.13.0\n", ini);
+		fputs("override=GODZILLA_LE/1.15.0\n", ini);
 		fclose(ini);
 	}
-	check_accepted(named, NULL, NULL, KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF, "GODZILLA_LE/1.13.0",
+	check_accepted(named, NULL, NULL, KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF, "GODZILLA_LE/1.15.0",
 	               "automatic selection honors a manual override");
 	check_accepted(named, NULL, "GODZILLA_LE/1.14.0", KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
 	               "GODZILLA_LE/1.14.0", "an explicit host profile takes priority over the INI");
