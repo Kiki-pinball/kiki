@@ -39,6 +39,7 @@
 #include <libavutil/hwcontext_drm.h>
 #include <libavutil/hwcontext_vaapi.h>
 #endif
+#include <libavutil/log.h>
 #include <libavutil/mem.h>
 #include <libswscale/swscale.h>
 
@@ -693,6 +694,9 @@ int kiki_video_media_disable_hardware_replay_last(kiki_video_media_t *m)
 
 static kiki_video_media_t *media_open(kiki_video_media_t *m, void *hw_device)
 {
+	/* Our static FFmpeg uses custom I/O with no URL protocols. Its per-clip
+	 * missing-protocol notice is informational. Keep warnings and errors. */
+	av_log_set_level(AV_LOG_WARNING);
 	m->format = avformat_alloc_context();
 	uint8_t *buffer = av_malloc(65536);
 	if (!m->format || !buffer) { av_free(buffer); goto fail; }
