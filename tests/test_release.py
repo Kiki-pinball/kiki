@@ -162,6 +162,8 @@ class CandidateTests(unittest.TestCase):
             self.assertEqual(plugin_build, self.plugin.resolve() / "build")
             self.assertEqual((runtime_build, sdk), ((self.root / "build/runtime").resolve(), self.sdk.resolve()))
             data = self.dependencies(record)
+            if record["kind"] == "combined":
+                data[desktop.APP_NOTICE] = (out / desktop.APP_NOTICE).read_bytes()
             mutate(data)
             write_zip(out / sources.SOURCE, data)
 
@@ -400,6 +402,7 @@ assert sys.argv[6] == '0.300'
                 self.assertEqual(feed[name], expected[name])
             self.assertEqual(feed["runtime-source.json"], sha(z.read("kiki/runtime-source.json")))
         with ZipFile(self.out / sources.SOURCE) as before, ZipFile(self.final / sources.SOURCE) as after:
+            self.assertEqual(after.read(desktop.APP_NOTICE), (self.final / desktop.APP_NOTICE).read_bytes())
             for name in before.namelist():
                 if name != "versions.json":
                     self.assertEqual(before.read(name), after.read(name))
@@ -408,6 +411,29 @@ assert sys.argv[6] == '0.300'
             candidate.check_candidate(self.out, "77", original["home"], signed_hashes=expected, inventory="build.json")
         with self.assertRaisesRegex(ValueError, "signing job"):
             candidate.check_candidate(self.final, "77", original["home"], signed_hashes={})
+
+    def test_offline_executable_contains_the_exact_signed_release_package(self):
+        record = self.signing_fixture()
+        dest = self.root / "bundled"
+        hashes = self.options["signed_hashes"]
+        candidate.bundle(self.out, self.signed, dest, run="77", home=record["home"],
+                         unsigned_sha256=self.options["unsigned_sha256"],
+                         library_hashes={key: val for key, val in hashes.items() if key != desktop.APP})
+        app = bytearray((dest / desktop.APP).read_bytes())
+        self.assertEqual(app[-8:], b"KIKIZIP1")
+        self.assertEqual(len(app) % 8, 0)
+        size = int.from_bytes(app[-16:-8], "little")
+        package = app[-48-size:-48]
+        self.assertEqual(app[-48:-16].hex(), sha(package))
+        checksum, directory = authenticode.offsets(app, desktop.APP)
+        struct.pack_into("<I", app, checksum, 9876)
+        struct.pack_into("<II", app, directory, len(app), 16)
+        app.extend(struct.pack("<IHH", 16, 0x200, 2) + b"testcert")
+        (self.signed / desktop.APP).write_bytes(app)
+        hashes[desktop.APP] = sha(app)
+        self.options["bundled"] = True
+        self.finalize()
+        self.assertEqual(package, (self.final / candidate.package_name(record)).read_bytes())
 
     def test_refuse_changed_code_even_with_matching_signing_job_hash(self):
         self.signing_fixture()
@@ -491,8 +517,20 @@ assert sys.argv[6] == '0.300'
         self.assertEqual(files[1].name, "kiki-vpx-plugin-v0.300-windows-x64.zip")
         self.assertEqual({p.name for p in files}, {full, files[1].name, desktop.APP_NOTICE, candidate.SOURCE})
         notes = release.release_notes("Notes", record)
-        for name in (full, files[1].name, release.FEED):
-            self.assertIn(release.asset_url("v0.300", name), notes)
+        visible, gadget, details = notes.split("<details>")
+        self.assertTrue(visible.startswith("### VPX plugin"))
+        self.assertIn(release.asset_url("v0.300", files[1].name), visible)
+        self.assertNotIn("Gadget", visible)
+        self.assertNotIn("testers", visible)
+        self.assertIn(release.asset_url("v0.300", full), gadget)
+        self.assertIn("</details>\n\n### What's new\n\nNotes", gadget)
+        for name in ("kiki-stable-feed-v0.300.json", "kiki-developer-sources-v0.300.zip"):
+            self.assertNotIn(name, visible)
+            self.assertIn(release.asset_url("developer-files", name), details)
+        self.assertNotIn(candidate.SOURCE, notes)
+        self.assertIn(f"/kiki-gadget/blob/{record['gadget']}/THIRD_PARTY_COMPONENTS.md", details)
+        self.assertNotIn(desktop.APP_NOTICE, notes)
+        self.assertTrue(details.endswith("</details>"))
         assets = [{"name": f.name, "digest": "sha256:" + sha(f.read_bytes())} for f in files]
         draft = dict(tag_name="v0.300", prerelease=False, assets=assets)
         release.verify_assets(draft, files, "v0.300")

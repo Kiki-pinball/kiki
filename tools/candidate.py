@@ -17,7 +17,7 @@ from desktop import APP, APP_NOTICE, file_hash as digest
 from sources import DYNARMIC_PIN, archive_digest, check_guest_images
 from sources import SOURCE, TARGETS, approved_revision, collect_sources, check_relink, check_sdk, check_sources
 from sources import media_pin, repositories
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 
 def package_name(record):
@@ -226,32 +226,14 @@ def rewrite_archive(source, destination, replacements):
         for item in old.infolist():
             name = item.filename
             if name in replacements:
-                new.writestr(name, replacements[name])
+                new.writestr(ZipInfo(name), replacements[name], compress_type=ZIP_DEFLATED)
             else:
                 with old.open(item) as src, new.open(name, "w", force_zip64=item.file_size >= 2**31) as dst:
                     shutil.copyfileobj(src, dst)
 
 
-def finalize(unsigned, signed, out, gadget, *, run, home, unsigned_sha256, signed_hashes):
-    """Signatures must pass before creating any final release asset."""
-    if digest(unsigned / "build.json") != unsigned_sha256:
-        raise ValueError("Unsigned inventory differs from the build job")
-    record, _ = check_candidate(unsigned, run, home, inventory="build.json")
-    if record["kind"] != "combined" or "authenticode" in record or signed_hashes is None:
-        raise ValueError("Expected unsigned inputs and Windows signing digests")
-    if ({p.name for p in signed.iterdir()} != set(authenticode.FILES)
-            or any(p.is_symlink() or not p.is_file() for p in signed.iterdir())):
-        raise ValueError("Unexpected signed files")
-    evidence = {name: authenticode.original(data, name) for name, data in images(unsigned, record).items()}
-    copies = {name: (signed / name).read_bytes() for name in authenticode.FILES}
-    authenticode.verify(copies, evidence, signed_hashes)
-
-    out.mkdir()
-    del record["sha256"]
-    record["authenticode"] = evidence
-    (out / APP).write_bytes(copies[APP])
-    shutil.copyfile(unsigned / APP_NOTICE, out / APP_NOTICE)
-
+def signed_package(unsigned, out, record, copies):
+    # Identical archive bytes for the embedded and separately published package.
     package = package_name(record)
     entries, _ = check_package(unsigned / package, record)
     with ZipFile(unsigned / package) as archive:
@@ -266,7 +248,63 @@ def finalize(unsigned, signed, out, gadget, *, run, home, unsigned_sha256, signe
         entries[path.removeprefix("kiki/")] = authenticode.sha(data)
     updates["kiki/SHA256SUMS"] = "".join(f"{entries[n]}  {n}\n" for n in sorted(entries)).encode()
     rewrite_archive(unsigned / package, out / package, updates)
-    check_gadget_package(record, out / package, gadget)
+    return out / package
+
+
+def bundled_image(exe, package):
+    # The aligned footer precedes the Authenticode certificate table.
+    padding = bytes(-(len(exe) + len(package)) % 8)
+    return (exe + padding + package + bytes.fromhex(authenticode.sha(package))
+            + len(package).to_bytes(8, "little") + b"KIKIZIP1")
+
+
+def bundle(unsigned, signed, out, *, run, home, unsigned_sha256, library_hashes):
+    if digest(unsigned / "build.json") != unsigned_sha256:
+        raise ValueError("Unsigned inventory differs from the build job")
+    record, _ = check_candidate(unsigned, run, home, inventory="build.json")
+    originals = images(unsigned, record)
+    copies = {name: (signed / name).read_bytes() for name in TARGETS.values()}
+    if {name: authenticode.sha(data) for name, data in copies.items()} != library_hashes:
+        raise ValueError("Library signing results changed")
+    for name, data in copies.items():
+        authenticode.check_image(data, name, authenticode.original(originals[name], name))
+    with tempfile.TemporaryDirectory() as work:
+        package = signed_package(unsigned, Path(work), record, copies)
+        copies[APP] = bundled_image(originals[APP], package.read_bytes())
+    out.mkdir()
+    for name, data in copies.items():
+        (out / name).write_bytes(data)
+    return {name: authenticode.sha(data) for name, data in copies.items()}
+
+
+def finalize(unsigned, signed, out, gadget, *, run, home, unsigned_sha256, signed_hashes, bundled=False):
+    """Signatures must pass before creating any final release asset."""
+    if digest(unsigned / "build.json") != unsigned_sha256:
+        raise ValueError("Unsigned inventory differs from the build job")
+    record, _ = check_candidate(unsigned, run, home, inventory="build.json")
+    if record["kind"] != "combined" or "authenticode" in record or signed_hashes is None:
+        raise ValueError("Expected unsigned inputs and Windows signing digests")
+    if ({p.name for p in signed.iterdir()} != set(authenticode.FILES)
+            or any(p.is_symlink() or not p.is_file() for p in signed.iterdir())):
+        raise ValueError("Unexpected signed files")
+    evidence = {name: authenticode.original(data, name) for name, data in images(unsigned, record).items()}
+    copies = {name: (signed / name).read_bytes() for name in authenticode.FILES}
+    with tempfile.TemporaryDirectory(dir=out.parent) as work:
+        staged = signed_package(unsigned, Path(work), record, copies)
+        if bundled:
+            expected = bundled_image((unsigned / APP).read_bytes(), staged.read_bytes())
+            evidence[APP] = authenticode.original(expected, APP)
+        authenticode.verify(copies, evidence, signed_hashes)
+        out.mkdir()
+        package = out / staged.name
+        staged.rename(package)
+
+    del record["sha256"]
+    record["authenticode"] = evidence
+    (out / APP).write_bytes(copies[APP])
+    shutil.copyfile(unsigned / APP_NOTICE, out / APP_NOTICE)
+
+    check_gadget_package(record, package, gadget)
     rewrite_archive(unsigned / SOURCE, out / SOURCE,
                     {"versions.json": (json.dumps(record, indent=2) + "\n").encode()})
     write_inventory(out, record, "candidate.json", signed_hashes=signed_hashes)
@@ -374,6 +412,7 @@ if __name__ == "__main__":
                         help="Only test the existing sibling Windows builds, with no release output")
     mode.add_argument("--build-inputs", action="store_true")
     mode.add_argument("--stage-signing", action="store_true")
+    mode.add_argument("--bundle", action="store_true")
     mode.add_argument("--finalize", action="store_true")
     args = parser.parse_args()
     if args.check_local:
@@ -386,10 +425,17 @@ if __name__ == "__main__":
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             print("unsigned=" + digest(folder / "build.json"), file=output)
             print("images=" + json.dumps(hashes), file=output)
+    elif args.bundle:
+        hashes = bundle(Path("unsigned"), Path("libraries"), Path("bundled"),
+                        run=os.environ["GITHUB_RUN_ID"], home=os.environ["RELEASE_COMMIT"],
+                        unsigned_sha256=os.environ["UNSIGNED_SHA256"],
+                        library_hashes=json.loads(os.environ["SIGNED_SHA256"]))
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("images=" + json.dumps(hashes), file=output)
     elif args.finalize:
         finalize(Path("unsigned"), Path("signed"), Path("candidate"), Path("gadget"),
                  run=os.environ["GITHUB_RUN_ID"], home=os.environ["RELEASE_COMMIT"],
                  unsigned_sha256=os.environ["UNSIGNED_SHA256"],
-                 signed_hashes=authenticode.hashes(os.environ["SIGNED_SHA256"]))
+                 signed_hashes=authenticode.hashes(os.environ["SIGNED_SHA256"]), bundled=True)
     else:
         collect()

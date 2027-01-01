@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -22,6 +23,7 @@ from sources import SOURCE
 
 PLUGIN, GADGET, HOME, RUNTIME = "2" * 40, "4" * 40, "1" * 40, "6" * 40
 TAG = "v0.294"
+WINDOWS_RUNTIME = f"kiki-runtime-{TAG}-windows-x64.zip"
 
 
 def sha(data):
@@ -247,9 +249,13 @@ class Candidate:
                        "ffmpeg": {"version": "8.1.1"}}
         package = self.folder / package_name(self.record)
         with ZipFile(package, "w") as archive:
+            for file in ("plugin.cfg", "kiki_runtime.dll", "libEGL.dll", "libGLESv2.dll", "kiki-plugin.dll",
+                         "licenses/ANGLE-LICENSE.txt", "runtime-source.json"):
+                archive.writestr("kiki/" + file, file.encode())
             archive.writestr("kiki/SHA256SUMS", f"{'1' * 64}  kiki-plugin.dll\n{'2' * 64}  plugin.cfg\n"
                                                 f"{'3' * 64}  kiki_runtime.dll\n")
         self.files = [self.folder / APP, package, self.folder / APP_NOTICE, self.folder / SOURCE]
+        self.public_assets = {APP, package.name, release.FEED, WINDOWS_RUNTIME}
         for path in self.files:
             if not path.exists():
                 path.write_bytes(path.name.encode())
@@ -265,6 +271,7 @@ class FakeGitHub:
         self.calls = []
         self.next_id = 500
         self.latest = None
+        self.promotions = []
         # What GitHub has done but does not show yet: new drafts in the list, a new draft
         # to gh's own lookup, new assets in the next read of a release, a first latest release.
         self.unlisted, self.unfound, self.unseen, self.latest_pending = set(), set(), {}, False
@@ -289,6 +296,7 @@ class FakeGitHub:
             if "body" in fields:
                 target["body"] = fields["body"]
             if fields.get("draft") == "false":
+                self.promotions.append((target["tag_name"], fields["make_latest"]))
                 target["draft"] = False
                 self.latest_pending = self.latest_stale = self.latest is None
                 self.latest = target if fields.get("make_latest") == "true" else self.latest
@@ -434,21 +442,76 @@ class Publish(unittest.TestCase):
             name = f"kiki-gadget-lite-{target}.{ext}"
             path = self.root / target / name
             path.parent.mkdir()
-            path.write_bytes(target.encode())
-            extra.add(name)
+            suffix = "so" if target.startswith("linux") else "dylib"
+            root = f"kiki-gadget-lite-{target}/"
+            files = ["kiki-gadget-lite", "BUILD.txt", "kiki/plugin.cfg", "kiki/SHA256SUMS",
+                     f"kiki/kiki_runtime.{suffix}", f"kiki/kiki-plugin.{suffix}", "kiki/assets/kikicontroller.vbs"]
+            if suffix == "so":
+                files.extend(["kiki/licenses/notice.txt", "kiki/runtime-source.json"])
+                with tarfile.open(path, "w:gz") as archive:
+                    for file in files:
+                        entry = tarfile.TarInfo(root + file)
+                        entry.size = len(file)
+                        archive.addfile(entry, io.BytesIO(file.encode()))
+            else:
+                files.extend(["notices/notice.txt", "kiki/libEGL.dylib", "kiki/libGLESv2.dylib"])
+                with ZipFile(path, "w") as archive:
+                    for file in files:
+                        archive.writestr(root + file, file.encode())
+            extra.update([name, f"kiki-vpx-plugin-{TAG}-{target}.{ext}", f"kiki-runtime-{TAG}-{target}.{ext}"])
             env.update({key: "true", key + "_SHA256": sha(path.read_bytes())})
         github = FakeGitHub()
         with patch.dict(os.environ, env):
             self.run_publish(github)
         final = github.by_tag(TAG)
         self.assertEqual({a["name"] for a in final["assets"]},
-                         {p.name for p in self.candidate.files} | {release.FEED} | extra)
-        for name in extra:
+                         self.candidate.public_assets | extra)
+        for name in extra | {WINDOWS_RUNTIME}:
             self.assertIn(f"/releases/download/{TAG}/{name}", final["body"])
+        with ZipFile(self.work / WINDOWS_RUNTIME) as runtime:
+            self.assertEqual(set(runtime.namelist()), {"kiki/kiki_runtime.dll", "kiki/libEGL.dll",
+                             "kiki/libGLESv2.dll", "BUILD.txt", "kiki/runtime-source.json",
+                             "kiki/licenses/ANGLE-LICENSE.txt"})
+            self.assertEqual(runtime.read("kiki/kiki_runtime.dll"), b"kiki_runtime.dll")
+            self.assertIn(RUNTIME.encode(), runtime.read("BUILD.txt"))
+        for target, (_, ext) in release.lite_assets.TARGETS.items():
+            suffix = "so" if target.startswith("linux") else "dylib"
+            def contents(component):
+                path = self.work / f"kiki-{component}-{TAG}-{target}.{ext}"
+                return {name: stream.read() for name, stream in release.component_assets.members(path)}
 
-        self.assertIn(f"[Gadget for Windows]({release.asset_url(TAG, release.APP)})", final["body"])
-        self.assertIn("matching VPX plugin and runtime", final["body"])
-        self.assertIn("macOS (experimental)", final["body"])
+            runtime, plugin = contents("runtime"), contents("vpx-plugin")
+            library = f"kiki/kiki_runtime.{suffix}"
+            self.assertEqual(runtime[library], plugin[library])
+            self.assertIn("kiki/assets/kikicontroller.vbs", plugin)
+            self.assertIn(f"kiki/kiki-plugin.{suffix}", plugin)
+            self.assertFalse(any("plugin" in file for file in runtime))
+            self.assertFalse(any("gadget" in file for file in plugin))
+            if suffix == "dylib":
+                self.assertIn("kiki/libEGL.dylib", runtime)
+                self.assertIn("notices/notice.txt", runtime)
+                self.assertIn(f"Public 0.294 {target}", runtime["BUILD.txt"].decode().splitlines())
+            else:
+                self.assertIn("kiki/licenses/notice.txt", runtime)
+                self.assertIn("kiki/runtime-source.json", runtime)
+                with tarfile.open(self.work / f"kiki-runtime-{TAG}-{target}.tar.gz") as archive:
+                    self.assertTrue(archive.getmember(library).mode & 0o111)
+
+        plugins, gadgets, runtimes, sources = final["body"].split("<details>")
+        self.assertTrue(plugins.startswith("### VPX plugin"))
+        self.assertNotIn("Gadget", plugins)
+        self.assertIn("The runtime is included.", plugins)
+        self.assertIn("We're looking for Linux and macOS testers.", plugins)
+        self.assertIn("<summary>Gadget (optional)</summary>", gadgets)
+        self.assertIn("<summary>Standalone runtime for other hosts</summary>", runtimes)
+        self.assertIn("<summary>Source, licenses and updates</summary>", sources)
+        for target, (label, ext) in {"windows-x64": ("Windows x64", "zip"), **release.lite_assets.TARGETS}.items():
+            app = release.APP if target == "windows-x64" else release.lite_assets.name(target)
+            for section, name in ((plugins, f"kiki-vpx-plugin-{TAG}-{target}.{ext}"),
+                                  (gadgets, app), (runtimes, f"kiki-runtime-{TAG}-{target}.{ext}")):
+                self.assertIn(f"[{label}]({release.asset_url(TAG, name)})", section)
+                self.assertEqual(final["body"].count(release.asset_url(TAG, name)), 1)
+        self.assertNotIn("experimental", final["body"].lower())
         self.assertIn("not notarized", final["body"])
 
     def test_native_plugin_matches_vpx_key_and_file_with_either_line_ending(self):
@@ -479,10 +542,13 @@ class Publish(unittest.TestCase):
         self.assertEqual(notes("owner/project", TAG, {}), "")
         linux = {"Linux x64": Path("linux.tar.gz")}
         linux_notes = notes("owner/project", TAG, linux)
-        self.assertIn("Experimental Gadget downloads", linux_notes)
+        self.assertIn("### Gadget for Linux", linux_notes)
         self.assertNotIn("macOS", linux_notes)
         for mac in ("macOS Intel", "macOS Apple Silicon"):
-            self.assertIn("not notarized", notes("owner/project", TAG, {mac: Path("mac.zip")}))
+            mac_notes = notes("owner/project", TAG, {mac: Path("mac.zip")})
+            self.assertIn("### Gadget for macOS", mac_notes)
+            self.assertNotIn("Linux", mac_notes)
+            self.assertIn("not notarized", mac_notes)
 
     def test_enabled_lite_target_requires_its_exact_archive_and_digest(self):
         env = {"LITE_DIRECTORY": str(self.root), "LITE_MACOS_X64": "true"}
@@ -518,7 +584,7 @@ class Publish(unittest.TestCase):
         # The draft, the uploads, the assets and the first latest release each needed another look.
         self.assertFalse(github.unlisted or github.unfound or github.unseen or github.latest_pending
                          or github.latest_stale)
-        self.assertEqual(len([c for c in github.calls if c[:3] == ("api", "-X", "PATCH")]), 1)
+        self.assertEqual(github.promotions, [("developer-files", "false"), (TAG, "true")])
         self.assertIs(github.latest, github.by_tag(TAG))
 
     def test_latest_that_never_names_the_release_fails_after_the_one_promotion(self):
@@ -529,7 +595,7 @@ class Publish(unittest.TestCase):
 
         with patch.object(github, "api", side_effect=other), self.assertRaisesRegex(ValueError, "Latest does not match"):
             self.run_publish(github)
-        self.assertEqual(len([c for c in github.calls if c[:3] == ("api", "-X", "PATCH")]), 1)
+        self.assertEqual(github.promotions, [("developer-files", "false"), (TAG, "true")])
 
     def test_only_a_read_that_is_early_is_asked_again(self):
         denied = subprocess.CalledProcessError(1, "gh", stderr="gh: Resource not accessible (HTTP 403)")
@@ -591,7 +657,7 @@ class Publish(unittest.TestCase):
         self.run_publish(github)
         self.assertFalse(github.by_tag(TAG)["draft"])
         self.assertIs(github.latest, github.by_tag(TAG))
-        self.assertEqual(self.assets(github), {p.name for p in self.candidate.files} | {release.FEED})
+        self.assertEqual(self.assets(github), self.candidate.public_assets)
         options, = self.signed
         self.assertEqual(options["--url"], f"https://github.com/{release.REPO}/releases/download/{TAG}/{APP}")
         self.assertEqual(options["--private"], str(self.root / "private.bcrypt"))
@@ -604,15 +670,59 @@ class Publish(unittest.TestCase):
         # The feed upload precedes promotion, which is addressed by release ID.
         writes = [c for c in github.calls if c[0] == "release" or c[:3] == ("api", "-X", "PATCH")]
         # The first upload is tried again: gh does not find a new draft at once.
-        self.assertEqual([c[:2] for c in writes], [("release", "create"), ("release", "upload"), ("release", "upload"),
-                                                    ("release", "upload"), ("api", "-X")])
+        create, upload, publish = ("release", "create"), ("release", "upload"), ("api", "-X")
+        self.assertEqual([c[:2] for c in writes], [
+            create, upload, upload, upload,  # Player draft, binaries and compatibility feed
+            create, upload, upload, publish,  # Developer files
+            publish])
         # The tag and main are checked before the draft and again before promotion.
         tag_checks = [i for i, c in enumerate(github.calls) if c == ("api", f"git/ref/tags/{TAG}")]
-        self.assertEqual(len(tag_checks), 3)
+        self.assertEqual(len(tag_checks), 4)
         self.assertLess(tag_checks[0], github.calls.index(("release", "create", TAG)))
         # Again after the binary upload, before signing.
         self.assertGreater(tag_checks[1], github.calls.index(("release", "upload", TAG)))
         self.assertLess(tag_checks[1], len(github.calls) - 3)
+
+    def test_developer_files_are_versioned_and_the_legacy_feed_is_identical(self):
+        github = FakeGitHub()
+        self.run_publish(github)
+        developer = github.by_tag("developer-files")
+        self.assertFalse(developer["draft"])
+        self.assertIs(github.latest, github.by_tag(TAG))
+        assets = {a["name"]: a["digest"] for a in developer["assets"]}
+        self.assertEqual(assets, {
+            f"kiki-developer-sources-{TAG}.zip": "sha256:" + sha((self.candidate.folder / SOURCE).read_bytes()),
+            f"kiki-stable-feed-{TAG}.json": "sha256:" + sha((self.work / release.FEED).read_bytes())})
+        self.assertEqual(next(a["digest"] for a in github.latest["assets"] if a["name"] == release.FEED),
+                         assets[f"kiki-stable-feed-{TAG}.json"])
+        self.assertNotIn(SOURCE, self.assets(github))
+        self.assertNotIn(APP_NOTICE, self.assets(github))
+
+    def test_developer_archive_retains_earlier_versions(self):
+        older = {"kiki-stable-feed-v0.1.json": "sha256:" + "a" * 64,
+                 "kiki-developer-sources-v0.1.zip": "sha256:" + "b" * 64}
+        github = FakeGitHub([published("developer-files", older)])
+        self.run_publish(github)
+        self.assertNotIn(("release", "create", "developer-files"), github.calls)
+        assets = {a["name"]: a["digest"] for a in github.by_tag("developer-files")["assets"]}
+        self.assertTrue(older.items() <= assets.items())
+        self.assertEqual(len(assets), 4)
+
+    def test_incomplete_developer_upload_leaves_player_release_in_draft(self):
+        github = FakeGitHub()
+        original = github.gh
+
+        def incomplete(*args):
+            result = original(*args)
+            if args[:3] == ("release", "upload", "developer-files"):
+                github.by_tag("developer-files")["assets"].pop()
+            return result
+
+        github.gh = incomplete
+        with self.assertRaisesRegex(ValueError, "mismatched developer files"):
+            self.run_publish(github)
+        self.assertTrue(github.by_tag(TAG)["draft"])
+        self.assertIsNone(github.latest)
 
     def test_later_release_accepts_earlier_gadgets(self):
         earlier = published("v0.293", {APP: "sha256:" + "a" * 64,
@@ -637,7 +747,7 @@ class Publish(unittest.TestCase):
         github = FakeGitHub([stale])
         self.run_publish(github)
         self.assertEqual(len([r for r in github.releases if r["tag_name"] == TAG]), 1)
-        self.assertEqual(self.assets(github), {p.name for p in self.candidate.files} | {release.FEED})
+        self.assertEqual(self.assets(github), self.candidate.public_assets)
         self.assertNotIn(("release", "create", TAG), github.calls)
         self.assertFalse(github.by_tag(TAG)["draft"])
 

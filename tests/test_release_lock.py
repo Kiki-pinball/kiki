@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HOME = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HOME / "tools"))
@@ -258,7 +259,7 @@ class ReleaseLockTests(unittest.TestCase):
         # Every job after it builds the commit it resolved, never the tag name.
         self.assertNotIn("refs/tags/${{", workflow)
         rest = workflow.split("\n  candidate:\n")[1]
-        self.assertEqual(rest.count("          ref: ${{ needs.gate.outputs.commit }}\n"), 4)
+        self.assertEqual(rest.count("          ref: ${{ needs.gate.outputs.commit }}\n"), 5)
         for job in rest.split("\n  signer:\n")[0], rest.split("\n  signer:\n")[1].split("\n  publish:\n")[0]:
             self.assertIn("    needs: gate\n", job)
         self.assertIn("    needs: [gate, candidate, signer, sign_windows, finalize, lite_linux, lite_intel, lite_apple]\n", rest)
@@ -320,7 +321,9 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertNotIn("push:", trigger)
         gate, rest = workflow.split("\n  candidate:\n")
         caller, rest = rest.split("\n  signer:\n")
-        signer, rest = rest.split("\n  sign_windows:\n")
+        signer, rest = rest.split("\n  sign_libraries:\n")
+        libraries, rest = rest.split("\n  bundle:\n")
+        bundle, rest = rest.split("\n  sign_windows:\n")
         sign_call, rest = rest.split("\n  finalize:\n")
         finalize, publish = rest.split("\n  publish:\n")
         build = shared_workflow("build").split("\njobs:\n")[1]
@@ -350,10 +353,15 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertIn("smoke_test.py", signer)
         self.assertNotIn("kiki_update_publisher", build)
         self.assertIn("    needs: [gate, candidate, signer, sign_windows, finalize, lite_linux, lite_intel, lite_apple]\n", publish)
-        self.assertEqual(workflow.count("id-token:"), 1)
-        self.assertIn("    needs: [gate, candidate, signer]\n", sign_call)
+        self.assertEqual(workflow.count("id-token:"), 2)
+        self.assertIn("    needs: [gate, candidate, signer]\n", libraries)
         self.assertIn("uses: ./.github/workflows/windows-sign.yml", sign_call)
-        self.assertIn("images: ${{ needs.candidate.outputs.images }}", sign_call)
+        self.assertIn("images: ${{ needs.candidate.outputs.images }}", libraries)
+        self.assertIn("part: libraries", libraries)
+        self.assertIn("tools/candidate.py --bundle", bundle)
+        self.assertNotIn("id-token:", bundle)
+        self.assertIn("part: gadget", sign_call)
+        self.assertIn("images: ${{ needs.bundle.outputs.images }}", sign_call)
         self.assertNotIn("rehearsal:", sign_call)
         self.assertIn("    environment: release\n    permissions:\n      id-token: write\n    outputs:", windows)
         for forbidden in ("secrets.", "checkout@", "actions/cache", "github.token", "GH_TOKEN",
@@ -370,8 +378,9 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertLess(windows.index("azure/login@"), windows.index("azure/artifact-signing-action@"))
         self.assertLess(windows.index("azure/artifact-signing-action@"), windows.index("TimeStamperCertificate"))
         self.assertLess(windows.index("TimeStamperCertificate"), windows.index("upload-artifact@"))
-        self.assertEqual(re.findall(r"^ +\${{ github.workspace }}\\images\\(\S+)$", windows, re.M),
-                         ["kiki-gadget.exe", "kiki-plugin.dll", "kiki_runtime.dll"])
+        self.assertIn("files: ${{ steps.inventory.outputs.paths }}", windows)
+        self.assertIn("'libraries' { 'kiki-plugin.dll'; 'kiki_runtime.dll' }", windows)
+        self.assertIn("'gadget' { 'kiki-gadget.exe' }", windows)
         self.assertIn("needs: [gate, candidate, sign_windows]", finalize)
         self.assertLess(finalize.index("tools/candidate.py --finalize"), finalize.index("candidate/candidate.json"))
         self.assertIn("needs.candidate.outputs.unsigned", finalize)
@@ -461,6 +470,23 @@ class ReleaseLockTests(unittest.TestCase):
         self.assertIn("run: bash tools/msys2_toolchain.sh\n", signer)
         self.assertNotIn("ccache", signer)
         self.assertNotIn("COMPILER_LAUNCHER", signer)
+
+    def test_record_writes_both_sibling_heads_only_for_clean_release_sources(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "release.lock.json"
+            path.write_bytes(release_lock.LOCK.read_bytes())
+            args = ["--lock", str(path), "--record"]
+            original = path.read_bytes()
+            with patch("check_launch.checkout", side_effect=["1" * 40, "2" * 40]), \
+                    patch("check_launch.git", side_effect=["", " M test.cpp"]), \
+                    self.assertRaisesRegex(SystemExit, "kiki-gadget"):
+                release_lock.main(args)
+            self.assertEqual(path.read_bytes(), original)
+            with patch("check_launch.checkout", side_effect=["1" * 40, "2" * 40]), \
+                    patch("check_launch.git", return_value=""), contextlib.redirect_stdout(io.StringIO()):
+                release_lock.main(args)
+            self.assertEqual(release_lock.load(path), {**json.loads(original), "repositories": {
+                "kiki-vpx-plugin": "1" * 40, "kiki-gadget": "2" * 40}})
 
     def test_rejections(self):
         text = (HOME / "release.lock.json").read_text(encoding="utf-8")

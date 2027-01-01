@@ -28,6 +28,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,9 +37,10 @@ from zipfile import ZipFile
 
 import authenticode
 from candidate import check_candidate, digest, host_abi, package_name
-from desktop import APP, check_build
+from desktop import APP, APP_NOTICE, check_build
 import release_lock
 import lite_assets
+import component_assets
 import runtime_revision
 from sources import SOURCE, repositories
 from urllib.request import urlopen
@@ -46,6 +48,7 @@ from urllib.request import urlopen
 REPO = "Kiki-pinball/kiki"
 HOME = Path(__file__).resolve().parents[1]
 FEED = "kiki-stable-feed.json"
+DEVELOPER_TAG = "developer-files"
 CHANNEL = "public"
 PUBLISHER = "KikiUpdatePublisher.exe"
 PUBLIC_KEY = "PublisherPublicKey.bcrypt"
@@ -150,6 +153,14 @@ def public_key(gadget, lock, output):
 
 
 # Feed
+
+def developer_sources(tag):
+    return f"kiki-developer-sources-{tag}.zip"
+
+
+def developer_feed(tag):
+    return f"kiki-stable-feed-{tag}.json"
+
 
 def asset_url(tag, name):
     return f"https://github.com/{REPO}/releases/download/{tag}/{name}"
@@ -316,27 +327,58 @@ def verify_assets(release, files, tag):
         raise ValueError("GitHub assets differ from the verified local release")
 
 
-def release_notes(summary, record):
+def download_notes(tag, plugin, native, components):
+    def links(files):
+        return " · ".join(f"[{label}]({asset_url(tag, name)})" for label, name in files.items())
+
+    plugins = {"Windows x64": plugin}
+    gadgets = {"Windows x64": APP}
+    gadgets.update({label: path.name for label, path in (native or {}).items()})
+    runtimes = {}
+    targets = {"windows-x64": ("Windows x64", "zip"), **lite_assets.TARGETS}
+    names = {path.name for path in components}
+    for target, (label, ext) in targets.items():
+        for kind, files in (("vpx-plugin", plugins), ("runtime", runtimes)):
+            name = f"kiki-{kind}-{tag}-{target}.{ext}"
+            if name in names:
+                files[label] = name
+
+    sections = ["### VPX plugin", links(plugins),
+                "Copy the extracted `kiki` folder into VPX's `plugins` folder. The runtime is included."]
+    if native:
+        sections.append(lite_assets.tester_note(native))
+    sections.append("<details>\n<summary>Gadget (optional)</summary>\n\n"
+                    "For guided setup and game management. Each download includes the plugin and runtime "
+                    "for offline setup.\n\n" + links(gadgets) + "\n\n</details>")
+    if runtimes:
+        sections.append("<details>\n<summary>Standalone runtime for other hosts</summary>\n\n"
+                        + links(runtimes) + "\n\n</details>")
+    return "\n\n".join(sections)
+
+
+def release_notes(summary, record, native=None, components=()):
     product = f"VPX plugin {record['plugin_version']}, SPIKE runtime ABI {record['abi']}."
-    if record["kind"] == "combined":
-        check_build(record)
-        tag = tag_for(record["gadget_version"])
-        plugin = package_name(record)
-        product = (f"Gadget {record['gadget_version']} (build {record['gadget_build']}), "
-                   f"{product}\n\nWindows x64 downloads\n\n"
-                   f"- **[Gadget for Windows]({asset_url(tag, APP)})** - Run the EXE directly for Guided Setup.\n"
-                   f"- [VPX plugin and runtime]({asset_url(tag, plugin)}) - For manual setup in Gadget, save "
-                   f"[{FEED}]({asset_url(tag, FEED)}) beside the ZIP and choose Install plugin from ZIP.")
-    else:
-        product += (" Install the complete kiki folder from the Windows plugin ZIP. "
-                    "Use your own prepared game files. See docs/GETTING_STARTED.md in the ZIP.")
     built = ""
     if "runtime_run" in record:
         built = ("The runtime was built and tested in this release run. " if record["runtime_run"] == record["run"]
                  else f"The runtime was built and tested in release run {record['runtime_run']} from the same "
                       f"runtime inputs (commit {record['runtime_revision']}) and reused unchanged. ")
-    return (f"{summary}\n\n{product}\n\n{source_notes(record)}\n\n{built}"
-            f"Includes FFmpeg {record['ffmpeg']['version']} under LGPL-2.1-or-later. "
+    sources = (f"{source_notes(record)}\n\n{built}"
+               f"Includes FFmpeg {record['ffmpeg']['version']} under LGPL-2.1-or-later.")
+    if record["kind"] == "combined":
+        check_build(record)
+        tag = tag_for(record["gadget_version"])
+        downloads = download_notes(tag, package_name(record), native, components)
+        versions = f"{product} Gadget {record['gadget_version']} (build {record['gadget_build']})."
+        notice = f"https://github.com/Kiki-pinball/kiki-gadget/blob/{record['gadget']}/THIRD_PARTY_COMPONENTS.md"
+        return (f"{downloads}\n\n### What's new\n\n{summary}\n\n"
+                f"<details>\n<summary>Source, licenses and updates</summary>\n\n{versions}\n\n{sources}\n\n"
+                f"- [Dependency sources, relinking materials and rebuild instructions]({asset_url(DEVELOPER_TAG, developer_sources(tag))})\n"
+                f"- [Third-party notices]({notice})\n"
+                f"- [Automatic update feed]({asset_url(DEVELOPER_TAG, developer_feed(tag))})\n\n</details>")
+    product += (" Install the complete kiki folder from the Windows plugin ZIP. "
+                "Use your own prepared game files. See docs/GETTING_STARTED.md in the ZIP.")
+    return (f"{summary}\n\n{product}\n\n{sources} "
             f"Download {SOURCE} for dependency sources, relinking materials and rebuild instructions.")
 
 
@@ -433,6 +475,43 @@ def prepare_draft(tag, notes, releases):
     return wait_for(lambda: release_for(tag, published_releases()), f"No draft for {tag} after creating it")
 
 
+def publish_developer_files(tag, home, source, feed):
+    """Keep versioned rebuild kits and signed feeds on one non-latest release."""
+    def find():
+        return next((r for r in published_releases() if r["tag_name"] == DEVELOPER_TAG), None)
+
+    release = find()
+    if release is None:
+        gh("release", "create", DEVELOPER_TAG, "--repo", REPO, "--target", home, "--draft",
+           "--title", "Developer files", "--notes", "Versioned sources, relinking kits and signed update feeds.")
+        release = wait_for(find, "Developer files draft did not appear")
+    number = release["id"]
+    with tempfile.TemporaryDirectory(dir=feed.parent) as work:
+        kit = Path(work) / developer_sources(tag)
+        signed = Path(work) / developer_feed(tag)
+        try:
+            kit.hardlink_to(source)
+        except OSError:  # Candidate and runner temp may be on different volumes.
+            shutil.copyfile(source, kit)
+        shutil.copyfile(feed, signed)
+        expected = {p.name: "sha256:" + digest(p) for p in (kit, signed)}
+        upload(DEVELOPER_TAG, kit, signed)
+
+    def uploaded(*, public=False):
+        current = api(f"releases/{number}")
+        if current["tag_name"] != DEVELOPER_TAG:
+            raise ValueError("Developer files release changed tags")
+        if public and current["draft"]:
+            return None
+        assets = {a["name"]: a.get("digest") for a in current["assets"]}
+        return current if expected.items() <= assets.items() else None
+
+    current = wait_for(uploaded, f"Missing or mismatched developer files for {tag}")
+    if current["draft"]:
+        update_release(number, DEVELOPER_TAG, "-F", "draft=false", "-f", "make_latest=false")
+        wait_for(lambda: uploaded(public=True), "Developer files release is still a draft")
+
+
 def remove_stale_assets(draft, names):
     for asset in draft["assets"]:
         if asset["name"] not in names:
@@ -506,8 +585,13 @@ def prepare(args):
         verify_public_sources(record)
     accepted = accepted_hashes(args.tag, releases)
     native = lite_assets.downloads()
-    files = [*files, *native.values()]
-    notes = release_notes(inputs["summary"], record) + lite_assets.notes(REPO, args.tag, native)
+    components = component_assets.packages(args.candidate / package_name(record), native,
+                                           args.work, args.tag, record)
+    # The notice ships inside the dependency archive.
+    files = [path for path in files if path.name not in (APP_NOTICE, SOURCE)]
+    files.extend(native.values())
+    files.extend(components)
+    notes = release_notes(inputs["summary"], record, native, components)
     draft = prepare_draft(args.tag, notes, releases)
     remove_stale_assets(draft, {p.name for p in files} | {FEED})
     upload(args.tag, *files)
@@ -552,6 +636,7 @@ def finish(args):
     feed = Path(state["feed"])
     record, inputs = state["record"], state["inputs"]
     check_feed(feed, tag, record, files, inputs["summary"], inputs["minimum_gadget_version"], state["accepted"])
+    # Compatibility for installed Gadgets using releases/latest/download.
     upload(tag, feed)
     number, assets = state["release_id"], [*files, feed]
 
@@ -565,6 +650,8 @@ def finish(args):
     # become public, and the tag and main may have moved since the build.
     if not repository_is_private():
         verify_public_sources(record)
+    check_remote_tag(tag, state["home"])
+    publish_developer_files(tag, state["home"], Path(state["candidate"]) / SOURCE, feed)
     check_remote_tag(tag, state["home"])
     # Sent once. From here on the release is public and a failure must not be answered by a rerun.
     published = update_release(number, tag, "-f", f"name={tag}", "-F", "draft=false", "-f", "make_latest=true")

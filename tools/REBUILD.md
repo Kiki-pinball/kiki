@@ -1,6 +1,7 @@
 # Rebuilding Kiki on Windows x64
 
-Extract `Kiki-Dependencies.zip` into a short, empty directory. From there,
+Extract the `kiki-developer-sources-<tag>.zip` linked in the release notes
+into a short, empty directory. From there,
 use MSYS2 UCRT64 with the packages listed in the project README. The release
 notes link each project at the exact commit recorded in `versions.json`.
 The following commands fetch those revisions without changing any pins.

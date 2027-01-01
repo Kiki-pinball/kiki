@@ -325,13 +325,58 @@ jobs:
 
   # OIDC applies to the entire job. Never check out or execute build-supplied
   # code here. No contents permission, feed key, build caches or publisher.
-  sign_windows:
+  sign_libraries:
     needs: [gate, candidate, signer]
     permissions:
       id-token: write
     uses: ./.github/workflows/windows-sign.yml
     with:
+      part: libraries
       images: ${{ needs.candidate.outputs.images }}
+
+  bundle:
+    needs: [gate, candidate, sign_libraries]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      images: ${{ steps.embed.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.gate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-unsigned
+          path: unsigned
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-libraries
+          path: libraries
+      - name: Embed the package with signed libraries before signing Gadget
+        id: embed
+        env:
+          RELEASE_COMMIT: ${{ needs.gate.outputs.commit }}
+          UNSIGNED_SHA256: ${{ needs.candidate.outputs.unsigned }}
+          SIGNED_SHA256: ${{ needs.sign_libraries.outputs.signed }}
+        run: python -B tools/candidate.py --bundle
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bundled-images
+          path: bundled/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  sign_windows:
+    needs: [gate, bundle]
+    permissions:
+      id-token: write
+    uses: ./.github/workflows/windows-sign.yml
+    with:
+      part: gadget
+      images: ${{ needs.bundle.outputs.images }}
 
   finalize:
     needs: [gate, candidate, sign_windows]

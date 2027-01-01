@@ -48,15 +48,25 @@ def downloads():
     return files
 
 
+def platforms(files):
+    return " and ".join(dict.fromkeys(label.split()[0] for label in files))
+
+
+def tester_note(files):
+    if not files:
+        return ""
+    text = f"We're looking for {platforms(files)} testers."
+    if any(label.startswith("macOS") for label in files):
+        text += " macOS may block these builds because Apple has not notarized them."
+    return text
+
+
 def notes(repo, tag, files):
     if not files:
         return ""
-    lines = ["", "", "### Experimental Gadget downloads", "",
+    lines = ["", "", f"### Gadget for {platforms(files)}", "",
              "Each kit includes Gadget, its matching VPX plugin and runtime, and setup instructions.", ""]
     for label, path in files.items():
         lines.append(f"- [{label}](https://github.com/{repo}/releases/download/{tag}/{path.name})")
-    if any(label.startswith("macOS") for label in files):
-        lines += ["", "**macOS (experimental)** — Apple has not notarized these builds. "
-                  "macOS may warn you or block Gadget or the VPX plugin. "
-                  "Download only from the official Kiki GitHub release."]
+    lines += ["", tester_note(files)]
     return "\n".join(lines)

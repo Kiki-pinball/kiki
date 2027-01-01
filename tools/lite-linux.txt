@@ -1,17 +1,18 @@
-Kiki Gadget for Linux x64 (experimental)
+Kiki Gadget for Linux x64
 
 Use a desktop session on an x86-64 system. Built on Ubuntu 24.04.
 
 Keep this folder together. The kiki folder contains the VPX plugin and the
 matching runtime. Use this pair with the copy of Gadget in this download.
-Games, keys and tables are separate.
+Games, keys and tables are separate. To use Run ROM offline without VPX,
+open the game library and add a prepared game. For VPX tables, follow the
+setup steps below.
 
 1. Extract the entire archive to a writable folder. Close VPX first.
 2. Open a terminal in the extracted folder and run ./kiki-gadget-lite.
 3. In Setup, choose a new installation or select an existing VPX 10.9 BGFX
    installation. Select VPinballX_BGFX.
-4. If prompted for Kiki support, select the extracted kiki folder containing
-   SHA256SUMS. Check for "Kiki support detected".
+4. Install the included Kiki support when prompted.
 5. Choose your Tables folder and import a supported SPIKE 2 game you own.
    Try Run ROM, then close it. Separately try a correctly configured VPX
    table for that game. Check controls, audio, display and clean exit.

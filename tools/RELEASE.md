@@ -1,4 +1,4 @@
-# Windows release procedure
+# Public release procedure
 
 A public release includes Authenticode-signed Windows copies of the VPX plugin,
 SPIKE 2 runtime and Gadget, plus a separately signed update feed.
@@ -165,11 +165,12 @@ and would strand existing clients.
 1. In `kiki-gadget`, set `VERSION` and the `gadget` section of
    `release-notes/latest.json` for the new version. The `gadget.version` field must
    equal `VERSION`; the `gadget.plain` lines, joined by spaces, become the signed
-   feed summary and the first paragraph of the release notes (at most 2000 bytes).
-2. In `kiki`, update `release.lock.json`: the reviewed `kiki-vpx-plugin` and
-   `kiki-gadget` commits, and `minimum_gadget_version`, the oldest installed
-   Gadget that may apply this release's plugin and runtime package. It may not be
-   newer than `VERSION`. Merge to `main`.
+   feed summary and the What's new section of the release notes (at most 2000 bytes).
+2. With the reviewed plugin and Gadget commits checked out and pushed, run
+   `python -B tools/release_lock.py --record` in `kiki`. This records the two
+   sibling HEADs in `release.lock.json`. Review the diff and keep
+   `minimum_gadget_version` at the oldest Gadget that can install the package.
+   It may not be newer than `VERSION`. Merge the snapshot to `main`.
 3. Check the commit you are about to tag, and the release workflow on `main`: the
    run uses `main`'s `.github/workflows/release.yml` as it is when the tag is pushed,
    and the tagged commit supplies the build and publication tools, including
@@ -317,8 +318,9 @@ foreach ($name in $assets) {
 Map only the verified folder read-only. Keep GitHub credentials on the host.
 Copy the files into a writable guest folder. Run Gadget alone first and check
 **Open Library** with no runtime. Select a compatible VPX 10.9 installation.
-In **Installations**, choose **Install plugin from ZIP** with the signed feed
-beside the ZIP. Check that a mismatched ZIP fails before any installation,
+Test Run ROM and an included plugin install with networking disabled.
+In **Installations**, choose **Install plugin from ZIP** with only the ZIP.
+Check that a mismatched runtime fails before any installation,
 then install the matching pair and verify Ready. A private repository cannot exercise anonymous GitHub downloads.
 Repeat Guided Setup with just the EXE and test both updaters after publication.
 
@@ -392,17 +394,14 @@ no cache and uses no artifact, so nothing from the candidate build reaches it. I
 a predecessor, and rejects a feed under another key), deletes the keys, and uploads
 `KikiUpdatePublisher.exe` with its digest as a job output.
 
-**sign_windows** (Windows, environment `release`, only `id-token: write`) waits for
-the gate, candidate and feed signer. It has no checkout, project scripts, caches,
-feed key or repository write token. It validates the exact unsigned inventory
-before Azure login. The pinned signing action uses SHA-256 with an RFC 3161
-timestamp on the three explicit paths. The job requires trusted embedded
-signatures and timestamps before uploading `windows-signed` and passing the
-three signed SHA-256 values separately. Missing configuration, a partial result
-or an invalid signature stops the release. There is no unsigned fallback.
+**sign_libraries** signs the checked runtime and plugin DLLs. **bundle**
+uses a read-only checkout without signing credentials to put the resulting
+plugin ZIP into the tested Gadget executable. **sign_windows** signs Gadget
+and verifies the three timestamped images. Both signing jobs use the isolated
+Windows signing workflow with no checkout or project scripts.
 
 **finalize** (Windows, `contents: read`) verifies both handoffs before packaging.
-It checks the signed images against the original bytes, allowing only changes
+It reconstructs the embedded ZIP from the signed DLLs and compares the signed\nimages against the expected bytes, allowing only changes
 to the PE checksum and certificate directory plus alignment and a terminal
 certificate. It rechecks Windows trust. The SDK, build tree, cached outputs,
 ANGLE files and relink manifests stay unchanged. It updates the runtime digest
@@ -443,9 +442,13 @@ key. Then, in separate steps:
    verifies the feed with the same signer and the public key from the Gadget source,
    and checks its contents. The key file is deleted when the step ends and again by an
    `always()` step.
-3. **finish** (GitHub token, no key): uploads the feed, verifies every draft asset
-   against the candidate, checks the tag and `main` on GitHub again, then publishes
-   the draft by its release ID and marks it latest, and verifies `releases/latest`.
+3. **finish** uploads the compatibility feed and verifies the player draft.
+   It uploads the versioned source archive and the same signed feed to
+   [Developer files](https://github.com/Kiki-pinball/kiki/releases/tag/developer-files).
+   The first run creates that release at the built commit with `make_latest=false`.
+   Later runs add files to it, so leave release immutability off for this workflow.
+   Once both files are available, the job rechecks the player tag and `main`,
+   publishes the player draft by ID and verifies `releases/latest`.
 
 Where the inputs come from:
 
@@ -466,8 +469,8 @@ Where the inputs come from:
   artifacts expire after one day. If they expire, rerun the whole workflow
   after checking the tag and release state. A new timestamp changes signed
   hashes. Never mix files between runs. A retry reuses the draft and replaces
-  its assets. A release never becomes
-  latest without its verified feed.
+  its assets and the two developer files for that unpublished version.
+  Earlier versions remain available.
 - A published release for a tag is final. A rerun, or a moved tag, is refused. Fix
   forward with a new version and tag.
 - If the tag itself was wrong, delete the draft and the tag (owner only), correct
@@ -502,21 +505,41 @@ through alpha6 expect two older ZIPs and cannot update to this format. Leave pub
 pin the new Gadget revision in `release.lock.json` and verify the tag matches
 the new Gadget version.
 
-- `kiki-gadget.exe` is Gadget for Windows. Run it directly. This same file is the update payload.
+The release notes lead with the VPX plugin for each available platform.
+Gadget and standalone runtimes appear in separate collapsed sections.
+
 - `kiki-vpx-plugin-<tag>-windows-x64.zip` contains the matched plugin and runtime.
-- `kiki-stable-feed.json` signs the Gadget and plugin download information.
-- `THIRD_PARTY_COMPONENTS-kiki-gadget.md` and `Kiki-Dependencies.zip` provide
-  notices, sources and relinking materials.
+- `kiki-gadget.exe` is Gadget for Windows. Run it directly. It includes the matching plugin ZIP and is the update payload.
+- `kiki-stable-feed.json` remains on the player release for installed Gadgets.
+  Keep publishing this copy until the compatibility period ends.
+
+The collapsed source section links to two versioned assets under `developer-files`.
+`kiki-developer-sources-<tag>.zip` is the candidate's `Kiki-Dependencies.zip`,
+including Gadget notices, dependency sources and relinking materials.
+`kiki-stable-feed-<tag>.json` is the signed feed for that exact release.
+Gadget uses the selected public release version to find it and falls back to the
+original feed for earlier releases. Custom feed settings are independent.
 
 Here `<tag>` includes the leading `v`. Website links can use
 `releases/latest/download/<filename>` for Gadget. Its updater checks the EXE against the GitHub asset digest and uses the signed feed for runtime updates.
 
+### Separate plugin and runtime archives
+
+The publisher uses the signed Windows package and the verified native kits.
+It publishes `kiki-runtime-<tag>-<target>.<ext>` for each enabled target and
+`kiki-vpx-plugin-<tag>-<target>.<ext>` for each enabled native kit alongside
+the existing Windows ZIP. Use `.tar.gz` on Linux and `.zip` on Windows and macOS.
+The runtime archive contains the host library in `kiki/`, bundled
+graphics libraries, notices and revision information. The plugin archive keeps
+the complete `kiki/` folder including its runtime and checksums. No extra
+build jobs or changes to the Windows update feed are needed.
+
 ### Optional Linux and macOS downloads
 
-Each repository variable enables one additional build job and download.
+Each repository variable enables a build job and three downloads for its target.
 Leave it unset until the locked Gadget sources include the platform code,
 a compatible SDK and runtime are available, and a clean installation has
-passed on that architecture. All three are currently off by default.
+passed on that architecture.
 
 | Variable set to `true` | Asset |
 | --- | --- |
@@ -540,11 +563,11 @@ Windows and enabled Linux and macOS downloads together. A failed enabled job blo
 Both workflows use `tools/build_lite_kit.sh`. Each job
 reads both host pins from the selected home commit, builds against one SDK,
 tests the archived app and checks the extracted plugin folder with Gadget.
-Each manual download contains Gadget, the matching plugin and runtime,
+Each Lite kit contains Gadget, the matching plugin and runtime,
 notices, build revisions and setup instructions. The publisher checks the
 exact archive digest before attaching it. Windows updates remain separate.
 
-The Mac builds are experimental, ad hoc signed and unnotarized. Keep this
+The Mac builds are ad hoc signed and unnotarized. Keep this
 warning near the Mac links and in the archive. Test the downloaded kit on
 each platform, including a clean VPX setup, Run ROM, a configured table,
 saved settings after restart and an existing installation. Review source

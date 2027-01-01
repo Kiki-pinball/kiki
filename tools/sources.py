@@ -11,7 +11,7 @@ import tempfile
 import tarfile
 from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
-from desktop import file_hash
+from desktop import APP_NOTICE, file_hash
 import public_inventory
 import sdk_check
 from stage_sdk import media_pin
@@ -177,6 +177,8 @@ def check_sources(archive, record):
         raise ValueError("Duplicate source archive member")
     required = {"REBUILD.md", "relink/WINDOWS_RELINK.md", "build_ffmpeg.sh", *DYNARMIC_RECIPES,
                 "upstream/dynarmic.tar"}
+    if record["kind"] == "combined" and APP_NOTICE in names:  # Older candidates carried it separately.
+        required.add(APP_NOTICE)
     modules = record["dynarmic"]["submodules"]
     for path, revision in modules.items():
         if not re.fullmatch(r"externals/[\w-]+", path) or not re.fullmatch("[0-9a-f]{40}", revision):
@@ -364,6 +366,8 @@ def collect_sources(out, record, home, plugin, plugin_build, gadget=None, *, run
             z.write(tar, name + ".tar")
             tar.unlink()
 
+        if record["kind"] == "combined":
+            z.write(out / APP_NOTICE, APP_NOTICE)
         write_sdk(z, vpx_sdk, vpx)
         for component, target in TARGETS.items():
             kit = scratch / component

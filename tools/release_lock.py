@@ -4,7 +4,8 @@ The lock in this checkout names the plugin and Gadget commits released with it,
 and the oldest installed Gadget version that may apply the release's machine
 package (minimum_gadget_version in the signed feed). The engine revision is
 this checkout's own commit and is never written here.
-Without arguments the lock is only validated. With --github-env the workflow
+Without arguments the lock is only validated. With --record, snapshot the two sibling HEADs for a release.
+With --github-env the workflow
 variables read by the host checkout steps are appended to that file.
 """
 from pathlib import Path
@@ -12,6 +13,7 @@ import argparse
 import json
 import re
 import sys
+import subprocess
 
 HOME = Path(__file__).resolve().parents[1]
 LOCK = HOME/"release.lock.json"
@@ -85,14 +87,30 @@ def variables(lock):
     return {VARIABLES[name]: value for name, value in lock["repositories"].items()}
 
 
+def record_hosts(lock, home):
+    from check_launch import checkout, git
+
+    revisions = {}
+    for name in VARIABLES:
+        repo = home.parent / name
+        revisions[name] = checkout(repo, name)
+        check(not git(repo, "status", "--porcelain"), f"Commit {name} edits before recording a release")
+    return {**lock, "repositories": revisions}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lock", type=Path, default=LOCK)
-    parser.add_argument("--github-env", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--github-env", type=Path)
+    mode.add_argument("--record", action="store_true", help="Record clean sibling commits in the release lock")
     args = parser.parse_args(argv)
     try:
         lock = load(args.lock)
-    except (OSError, ValueError) as error:
+        if args.record:
+            lock = record_hosts(lock, HOME)
+            args.lock.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8", newline="\n")
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit("Rejected release lock: " + str(error))
     if args.github_env:
         with args.github_env.open("a", encoding="utf-8", newline="\n") as target:

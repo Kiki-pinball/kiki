@@ -5,6 +5,9 @@ on:
       rehearsal:
         type: boolean
         default: false
+      part:
+        type: string
+        default: all
       images:
         required: true
         type: string
@@ -57,9 +60,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ !inputs.rehearsal }}
         with:
-          name: windows-to-sign
+          name: ${{ inputs.part == 'gadget' && 'bundled-images' || 'windows-to-sign' }}
           path: images
-      - name: Validate the signing configuration and unsigned inventory
+      - name: Validate the signing configuration and image inventory
+        id: inventory
         shell: pwsh
         env:
           CLIENT: ${{ vars.AZURE_CLIENT_ID }}
@@ -69,6 +73,7 @@ jobs:
           PROFILE: ${{ vars.AZURE_SIGNING_PROFILE_NAME }}
           ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           EXPECTED: ${{ inputs.images }}
+          PART: ${{ inputs.part }}
         run: |
           $ErrorActionPreference = 'Stop'
           foreach ($id in $env:CLIENT,$env:TENANT,$env:SUBSCRIPTION) {
@@ -82,30 +87,37 @@ jobs:
           $files = @(Get-ChildItem -LiteralPath images -Force)
           $names = @('kiki-gadget.exe','kiki-plugin.dll','kiki_runtime.dll')
           if ($files.Count -ne $names.Count -or $expected.Count -ne $names.Count) { throw 'Unexpected signing inventory' }
+          $toSign = switch ($env:PART) {
+            'libraries' { 'kiki-plugin.dll'; 'kiki_runtime.dll' }
+            'gadget' { 'kiki-gadget.exe' }
+            'all' { $names }
+            default { throw 'Unknown signing step' }
+          }
           foreach ($file in $files) {
+            $status = if ($env:PART -eq 'gadget' -and $file.Extension -eq '.dll') { 'Valid' } else { 'NotSigned' }
             if ($file.PSIsContainer -or $file.LinkType -or $file.Name -cnotin $names -or
                 $file.Length -le 0 -or $file.Length -gt 256MB -or
                 (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected[$file.Name] -or
-                (Get-AuthenticodeSignature -LiteralPath $file.FullName).Status -ne 'NotSigned') {
+                (Get-AuthenticodeSignature -LiteralPath $file.FullName).Status -ne $status) {
               throw 'Refusing unexpected, changed or previously signed input'
             }
           }
+          "paths<<END_IMAGES" >> $env:GITHUB_OUTPUT
+          foreach ($name in $toSign) { (Resolve-Path -LiteralPath "images/$name").Path >> $env:GITHUB_OUTPUT }
+          "END_IMAGES" >> $env:GITHUB_OUTPUT
       - name: Azure login with GitHub OIDC
         uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Sign the three release copies
+      - name: Sign the selected release images
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT_NAME }}
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE_NAME }}
-          files: |-
-            ${{ github.workspace }}\images\kiki-gadget.exe
-            ${{ github.workspace }}\images\kiki-plugin.dll
-            ${{ github.workspace }}\images\kiki_runtime.dll
+          files: ${{ steps.inventory.outputs.paths }}
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -118,7 +130,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $hashes = @{}
-          foreach ($name in 'kiki-gadget.exe','kiki-plugin.dll','kiki_runtime.dll') {
+          $names = @('kiki-plugin.dll','kiki_runtime.dll')
+          if ('${{ inputs.part }}' -ne 'libraries') { $names += 'kiki-gadget.exe' }
+          foreach ($name in $names) {
             $file = Join-Path images $name
             $signature = Get-AuthenticodeSignature -LiteralPath $file
             if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
@@ -156,8 +170,10 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !inputs.rehearsal }}
         with:
-          name: windows-signed
-          path: images/
+          name: ${{ inputs.part == 'libraries' && 'signed-libraries' || 'windows-signed' }}
+          path: |
+            images/
+            ${{ inputs.part == 'libraries' && '!images/kiki-gadget.exe' || '' }}
           if-no-files-found: error
           overwrite: true
           retention-days: 1
