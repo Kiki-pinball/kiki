@@ -7,7 +7,7 @@
 
 int main(int argc, char **argv)
 {
-    CHECK(argc == 2);
+    CHECK(argc == 3);
     kiki_host_options options = INIT(kiki_host_options);
     kiki_host_status status = INIT(kiki_host_status);
     kiki_host_profile profile = INIT(kiki_host_profile);
@@ -17,6 +17,8 @@ int main(int argc, char **argv)
     CHECK(!(profile.capabilities & KIKI_HOST_CAP_MOTION));
     options.profile_id = profile.profile_id;
     options.game_path = argv[1];
+    /* The deliberately failed start must not create a real player's save. */
+    options.state_path = argv[2];
     options.system_id = "unlinked";
     CHECK(kiki_host_open(&options, &session) == KIKI_HOST_NOT_FOUND && !session);
     options.system_id = NULL;
@@ -52,6 +54,7 @@ int main(int argc, char **argv)
     CHECK(status.state == KIKI_HOST_STOPPED && status.error && !strcmp(original, status.error));
     CHECK(kiki_host_destroy(session) == KIKI_HOST_OK);
     session = NULL;
+    options.state_path = NULL;
     CHECK(kiki_host_open(&options, &session) == KIKI_HOST_OK && session);
     CHECK(kiki_host_stop(session) == KIKI_HOST_OK);
     CHECK(kiki_host_destroy(session) == KIKI_HOST_OK);

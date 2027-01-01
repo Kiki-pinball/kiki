@@ -9,6 +9,17 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shlobj.h>
+#include <memory>
+#endif
 
 namespace kiki::saves {
 namespace fs = std::filesystem;
@@ -17,7 +28,15 @@ namespace fs = std::filesystem;
 inline fs::path root() {
 #ifdef _WIN32
     const auto *home = _wgetenv(L"LOCALAPPDATA");
-    if (home && fs::path(home).is_absolute()) return fs::path(home) / "Kiki" / "Saves";
+    fs::path local = home ? home : L"";
+    if (!local.is_absolute()) {
+        // A login shell can drop LOCALAPPDATA even for a signed-in user.
+        PWSTR raw = nullptr;
+        const auto result = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw);
+        const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> folder(raw, CoTaskMemFree);
+        if (SUCCEEDED(result) && folder) local = folder.get();
+    }
+    if (local.is_absolute()) return local / "Kiki" / "Saves";
 #else
 #ifndef __APPLE__
     const auto *state = std::getenv("XDG_STATE_HOME");
