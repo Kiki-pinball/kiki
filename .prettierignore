@@ -1,0 +1,5 @@
+# Prettier infers HTML for native include files.
+*.inc
+build/
+third_party/
+*.lock.json
