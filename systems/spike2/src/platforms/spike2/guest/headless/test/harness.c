@@ -138,12 +138,15 @@ static void playback(int memory, int fail)
 	gst_object_unref(bus);
 	check(gst_element_set_state(play.pipeline, 2));
 	check(gst_element_set_state(play.pipeline, 3));
-	int format = 3;
-	int64_t duration;
-	check(gst_element_query_duration(sink, &format, &duration) && duration == 3 * frame_ns);
-	check(!gst_element_seek(play.pipeline, -1., 3, 0, 2, 0, 0, -1));
-	check(gst_element_set_state(play.pipeline, 3));
-	if (!fail) check(gst_element_set_state(play.pipeline, 4));
+	/* A failed preroll may have posted its error by the time we get here. */
+	if (!fail) {
+		int format = 3;
+		int64_t duration;
+		check(gst_element_query_duration(sink, &format, &duration) && duration == 3 * frame_ns);
+		check(!gst_element_seek(play.pipeline, -1., 3, 0, 2, 0, 0, -1));
+		check(gst_element_set_state(play.pipeline, 3));
+		check(gst_element_set_state(play.pipeline, 4));
+	}
 	check(g_idle_add(idle, &play));
 	g_main_loop_run(play.loop);
 	g_main_loop_unref(play.loop);
@@ -218,7 +221,12 @@ int main(void)
 		cancel_pending_messages();
 	}
 	struct media_object *pipeline = gst_pipeline_new(NULL);
-	check(pipeline && !gst_element_set_state(pipeline, 4));
+	struct media_object *other = gst_pipeline_new(NULL);
+	check(pipeline && other);
+	check(direct_find(pipeline)->cookie && direct_find(other)->cookie &&
+	      direct_find(pipeline)->cookie != direct_find(other)->cookie);
+	check(!gst_element_set_state(pipeline, 4));
+	gst_object_unref(other);
 	gst_object_unref(pipeline);
 	gst_deinit();
 	puts("PASS: SPIKE 2 direct media callbacks, seeks, frame ownership and shutdown");

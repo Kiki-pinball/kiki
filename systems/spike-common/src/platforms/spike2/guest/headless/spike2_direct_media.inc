@@ -4,6 +4,7 @@
  * presentation time, frame lifetime, pause, seek and clip changes. */
 struct direct_media {
 	struct media_object pipeline;
+	uint32_t cookie;
 	struct media_object *source, *sink;
 	struct media_caps *caps;
 	pthread_mutex_t mutex;
@@ -79,7 +80,7 @@ static void direct_callback_done(struct direct_media *p)
 static int direct_command(struct direct_media *p, unsigned op, int64_t value,
 	void *response, uint32_t response_bytes)
 {
-	kiki_media_request_t request = {(uint32_t)(uintptr_t)p, 0, value};
+	kiki_media_request_t request = {p->cookie, 0, value};
 	return exchange_video_message(op, &request, sizeof(request), response, response_bytes);
 }
 
@@ -122,7 +123,7 @@ static void direct_release(struct direct_media *p)
 static int direct_append(struct direct_media *p, const uint8_t *bytes, uint32_t count,
 	uint32_t offset)
 {
-	kiki_media_request_t request = {(uint32_t)(uintptr_t)p, 0, offset};
+	kiki_media_request_t request = {p->cookie, 0, offset};
 	kiki_media_info_t info;
 	return transfer_video_message(KIKI_MEDIA_APPEND, &request, sizeof(request),
 		bytes, count, &info, sizeof(info)) || info.status ? -1 : 0;
@@ -486,8 +487,13 @@ static void direct_destroy(struct media_object *object)
 
 struct media_object *gst_pipeline_new(const char *name)
 {
+	/* The protocol uses a nonzero 32-bit stream ID, independent of the
+	 * allocator's address width and reuse of a previous pipeline. */
+	static uint32_t next_cookie;
 	struct direct_media *p = calloc(1, sizeof(*p));
 	if (!p) return NULL;
+	do p->cookie = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED);
+	while (!p->cookie);
 	p->pipeline.type = &pipeline_type;
 	p->pipeline.refs = 1;
 	p->pipeline.name = strdup(name ? name : "pipeline");
