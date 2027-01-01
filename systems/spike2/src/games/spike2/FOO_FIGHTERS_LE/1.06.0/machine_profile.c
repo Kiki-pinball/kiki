@@ -177,7 +177,6 @@ static const machine_event_queue_profile_t foo_fighters_le_1_06_0_event_queue = 
 };
 
 static const machine_startup_profile_t foo_fighters_le_1_06_0_startup = {
-    .game_sha256 = "1967febc151f6064ef4b1f5544d7c3717d2e5d96f60626e69af935aaea5111dd",
     .initialization_entry_va = 0x299934ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x2f8198ULL,

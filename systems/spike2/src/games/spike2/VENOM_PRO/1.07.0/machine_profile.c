@@ -571,7 +571,6 @@ static const machine_event_queue_profile_t venom_pro_1_07_0_event_queue = {
  * installs trampoline 0x4e10dc. The factory bitmap allocator at
  * 0x25b2b8 reserves (36 >> 3) + 1 bytes. */
 static const machine_startup_profile_t venom_pro_1_07_0_startup = {
-    .game_sha256 = "385207ca3c162f6f144e1cfd56709714a6e594c72a2d9f071aba49d107050995",
     .initialization_entry_va = 0x2ca738ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x24c19cULL,

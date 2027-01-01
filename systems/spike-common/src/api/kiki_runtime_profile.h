@@ -95,7 +95,7 @@ kiki_runtime_platform_t kiki_runtime_profile_platform(
  * backend on the returned profile's platform. */
 const machine_profile_t *kiki_runtime_profile_lookup(const char *game_path);
 
-/* Select a likely SPIKE 2 cabinet from a set's name or lightweight
+/* Select a SPIKE 2 cabinet from a stored choice, an installation ID or
  * executable hints. The exact lookup below stays literal for existing APIs. */
 const machine_profile_t *kiki_spike2_rom_profile(const char *path, const char *hint);
 

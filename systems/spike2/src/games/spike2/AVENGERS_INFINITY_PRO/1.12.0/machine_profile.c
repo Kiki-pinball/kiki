@@ -493,7 +493,6 @@ static const machine_event_queue_profile_t avengers_infinity_pro_1_12_0_event_qu
  * completion check at 0x3fee5c reads flags +0x80 and state +0x160.
  * 0x3f103c allocates (42 >> 3) + 1 bytes. 0x2ae540 sets flag 2. */
 static const machine_startup_profile_t avengers_infinity_pro_1_12_0_startup = {
-    .game_sha256 = "bda53df64f095640222dc39623c82f6aeaea4f4da7e98849deb1ff793c878a17",
     .initialization_entry_va = 0x29a52cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x3fe9a4ULL,

@@ -1098,7 +1098,6 @@ static const machine_event_queue_profile_t foo_fighters_le_1_05_0_event_queue = 
  * The boot byte is written at 0x2fe7f4. The factory bitmap allocated at
  * 0x271754 covers 37 flags and the frequency check sets bit 2. */
 static const machine_startup_profile_t foo_fighters_le_1_05_0_startup = {
-    .game_sha256 = "2606095e36dc8459c1d2464b5b0194e35684e6c47c18b2240cf9f338e2d8bf27",
     .initialization_entry_va = 0x2fe710ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x1b59ccULL,

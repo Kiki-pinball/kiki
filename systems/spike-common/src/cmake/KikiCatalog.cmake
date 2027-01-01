@@ -33,6 +33,7 @@ function(kiki_add_catalog target output)
   set(profile_entries "")
   set(profile_ids "")
   set(profile_pairs "")
+  set(spike2_directories "")
   set(profile_indices "")
   foreach(config IN LISTS profile_configs)
     if(NOT config MATCHES "^([a-z0-9_]+)/([A-Za-z0-9_]+)/([0-9]+([.][0-9]+)*)/profile[.]conf$")
@@ -42,6 +43,24 @@ function(kiki_add_catalog target output)
     set(profile_root "${root_${platform}}/games")
     set(id "${CMAKE_MATCH_2}/${CMAKE_MATCH_3}")
     set(dir "${platform}/${id}")
+    # Offline hosts need the same directory and save ID as the runtime.
+    # A versionless image uses the latest profile of its own cabinet.
+    if(platform STREQUAL "spike2")
+      string(TOLOWER "${CMAKE_MATCH_2}" game)
+      set(version "${CMAKE_MATCH_3}")
+      file(STRINGS "${profile_root}/${config}" directory REGEX "^game_dir_name=")
+      if(NOT directory MATCHES "^game_dir_name=([a-zA-Z0-9_]+)$")
+        message(FATAL_ERROR "Invalid game_dir_name in ${config}")
+      endif()
+      set(directory "${CMAKE_MATCH_1}")
+      if(NOT directory IN_LIST spike2_directories)
+        list(APPEND spike2_directories "${directory}")
+      elseif(NOT version VERSION_GREATER latest_${directory})
+        set(version "${latest_${directory}}")
+      endif()
+      set(latest_${directory} "${version}")
+      set(game_${directory} "${game}")
+    endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${profile_root}/${config}")
     file(STRINGS "${profile_root}/${config}" fields REGEX "^(platform|guest_abi|profile_id|abi9_index)=")
     set(profile_id "${id}")
@@ -99,7 +118,12 @@ function(kiki_add_catalog target output)
   # System/profile pairs in the same order, for hosts that cannot load the runtime.
   file(GENERATE OUTPUT "${output}/kiki_profile_pairs.inc"
     CONTENT "${profile_pairs}")
-
+  set(machines "")
+  foreach(directory IN LISTS spike2_directories)
+    string(APPEND machines
+      "    {\"${directory}\", \"${game_${directory}}\", \"${latest_${directory}}\"},\n")
+  endforeach()
+  file(GENERATE OUTPUT "${output}/kiki_spike2_machines.inc" CONTENT "${machines}")
 
   add_library(${target} STATIC
     api/kiki_runtime_platform.c

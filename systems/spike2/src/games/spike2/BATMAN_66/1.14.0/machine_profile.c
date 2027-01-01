@@ -458,7 +458,6 @@ static const machine_event_queue_profile_t batman_66_1_14_0_event_queue = {
  * Root entry/epilogue/continuation must be correlated; see STARTUP_READINESS.md.
  * The frequency bitmap has 99 flags, allocated as (99 >> 3) + 1 = 13 bytes. */
 static const machine_startup_profile_t batman_66_1_14_0_startup = {
-    .game_sha256 = "8b333e745ed329d426ca0809ac1c0785a736d2fb5b93a775e911208fdf453558",
     .initialization_entry_va = 0x31311cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x291dd8ULL,

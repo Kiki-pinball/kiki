@@ -677,7 +677,6 @@ static const machine_lamp_t dungeons_and_dragons_pro_1_11_0_lamps[] = {
  * 0x51c6d8 installs 0x51c5b0. Node producer 0x4de5bc and getter
  * 0x4de60c agree on state +0x160. Flag count 36 at 0x600b18. */
 static const machine_startup_profile_t dungeons_and_dragons_pro_1_11_0_startup = {
-    .game_sha256 = "5818d6d206fe11bf9716240782bed60ba4915697645001bd17faba7f9b670bcf",
     .initialization_entry_va = 0x449314ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x4de154ULL,

@@ -768,7 +768,6 @@ static const machine_event_queue_profile_t led_zeppelin_pro_1_22_0_event_queue =
  * consults 0x319ba0 and returns through the trampoline at 0x3755d0.
  * The factory bitmap contains (77 >> 3) + 1 bytes. */
 static const machine_startup_profile_t led_zeppelin_pro_1_22_0_startup = {
-    .game_sha256 = "6d1faf69a27a37e07624ef64e9dcc96ae302109a6236b3365ee0bfb03824c6af",
     .initialization_entry_va = 0x2b6364ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x3196e8ULL,

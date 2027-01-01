@@ -1643,7 +1643,6 @@ static const machine_event_queue_profile_t sword_of_rage_pro_1_19_0_event_queue 
 /* Exact-image static startup witnesses; qualification is recorded in STARTUP_READINESS.md.
  * See STARTUP_READINESS.md. Completion requires witnessed normal return. */
 static const machine_startup_profile_t sword_of_rage_pro_1_19_0_startup = {
-    .game_sha256 = "550fb064f88e5c30190b6f07d5f6dba1e1d6b441a592c51c1e06198152290c83",
     .initialization_entry_va = 0x2322fcULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x234be8ULL,

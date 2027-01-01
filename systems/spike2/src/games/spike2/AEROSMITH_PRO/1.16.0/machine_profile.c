@@ -417,7 +417,6 @@ static const machine_start_diag_profile_t aerosmith_pro_1_16_0_start_diag = {
  * state 2 at 0x252398 and clears busy at 0x2523a8. 0x20c34c allocates
  * (102 >> 3) + 1 flag bytes. 0x15adf8 sets the frequency-check bit. */
 static const machine_startup_profile_t aerosmith_pro_1_16_0_startup = {
-    .game_sha256 = "84a08487f327c5a44ec82a52786137dc1f1e0c3004b057127b08b35dddfbf30c",
     .initialization_entry_va = 0x340dbcULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x251f30ULL,

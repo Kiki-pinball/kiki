@@ -349,7 +349,6 @@ static const machine_event_queue_profile_t star_wars_elg_1_10_0_event_queue = {
  * through the trampoline installed at 0x2eee34. 0x28a144 allocates
  * (102 >> 3) + 1 bytes. Entry 2 at 0x54344c names the factory flag. */
 static const machine_startup_profile_t star_wars_elg_1_10_0_startup = {
-    .game_sha256 = "154c865e69f28897b2f4b2da1b14e8b7461812ead328913fd721e77d204e2c33",
     .initialization_entry_va = 0xcb2b8ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0xc946cULL,

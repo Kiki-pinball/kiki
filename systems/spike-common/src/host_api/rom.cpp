@@ -1,5 +1,5 @@
 #include "api/kiki_runtime_profile.h"
-#include "include/kiki/kiki_game_formats.h"
+#include "include/kiki/kiki_rom_profiles.h"
 extern "C" {
 #include "host/host_archive.h"
 }
@@ -23,6 +23,8 @@ Hint identify(const std::string &text)
         text.find('\\') == std::string::npos && text.find(':') == std::string::npos)
         return {lower(text.substr(0, slash)), text.substr(slash + 1)};
     auto base = lower(text);
+    const auto revision = shortVersion(base);
+    if (!revision.empty()) return {{}, revision};
     auto dash = base.find('-');
     return {base.substr(0, dash), dash == std::string::npos ? "" : base.substr(dash + 1)};
 }
@@ -56,8 +58,8 @@ const machine_profile_t *nearest(const Hint &hint, bool exact)
     return best;
 }
 
-// Filename hints handle the usual case without reading a byte of the set.
-// For renamed images use a few existing display/startup landmarks. Nothing
+// Canonical installations can be selected without opening the archive.
+// For all other names use existing display/startup landmarks. Nothing
 // here is an acceptance check: modified words simply contribute no evidence.
 const machine_profile_t *fromImage(const char *path, const Hint &named, const Hint &hint)
 {
@@ -112,10 +114,12 @@ const machine_profile_t *fromImage(const char *path, const Hint &named, const Hi
             bestScore = score;
         }
     }
-    if (best) return best;
-    const auto directory = gameDirectory(read);
-    if (directory.empty()) return nullptr;
-    return nearest({directory, named.version.empty() ? hint.version : named.version}, false);
+    // Two common instruction words can coincide across unrelated titles.
+    // Prefer the cabinet named in the game over such a weak match.
+    if (bestScore >= 3) return best;
+    const auto *machine = gameMachine(read);
+    if (!machine) return best;
+    return nearest({machine->directory, named.version.empty() ? hint.version : named.version}, false);
 }
 }
 
@@ -123,12 +127,22 @@ extern "C" const machine_profile_t *kiki_spike2_rom_profile(const char *path, co
 {
     if (!path || !*path) return nullptr;
     try {
-        auto named = identify(baseName(path));
-        if (auto *p = nearest(named, true)) return p;
-        auto suggested = identify(hint ? hint : "");
-        if (auto *p = fromImage(path, named, suggested)) return p;
-        if (auto *p = nearest(named, false)) return p;
-        return nearest(suggested, false);
+        RomAssociation association(std::filesystem::u8path(path));
+        for (const auto *id : {&association.selected, &association.detected}) {
+            if (id->empty()) continue;
+            const auto *p = shim_machine_profile_by_id(id->c_str());
+            if (p && p->patches && kiki_runtime_profile_platform(p) == KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF)
+                return p;
+        }
+        const auto named = identify(baseName(path));
+        const auto suggested = identify(hint ? hint : "");
+        auto *profile = nearest(named, true);
+        if (!profile) profile = fromImage(path, named, suggested);
+        if (!profile) profile = nearest(named, false);
+        // A caller's fallback alone is not evidence about the ZIP.
+        if (!profile) return nearest(suggested, false);
+        association.remember(profile->profile_id);
+        return profile;
     } catch (...) {
         return nullptr;
     }

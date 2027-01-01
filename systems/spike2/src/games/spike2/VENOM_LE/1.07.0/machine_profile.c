@@ -638,7 +638,6 @@ static const machine_event_queue_profile_t venom_le_1_07_0_event_queue = {
 /* Exact-image static startup witnesses; qualification is recorded in STARTUP_READINESS.md.
  * See STARTUP_READINESS.md. Completion requires witnessed normal return. */
 static const machine_startup_profile_t venom_le_1_07_0_startup = {
-    .game_sha256 = "5c61019f7628793bf5334eb046e03f3686159f7af04d7affa01508718682eeaa",
     .initialization_entry_va = 0x22b3b8ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x425434ULL,

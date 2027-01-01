@@ -208,7 +208,6 @@ static const machine_event_queue_profile_t king_kong_le_1_03_0_event_queue = {
 };
 
 static const machine_startup_profile_t king_kong_le_1_03_0_startup = {
-    .game_sha256 = "8182d0f1ca976bbcd76c192cdd8eceb18ff2cb9f59fc68f20a8e7059a1576590",
     .initialization_entry_va = 0x57fa9cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x38f6b8ULL,

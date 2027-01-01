@@ -529,7 +529,6 @@ static const machine_event_queue_profile_t star_wars_pro_1_31_0_event_queue = {
  * 0x35e5c0 and returns to the trampoline installed by 0x4562b0.
  * The bitmap allocator reads 60 flags at 0x527eb0. */
 static const machine_startup_profile_t star_wars_pro_1_31_0_startup = {
-    .game_sha256 = "fee7abfa8569fef905dbfba8146867b7a4efda672fca2614eb2f1ad708fbd7a6",
     .initialization_entry_va = 0x3516b4ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x35e108ULL,

@@ -778,7 +778,6 @@ static const machine_event_queue_profile_t jurassic_park_le_1_16_0_event_queue =
 /* Exact-image static startup witnesses; qualification is recorded in STARTUP_READINESS.md.
  * See STARTUP_READINESS.md. Completion requires witnessed normal return. */
 static const machine_startup_profile_t jurassic_park_le_1_16_0_startup = {
-    .game_sha256 = "44a30be1ead0b0c0e84593491a0416bd1595fabed5f4f6fd262503fc0addd8dd",
     .initialization_entry_va = 0x2d3d20ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x2f33fcULL,

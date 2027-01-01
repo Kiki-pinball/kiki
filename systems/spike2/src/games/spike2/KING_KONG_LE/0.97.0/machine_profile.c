@@ -582,7 +582,6 @@ static const machine_event_queue_profile_t king_kong_le_0_97_0_event_queue = {
 /* Exact-image static startup witnesses; qualification is recorded in STARTUP_READINESS.md.
  * See STARTUP_READINESS.md. Completion requires witnessed normal return. */
 static const machine_startup_profile_t king_kong_le_0_97_0_startup = {
-    .game_sha256 = "61c9a8162f4ab4c2f407a8e8106abda50e8da41f38d146208ae8bba491727b34",
     .initialization_entry_va = 0x4dace4ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x4fbbe4ULL,

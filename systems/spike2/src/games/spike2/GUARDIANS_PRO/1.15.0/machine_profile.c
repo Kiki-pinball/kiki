@@ -398,7 +398,6 @@ static const machine_eeprom_marker_repair_t guardians_pro_1_15_0_eeprom_marker_r
 /* Event 0x32 at 0x21803c enters the root via 0x2fa9dc. The sole
  * return pops nine registers. 0x204c68 allocates (96 >> 3) + 1 bytes. */
 static const machine_startup_profile_t guardians_pro_1_15_0_startup = {
-    .game_sha256 = "bb060e1bb26f3e518492489c605e3ab50235bbd193cf7479c5e77dc6b61f606e",
     .initialization_entry_va = 0x150d10ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x1af534ULL,

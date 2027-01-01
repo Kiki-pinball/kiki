@@ -554,7 +554,6 @@ static const machine_event_queue_profile_t uncanny_xmen_pro_0_98_0_event_queue =
  * and returns through the trampoline at 0x3a19c0. The allocator
  * at 0x30f920 reserves (29 >> 3) + 1 bytes for the factory bitmap. */
 static const machine_startup_profile_t uncanny_xmen_pro_0_98_0_startup = {
-    .game_sha256 = "96645cc0ee769dc7ec87e433b4069d1bbd393acb98aebee44c0481cf611307e5",
     .initialization_entry_va = 0x13098cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x1f14d8ULL,

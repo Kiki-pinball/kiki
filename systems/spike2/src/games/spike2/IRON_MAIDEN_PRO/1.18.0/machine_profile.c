@@ -425,7 +425,6 @@ static const machine_eeprom_marker_repair_t iron_maiden_pro_1_18_0_eeprom_marker
  * registers to the trampoline installed at 0x3d9434. The node getter
  * checks +0x80/+0x164 and 0x315830 allocates (37 >> 3) + 1 bytes. */
 static const machine_startup_profile_t iron_maiden_pro_1_18_0_startup = {
-    .game_sha256 = "8774b93e7f7434238dea35fafb789d062f4c638f51ef87298e48d40aa31efa63",
     .initialization_entry_va = 0x32afa8ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x2944d4ULL,

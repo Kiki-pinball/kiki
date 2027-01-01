@@ -634,7 +634,6 @@ static const machine_radium_text_profile_t elvira3_1_13_0_radium_text = {
 
 /* Exact-image static startup proof: STARTUP_READINESS.md. Native pending. */
 static const machine_startup_profile_t elvira3_1_13_0_startup = {
-    .game_sha256 = "e1bc1ea7d1b3a110fcb083374e03e2fecaf7556d1c5b04500b9da6797cfcfc38",
     .initialization_entry_va = 0x1f676cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x20f360ULL,

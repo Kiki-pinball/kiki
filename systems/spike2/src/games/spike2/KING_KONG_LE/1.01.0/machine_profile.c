@@ -876,7 +876,6 @@ static const machine_event_queue_profile_t king_kong_le_1_01_0_event_queue = {
  * at 0x314838 agrees with the bit-0 and state predicate at 0x314894.
  * The bitmap allocator at 0x3eaf6c reads a count of 37 from 0x6e44e4. */
 static const machine_startup_profile_t king_kong_le_1_01_0_startup = {
-    .game_sha256 = "0d2fd32b02c45695d33e5d37c83170bd946c184b3e006971fd6821d0b121e8aa",
     .initialization_entry_va = 0x5a2128ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x3143dcULL,

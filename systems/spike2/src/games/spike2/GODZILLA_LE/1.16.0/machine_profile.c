@@ -710,7 +710,6 @@ static const machine_event_queue_profile_t godzilla_le_1_16_0_event_queue = {
 /* Exact-image startup witnesses; see STARTUP_READINESS.md. Root disappearance
  * is not completion: correlate its epilogue with the trampoline continuation. */
 static const machine_startup_profile_t godzilla_le_1_16_0_startup = {
-    .game_sha256 = "af6b2f8a4b3d18498f024d75284fdf1c3e02faf3bbdd021eca71f104285a11fa",
     .initialization_entry_va = 0x3fd368ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x2dfd40ULL,

@@ -927,7 +927,6 @@ static const machine_stepper_position_t dungeons_and_dragons_le_1_11_0_stepper_p
 
 /* Exact-image static startup proof: STARTUP_READINESS.md. Native pending. */
 static const machine_startup_profile_t dungeons_and_dragons_le_1_11_0_startup = {
-    .game_sha256 = "2696f6800b4f192bf3edb5d5978a0bcd5bce474ea02f2952deeace5d90926a64",
     .initialization_entry_va = 0x399110ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x4aa690ULL,

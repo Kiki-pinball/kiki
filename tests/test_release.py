@@ -643,7 +643,7 @@ assert sys.argv[6] == '0.300'
         build = root / "build/windows"
         path = build / "CMakeCache.txt"
         old = path.read_text()
-        for key in ("KIKI_STERN_CATALOG", "KIKI_GADGET_ADAPTER_DIRS", "KIKI_ROM_SET_CATALOG",
+        for key in ("KIKI_STERN_CATALOG", "KIKI_GADGET_ADAPTER_DIRS",
                     "KIKI_CARD_PROVIDER_DIR", "KIKI_ASSETS_DIR", "KIKI_DRIVE_TITLE_CATALOG",
                     "KIKI_IC_CATALOG", "KIKI_RUNTIME_OPTION_CATALOG", "KIKI_STERN_RELEASE_CATALOG"):
             write(path, (old + key + ":FILEPATH=elsewhere\n").encode())
@@ -1188,7 +1188,8 @@ class LaunchInputTests(unittest.TestCase):
             write(sdk / name, (build / name).read_bytes())
         write(sdk / "revision.txt", b"1" * 40 + b"\n")
         for name in ("libkiki_runtime.dll.a", "tests/host_abi.py", "include/kiki/kiki_runtime.h",
-                     "include/kiki/kiki_game_formats.h", "include/host_api/tools.hpp", "include/host_api/tools.inc"):
+                     "include/kiki/kiki_game_formats.h",
+                     "include/kiki/kiki_rom_profiles.h", "include/host_api/tools.hpp", "include/host_api/tools.inc"):
             write(sdk / name, b"staged")
         write(sdk / "cmake/KikiSdk.cmake", (HOME / "runtime/cmake/KikiSdk.cmake").read_bytes())
         for name in extra:

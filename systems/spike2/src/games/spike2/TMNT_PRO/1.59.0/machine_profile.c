@@ -488,7 +488,6 @@ static const machine_eeprom_marker_repair_t tmnt_pro_1_59_0_eeprom_marker_repair
 /* Exact-image static startup witnesses; qualification is recorded in STARTUP_READINESS.md.
  * See STARTUP_READINESS.md. Completion requires witnessed normal return. */
 static const machine_startup_profile_t tmnt_pro_1_59_0_startup = {
-    .game_sha256 = "1ef5f146275ede3cfff2d0d884a2f1a98ef0099703a8a3b418b22367a4423f91",
     .initialization_entry_va = 0x30dab8ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x422298ULL,

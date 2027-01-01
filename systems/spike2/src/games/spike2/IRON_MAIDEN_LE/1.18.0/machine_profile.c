@@ -559,7 +559,6 @@ static const machine_eeprom_marker_repair_t iron_maiden_le_1_18_0_eeprom_marker_
 
 /* Exact-image static startup proof: STARTUP_READINESS.md. Native pending. */
 static const machine_startup_profile_t iron_maiden_le_1_18_0_startup = {
-    .game_sha256 = "0b915bff0d924ebf6f8022bde6a64a66aa2784d446b2c1eb1655ab3dc9633434",
     .initialization_entry_va = 0x3c1e60ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x3804ccULL,

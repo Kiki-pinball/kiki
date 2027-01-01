@@ -602,7 +602,6 @@ static const machine_eeprom_marker_repair_t james_bond_60th_le_1_11_0_eeprom_mar
 
 /* Exact-image static startup proof: STARTUP_READINESS.md. Native pending. */
 static const machine_startup_profile_t james_bond_60th_le_1_11_0_startup = {
-    .game_sha256 = "d4c7a25783e411a5b71923bfb294eeffb1f174859a52b79bb9ec3c3967a82fe2",
     .initialization_entry_va = 0x34ee94ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x145de0ULL,

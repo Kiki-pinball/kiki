@@ -799,7 +799,6 @@ static const machine_event_queue_profile_t rush_pro_1_19_0_event_queue = {
  * 0x3685b0 and returns through the trampoline at 0x4321b4. The
  * factory allocator at 0x3218e0 reserves (60 >> 3) + 1 bytes. */
 static const machine_startup_profile_t rush_pro_1_19_0_startup = {
-    .game_sha256 = "bfca8f0d9ec0c0189f61c5ab0b59a43ccc1d3ea795f560c431b6b361c06b90cb",
     .initialization_entry_va = 0x16ed9cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x3680f8ULL,

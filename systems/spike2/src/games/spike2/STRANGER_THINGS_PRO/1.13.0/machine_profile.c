@@ -669,7 +669,6 @@ static const machine_event_queue_profile_t stranger_things_pro_1_13_0_event_queu
  * installs the trampoline at 0x38bc10. The factory bitmap allocator
  * at 0x283f34 reserves (148 >> 3) + 1 bytes. */
 static const machine_startup_profile_t stranger_things_pro_1_13_0_startup = {
-    .game_sha256 = "62cdc74f192ba64065044f01b67dbbbf6d72603f58c468957b20ad0ef5c18ac3",
     .initialization_entry_va = 0x186e24ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x190110ULL,

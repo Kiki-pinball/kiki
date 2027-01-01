@@ -53,10 +53,18 @@ direct `kiki_host_open`, supply the ZIP as the game path. The system root
 defaults to the same ZIP. A missing or unknown SPIKE 2 profile requests
 inference. Existing callers can still select an exact profile explicitly.
 
-A standard set name usually resolves without opening the archive. For
-renamed sets Kiki samples the game executable and uses the closest available
-profile. These hints also work for modified sets. They do not certify a
-particular revision. Compact and full sets use the same guest interfaces.
+An installation name such as `deadpool_le-1.16.0.zip` carries the machine
+and version. For other ZIPs the resolver samples existing startup
+instructions and, when needed, the cabinet directory in the executable.
+Only the version digits of a VPMU name help choose the nearest revision.
+Modified sets can run without a known short name or a ROM checksum.
+
+The resolver shares `kiki-profiles.ini` in the ZIP's directory with Gadget
+and VPX. Each section uses the ZIP filename. A valid `override` takes
+priority over `detected`. The `modified` timestamp lets Kiki discard a
+stale guess after a file changes. Automatic detection still works when
+the directory is read-only. Pass a known profile directly to
+`kiki_host_open` when the caller must control the choice.
 
 ### Rebuilding the ARM guest
 

@@ -528,7 +528,6 @@ static const machine_event_queue_profile_t avengers_infinity_le_1_12_0_event_que
  * The sole root pop restores nine registers to the BLX continuation.
  * 0x1d4650 allocates (42 >> 3) + 1 bytes. 0x443c60 sets CHECKED bit 2. */
 static const machine_startup_profile_t avengers_infinity_le_1_12_0_startup = {
-    .game_sha256 = "60b34adb52bad5589ff6c4e3578df7dd59060f085a476b055048041c2ad9f053",
     .initialization_entry_va = 0x1a2edcULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x261f70ULL,

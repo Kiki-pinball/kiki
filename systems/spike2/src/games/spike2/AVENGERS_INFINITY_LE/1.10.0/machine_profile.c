@@ -688,7 +688,6 @@ static const machine_patch_profile_t avengers_infinity_le_1_10_0_patch_profile =
 /* Exact-image startup witnesses; static proof in STARTUP_READINESS.md.
  * Native qualification remains pending. */
 static const machine_startup_profile_t avengers_infinity_le_1_10_0_startup = {
-    .game_sha256 = "4ba45219d0598976ec06919144d022e2a8c9aa11ceefe8b2692a6262b0747d7c",
     .initialization_entry_va = 0x3c7a38ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x3b3288ULL,

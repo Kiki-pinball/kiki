@@ -38,13 +38,17 @@ and its assets at the top level, the system libraries under `root/` and
 Kiki supplies the audio, graphics and video interfaces. There is no extra
 system download.
 
-The plugin looks for a standard set name such as `dpool_116h.zip` for
-`DEADPOOL_LE/1.16.0`, then `deadpool_le-1.16.0.zip`, then an existing
-extracted installation. If none is present, it can also select a nearby
-version or a single modified set. With several variants, specify the desired
-[set name in the table](https://github.com/Kiki-pinball/kiki-vpx-plugin/blob/main/docs/installed-systems.md).
-Kiki chooses a likely profile at launch. A different revision can still
-behave differently from the one the table author tested.
+Gadget names new ZIPs after the installation ID, for example
+`deadpool_le-1.16.0.zip`. Keep existing ZIP names. For a table that
+requests a profile, the plugin looks for its installation ZIP and extracted
+folders first. Kiki can identify other SPIKE 2 ZIPs from the game inside.
+If several editions match, [name the ZIP in the table](https://github.com/Kiki-pinball/kiki-vpx-plugin/blob/main/docs/installed-systems.md).
+
+Kiki remembers its choice in `kiki-profiles.ini` in the ROM folder. If a
+game starts with the wrong profile, select it in Gadget and open
+**Game startup settings**. Choose **ROM profile**, save and restart the
+game. Select **Automatic** to detect it again. VPX uses the same choice.
+A read-only folder still works, but Kiki must identify the ROM again.
 
 ### Use an extracted installation
 

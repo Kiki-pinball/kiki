@@ -856,7 +856,6 @@ static const machine_event_queue_profile_t godzilla_pro_1_17_0_event_queue = {
 };
 
 static const machine_startup_profile_t godzilla_pro_1_17_0_startup = {
-    .game_sha256 = "ca07fa940c8c8c8e6a4a2dc7ff2f27d9ccb7348e2b3392863d03d6191d570137",
     .initialization_entry_va = 0x3d9d6cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x1ea690ULL,

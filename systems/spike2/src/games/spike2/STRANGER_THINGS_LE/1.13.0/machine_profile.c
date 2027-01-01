@@ -630,7 +630,6 @@ static const machine_event_queue_profile_t stranger_things_le_1_13_0_event_queue
 /* Exact-image static startup witnesses; qualification is recorded in STARTUP_READINESS.md.
  * See STARTUP_READINESS.md. Completion requires witnessed normal return. */
 static const machine_startup_profile_t stranger_things_le_1_13_0_startup = {
-    .game_sha256 = "77790d4fa5ed8c3433f13d1149c9f3242109794f5c3555a97c0fb3039ce62979",
     .initialization_entry_va = 0x22837cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x2e1b24ULL,

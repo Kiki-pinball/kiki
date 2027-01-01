@@ -764,7 +764,6 @@ static const machine_event_queue_profile_t jaws_pro_1_02_0_event_queue = {
  * at 0x42c49c installs 0x42c374, whose BLX returns to 0x42c37c.
  * 0x3ac6f0 stores the pointer to the five-byte factory bitmap. */
 static const machine_startup_profile_t jaws_pro_1_02_0_startup = {
-    .game_sha256 = "8eb18b1dd78f69705918b403c1754b71fcc9a3e4a7963d617213f35cdfa36248",
     .initialization_entry_va = 0x2f143cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x40480cULL,

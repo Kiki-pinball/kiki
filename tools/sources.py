@@ -22,7 +22,8 @@ REPOS = {"home": "kiki", "plugin": "kiki-vpx-plugin"}
 RUNTIME, COMMON, SPIKE2 = "runtime", "systems/spike-common", "systems/spike2"
 PLATFORM = "windows-mingw-x64"
 TARGETS = {"runtime": "kiki_runtime.dll", "plugin": "kiki-plugin.dll"}
-SDK_GENERATED = ("identity.txt", "kiki_host_catalog.h", "kiki_profile_manifest_ids.inc", "kiki_profile_pairs.inc")
+SDK_GENERATED = ("identity.txt", "kiki_host_catalog.h", "kiki_profile_manifest_ids.inc",
+                 "kiki_profile_pairs.inc", "kiki_spike2_machines.inc")
 
 
 def approved_revision(build):
@@ -300,8 +301,6 @@ def collect_sources(out, record, home, plugin, plugin_build, gadget=None, *, run
     build = runtime_build
     cache = helper.read_cache(build)
     host = helper.read_cache(plugin_build)
-    if host.get("KIKI_ROM_SET_CATALOG"):
-        raise ValueError("Release builds cannot depend on an external ROM set catalog")
     # Kiki builds the engine from its own checkout. VPX sees only the staged SDK.
     if not (same_path(cache.get("CMAKE_HOME_DIRECTORY"), home) and "KIKI_COMPOSITION_ROOT" not in cache and
             same_path(host.get("CMAKE_HOME_DIRECTORY"), plugin) and

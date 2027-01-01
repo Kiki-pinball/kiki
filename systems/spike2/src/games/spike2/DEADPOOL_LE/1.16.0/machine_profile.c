@@ -1066,7 +1066,6 @@ static const machine_guest_trace_profile_t deadpool_le_1_16_0_trace_profile = {
 /* Exact-image read-only startup witnesses; qualification is recorded in STARTUP_READINESS.md.
  * See STARTUP_READINESS.md for producer/frame/queue evidence. */
 static const machine_startup_profile_t deadpool_le_1_16_0_startup = {
-    .game_sha256 = "3266c93ddac2f8dc699c1bd7e1429a797ecbc1c511c820727cab62506562fd2a",
     .initialization_entry_va = 0x3b839cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x2581b0ULL,

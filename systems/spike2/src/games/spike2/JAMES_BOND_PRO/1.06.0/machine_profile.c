@@ -852,7 +852,6 @@ static const machine_event_queue_profile_t james_bond_pro_1_06_0_event_queue = {
  * 0x3a585c. The factory bitmap holds (190 >> 3) + 1 bytes. The flag 2
  * producer at 0x2df988 calls 0x261418. */
 static const machine_startup_profile_t james_bond_pro_1_06_0_startup = {
-    .game_sha256 = "f65abd66d36979deb780cbb7e687cd40dfb0676391ccedb8bc87ad921b84c3cc",
     .initialization_entry_va = 0x417b44ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x3baba8ULL,

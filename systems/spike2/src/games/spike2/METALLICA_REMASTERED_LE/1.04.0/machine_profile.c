@@ -903,7 +903,6 @@ static const machine_eeprom_marker_repair_t metallica_remastered_le_1_04_0_eepro
 
 /* Exact-image static startup proof: STARTUP_READINESS.md. Native pending. */
 static const machine_startup_profile_t metallica_remastered_le_1_04_0_startup = {
-    .game_sha256 = "4a3a46622b709484d56bc0cad9080383f042662d52cb521c6edcb2848241b2d9",
     .initialization_entry_va = 0x24b50cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x3b5fbcULL,

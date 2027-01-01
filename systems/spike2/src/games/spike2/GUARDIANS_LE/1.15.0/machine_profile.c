@@ -593,7 +593,6 @@ static const machine_eeprom_marker_repair_t guardians_le_1_15_0_eeprom_marker_re
 
 /* Exact-image static startup proof: STARTUP_READINESS.md. Native pending. */
 static const machine_startup_profile_t guardians_le_1_15_0_startup = {
-    .game_sha256 = "164c33eafe9184c73f331579738e93746c688401d1fb253b35cbb2064f8e34be",
     .initialization_entry_va = 0x2404d8ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x1ea640ULL,

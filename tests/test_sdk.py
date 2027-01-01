@@ -18,8 +18,10 @@ DYNARMIC = "13c4627305a0f1a317c99ce00e1cda8b4a78c24a"
 BUILD_ID = "ab" * 32
 EXPECTED = {
     "generated/identity.txt", "generated/kiki_host_catalog.h", "generated/kiki_profile_manifest_ids.inc",
-    "generated/kiki_profile_pairs.inc", "include/kiki/kiki_runtime.h",
-    "include/kiki/kiki_game_formats.h", "include/host_api/tools.hpp", "include/host_api/tools.inc",
+    "generated/kiki_profile_pairs.inc", "generated/kiki_spike2_machines.inc",
+    "include/kiki/kiki_runtime.h",
+    "include/kiki/kiki_game_formats.h",
+    "include/kiki/kiki_rom_profiles.h", "include/host_api/tools.hpp", "include/host_api/tools.inc",
     "tests/host_abi.py", "cmake/KikiSdk.cmake", "kiki_runtime.dll", "libkiki_runtime.dll.a", "revision.txt",
     "notices/LICENSING.md", "notices/THIRD_PARTY_COMPONENTS.md", "notices/runtime-cpu-notices.json",
     *("notices/" + name for _, _, name in stage_sdk.CPU_NOTICES),

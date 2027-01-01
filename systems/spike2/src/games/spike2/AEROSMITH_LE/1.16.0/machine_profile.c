@@ -470,7 +470,6 @@ static const machine_start_diag_profile_t aerosmith_le_1_16_0_start_diag = {
 /* Exact-image startup witnesses; static proof in STARTUP_READINESS.md.
  * Native qualification remains pending. */
 static const machine_startup_profile_t aerosmith_le_1_16_0_startup = {
-    .game_sha256 = "1b8c0033a02eb150aaf4ea9275e4876f1696a52c4ece1348f34db77f9694da3b",
     .initialization_entry_va = 0x13c430ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x136968ULL,

@@ -572,7 +572,6 @@ static const machine_event_queue_profile_t uncanny_xmen_le_0_98_0_event_queue = 
 /* Exact-image static startup witnesses; qualification is recorded in STARTUP_READINESS.md.
  * See STARTUP_READINESS.md. Completion requires witnessed normal return. */
 static const machine_startup_profile_t uncanny_xmen_le_0_98_0_startup = {
-    .game_sha256 = "82bb07db7db0174a83d922f418a554774e297b30f497bf8e5c0a6dc357571821",
     .initialization_entry_va = 0x193fd4ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x1a2b64ULL,

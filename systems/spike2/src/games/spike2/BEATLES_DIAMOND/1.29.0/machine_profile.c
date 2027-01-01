@@ -687,7 +687,6 @@ static const machine_guest_trace_profile_t beatles_diamond_1_29_0_trace_profile 
 
 /* Exact-image static startup proof: STARTUP_READINESS.md. Native pending. */
 static const machine_startup_profile_t beatles_diamond_1_29_0_startup = {
-    .game_sha256 = "3e1281563cd4fe5024668b78998276e61388e4a64a530a782e82c9bd84c9d2ae",
     .initialization_entry_va = 0x188e30ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x15d38cULL,

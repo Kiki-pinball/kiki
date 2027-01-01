@@ -1105,7 +1105,6 @@ static const machine_event_queue_profile_t john_wick_pro_1_02_0_event_queue = {
  * returns through the trampoline installed at 0x478908. Allocation
  * at 0x254fa4 uses (131 >> 3) + 1 bytes for the factory bitmap. */
 static const machine_startup_profile_t john_wick_pro_1_02_0_startup = {
-    .game_sha256 = "c45a68bea7c8ca6e04dcd419f0ed30de9a0f2a72bfea741f2bb43bc0726e4d04",
     .initialization_entry_va = 0x1551dcULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x2fa664ULL,

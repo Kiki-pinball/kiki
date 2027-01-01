@@ -534,7 +534,6 @@ static const machine_event_queue_profile_t star_wars_le_1_31_0_event_queue = {
 /* Exact-image static startup witnesses; qualification is recorded in STARTUP_READINESS.md.
  * See STARTUP_READINESS.md. Completion requires witnessed normal return. */
 static const machine_startup_profile_t star_wars_le_1_31_0_startup = {
-    .game_sha256 = "bca8f3575e750cd47991459850c3c1ac4c0ece6a69f86c54d37f1577a5d269c9",
     .initialization_entry_va = 0x412c04ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x3a9328ULL,

@@ -52,7 +52,7 @@ def check_catalog(binary, name, *, full=False):
 
 def check_config(build, number):
     cache = dict(re.findall(r"^(\w+):\w+=(.*)$", (build / "CMakeCache.txt").read_text(), re.M))
-    for key in ("KIKI_STERN_CATALOG", "KIKI_STERN_CATALOG_CHECKS", "KIKI_ROM_SET_CATALOG",
+    for key in ("KIKI_STERN_CATALOG", "KIKI_STERN_CATALOG_CHECKS",
                 "KIKI_GADGET_ADAPTER_DIRS", "KIKI_CATALOG_DIR", "KIKI_CARD_PROVIDER_DIR",
                 "KIKI_ASSETS_DIR", "KIKI_DRIVE_TITLE_CATALOG", "KIKI_IC_CATALOG",
                 "KIKI_RUNTIME_OPTION_CATALOG", "KIKI_STERN_RELEASE_CATALOG"):

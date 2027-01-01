@@ -422,7 +422,6 @@ static const machine_lamp_t foo_fighters_le_1_04_0_lamps[] = {
 
 /* Exact-image static startup proof: STARTUP_READINESS.md. Native pending. */
 static const machine_startup_profile_t foo_fighters_le_1_04_0_startup = {
-    .game_sha256 = "0e3d8d1b7303017de983f07e13528541123f9f46e5a008707aea6122d56a4bb6",
     .initialization_entry_va = 0x38135cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x1c1cf4ULL,

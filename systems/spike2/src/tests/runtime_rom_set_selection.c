@@ -145,14 +145,34 @@ int main(void)
 	for (size_t p = 0; p < platforms; ++p)
 		check(seen[p] != 0, "catalog covers each declared platform");
 
-	char named[256];
-	snprintf(named, sizeof(named), "%s/godzilla_114h_color_v2.zip", games);
-	check(rename(archive, named) == 0, "released the first archive");
+	char named[256], associations[256];
+	snprintf(named, sizeof(named), "%s/anything_114h_color_v2.zip", games);
+	snprintf(associations, sizeof(associations), "%s/kiki-profiles.ini", games);
+	/* An arbitrary prefix carries no title. Only the ELF directory needs
+	 * to identify the game, even when the short name looks familiar. */
+	char game[512] = "\177ELF\1\1";
+	game[18] = 40;
+	game[32] = 64;
+	game[46] = 40;
+	game[48] = 3;
+	game[50] = 1;
+	game[104 + 16] = (char)200;
+	game[104 + 20] = 16;
+	memcpy(game + 201, ".rodata", 8);
+	game[144] = 1;
+	game[144 + 16] = (char)240;
+	game[144 + 20] = 64;
+	memcpy(game + 241, "godzilla_le", 12);
+	member_spec_t compact[] = {set[0], set[1]};
+	compact[0].data = game;
+	compact[0].data_length = sizeof(game);
+	check(write_archive(named, compact, 2, 0, NULL, 0), "write a renamed set with an embedded directory");
 	check_accepted(named, NULL, NULL, KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
-	               "compact set uses its own root and a profile from the modded name");
+	               "compact set uses its own root and a profile from its contents");
 	check_accepted(named, NULL, "UNREGISTERED/9.99.0", KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
-	               "stale registration falls back to the ROM");
-	check(rename(named, archive) == 0, "released the compact archive");
+	               "stale registration falls back to the remembered ROM");
+	check(remove(named) == 0, "released the compact archive");
+	check(remove(associations) == 0, "the detected profile is stored beside the ROM");
 	check_accepted(archive, NULL, "GODZILLA_LE/1.99.0", KIKI_RUNTIME_PLATFORM_SPIKE2_ARMHF,
 	               "an unlisted version can use a likely cabinet");
 	printf("refused:\n");
@@ -162,7 +182,7 @@ int main(void)
 	              "the retired profile-free flag is still invalid");
 
 	remove(archive);
-	test_rmdir(games);
+	check(test_rmdir(games) == 0, "a caller hint alone was not saved as a detection");
 	test_rmdir(folder);
 	if (failures) {
 		printf("runtime_rom_set_selection: %d failure(s)\n", failures);

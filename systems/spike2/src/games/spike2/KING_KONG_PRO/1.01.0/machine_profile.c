@@ -826,7 +826,6 @@ static const machine_event_queue_profile_t king_kong_pro_1_01_0_event_queue = {
  * at 0x45f19c and predicate 0x45f1f8 both use state offset 0x160.
  * The bitmap allocator at 0x512128 reads 37 bits from 0x6d5e6c. */
 static const machine_startup_profile_t king_kong_pro_1_01_0_startup = {
-    .game_sha256 = "ec99e42659f0725865f345cd21c076228d87ac26f0dc7eede7fcc7c1ee1c55c3",
     .initialization_entry_va = 0x2fc894ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x45ed40ULL,

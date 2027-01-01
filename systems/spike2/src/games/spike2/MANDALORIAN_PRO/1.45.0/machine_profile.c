@@ -442,7 +442,6 @@ static const machine_event_queue_profile_t mandalorian_pro_1_45_0_event_queue = 
  * 0x31f590 and returns through the trampoline at 0x472eb4.
  * The factory allocator at 0x43d334 uses (32 >> 3) + 1 bytes. */
 static const machine_startup_profile_t mandalorian_pro_1_45_0_startup = {
-    .game_sha256 = "7dd529b15c1f66700ced26226b8c7ec0bd977cc6d2c145606cb424997f97b844",
     .initialization_entry_va = 0x28c21cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x31f0d8ULL,

@@ -755,7 +755,6 @@ static const machine_event_queue_profile_t foo_fighters_pro_1_05_0_event_queue =
  * at 0x47de90 resumes at its POP after the callback returns. Node state
  * and flags share the base used by the getter at 0x1b6570. */
 static const machine_startup_profile_t foo_fighters_pro_1_05_0_startup = {
-    .game_sha256 = "a0c4df719036ea6173eb5f36a0454c90d022b349dfb77146892e940fa1f970b3",
     .initialization_entry_va = 0x3bd3ecULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x1b60b8ULL,

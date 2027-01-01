@@ -9,20 +9,23 @@
 int main()
 {
     using namespace kiki::spike2;
-    for (const auto &title : kTitleStems) {
-        std::string set;
-        SetName name;
-        CHECK(setNameForGame(title.gameDirectory, "1.25.3", &set));
-        CHECK(parseSetName(set + "_alternate", &name));
-        CHECK(name.gameDirectory == title.gameDirectory && name.version == "1.25.3");
-    }
     SetName name;
-    CHECK(parseSetName(baseName("C:\\roms\\Stle_113h_Cab.ZIP"), &name));
-    CHECK(name.gameDirectory == "stranger_things_le" && name.version == "1.13.0");
-    CHECK(parseSetName("uxm_098ch", &name) && name.gameDirectory == "uncanny_xmen_le");
-    CHECK(parseSetName("uxm_098c", &name) && name.gameDirectory == "uncanny_xmen_pro");
-    CHECK(parseSetName("aero_199", &name) && name.profileGame == "aerosmith_pro");
-    CHECK(!parseSetName("something_else", &name));
+    for (const auto &m : machines) {
+        const auto stem = std::string(m.game) + "-" + m.latest;
+        CHECK(parseRomName(stem, &name));
+        CHECK(name.gameDirectory == m.directory && name.version == m.latest &&
+              name.profileGame == m.game && name.set == stem);
+        CHECK(parseRomName(std::string(m.directory) + "-1.25.3_alternate", &name));
+        CHECK(name.gameDirectory == m.directory && name.version == "1.25.3");
+    }
+    CHECK(!parseRomName("stle_113h", &name));
+    CHECK(!parseRomName("deadpool_le_113h", &name));
+    CHECK(versionHint(baseName("C:\\roms\\Arbitrary_113h_Cab.ZIP")) == "1.13.0");
+    CHECK(versionHint("anything_098ch") == "0.98.0");
+    CHECK(versionHint("custom_098c") == "0.98.0");
+    CHECK(versionHint("renamed_zip_1993e") == "1.99.3");
+    CHECK(versionHint("prefix_113hmod").empty() && versionHint("prefix_113h_").empty());
+    CHECK(versionHint("no-version-here").empty());
     CHECK(parseRomName("BATMAN_66-1.14.0_remix", &name));
     CHECK(name.profileGame == "batman_66" && name.gameDirectory == "batman" && name.version == "1.14.0");
     CHECK(parseRomName("turtles_le-1.40.0", &name) && name.profileGame == "tmnt_le");
@@ -47,8 +50,12 @@ int main()
         std::memcpy(out, elf + at, size);
         return true;
     };
-    CHECK(gameDirectory(read) == "deadpool_le");
+    CHECK(gameMachine(read) == machineFor("deadpool_le"));
+    std::memcpy(elf + 241, "prefix_guardians", 17);
+    CHECK(gameMachine(read) == machineFor("guardians_pro"));
+    std::memcpy(elf + 241, "xxxxxx_guardians_le", 20);
+    CHECK(gameMachine(read) == machineFor("guardians_le"));
     elf[32] = 254;
-    CHECK(gameDirectory(read).empty());
+    CHECK(!gameMachine(read));
     return 0;
 }

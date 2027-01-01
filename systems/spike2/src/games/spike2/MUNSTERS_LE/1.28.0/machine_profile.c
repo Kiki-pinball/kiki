@@ -453,7 +453,6 @@ static const machine_eeprom_marker_repair_t munsters_le_1_28_0_eeprom_marker_rep
  * 0x23bf30 and scans 0x35..0x44. 0x22cd68 allocates (39 >> 3) + 1
  * bitmap bytes. 0x2a4f18 sets the CHECKED bit. */
 static const machine_startup_profile_t munsters_le_1_28_0_startup = {
-    .game_sha256 = "5b9e20a5227f31ccaac249ab1a57b18e3a6713c35dffac1b9d15b98d2915b4fd",
     .initialization_entry_va = 0x206cd4ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x23ba78ULL,

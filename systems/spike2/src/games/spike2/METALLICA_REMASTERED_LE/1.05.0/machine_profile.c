@@ -866,7 +866,6 @@ static const machine_eeprom_marker_repair_t metallica_remastered_le_1_05_0_eepro
  * Node producer 0x19f360 and getter 0x19f3b0 now use state +0xdc.
  * Factory check 2 uses a 77-bit allocation rounded to ten bytes. */
 static const machine_startup_profile_t metallica_remastered_le_1_05_0_startup = {
-    .game_sha256 = "164b7f3f45e9e2a7a5e36e7a7f84c2e53da1c9d366f92c21eb5b1f8ceedb7550",
     .initialization_entry_va = 0x3e697cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x19eeecULL,

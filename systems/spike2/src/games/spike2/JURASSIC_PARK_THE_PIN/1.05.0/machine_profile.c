@@ -380,7 +380,6 @@ static const machine_event_queue_profile_t jurassic_park_the_pin_1_05_0_event_qu
  * 0x152c28 allocates (48 >> 3) + 1 bytes. Flag 2 at name table entry
  * 0x556fec is FG_FACTORY_FREQUENCY_CHECKED. */
 static const machine_startup_profile_t jurassic_park_the_pin_1_05_0_startup = {
-    .game_sha256 = "dbe09e8e37a221964543813775e17eb5b97cb952fe20893607068be2c754353f",
     .initialization_entry_va = 0x2871d8ULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x328be8ULL,

@@ -561,7 +561,6 @@ static const machine_eeprom_marker_repair_t jurassic_park_pro_1_16_0_eeprom_mark
  * 0x2549f4 reads +0x80/+0x164. Bitmap allocator 0x214164 uses
  * (34 >> 3) + 1 bytes. */
 static const machine_startup_profile_t jurassic_park_pro_1_16_0_startup = {
-    .game_sha256 = "b4994e63951f6ef3c2353b02395533e866a847b5008bbdf47f1f81c09872dd44",
     .initialization_entry_va = 0x23bd5cULL,
     .initialization_entry_instruction = 0xe92d4070u,
     .node_initialization_entry_va = 0x25453cULL,
