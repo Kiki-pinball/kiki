@@ -31,8 +31,9 @@ dash to get the installation ID. For example, `GODZILLA_LE/1.16.0` becomes
 
 ### Use a prepared ROM set
 
-Put the ZIP in `kiki/images/` next to the table or point `ImagesPath` at
-your ROM folder. Leave it zipped. A compact SPIKE 2 set contains `game`
+Gadget puts new SPIKE 2 ZIPs in `pinmame/roms/` next to the table. Kiki also
+reads existing sets in `kiki/images/`. Keep either layout in place. To use a
+shared folder, set `ImagesPath` to that folder. Leave the ROM zipped. A compact SPIKE 2 set contains `game`
 and its assets at the top level, the system libraries under `root/` and
 `boot/zImage`. ZIP entries must be stored without compression or encryption.
 Kiki supplies the audio, graphics and video interfaces. There is no extra

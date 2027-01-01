@@ -113,7 +113,7 @@ public:
 template<class Identify>
 inline std::filesystem::path findRomSet(const std::filesystem::path &root,
                                        const std::string &gameName, const std::string &profile,
-                                       Identify identify) {
+                                       Identify identify, const std::filesystem::path &table = {}) {
     namespace fs = std::filesystem;
     const auto wanted = baseName(gameName);
     const auto slash = profile.find('/');
@@ -128,18 +128,31 @@ inline std::filesystem::path findRomSet(const std::filesystem::path &root,
 
     std::error_code ec;
     std::vector<fs::path> files;
-    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-        const auto &file = it->path();
-        const auto ext = file.extension().u8string();
-        if (lower({ext.begin(), ext.end()}) != ".zip" || !it->is_regular_file(ec)) continue;
-        const auto bytes = file.stem().u8string();
-        const auto stem = lower({bytes.begin(), bytes.end()});
-        if (!wanted.empty() && stem == wanted) return file;
-        // Scripts can refer to an older revision of the same ZIP prefix.
-        // This compares two filenames and assigns no title to the prefix.
-        if (!shortHint.empty() && !shortVersion(stem).empty() &&
-            wanted.substr(0, wanted.find('_')) != stem.substr(0, stem.find('_'))) continue;
-        files.push_back(file);
+    // Older starter INIs explicitly set ImagesPath to kiki/images.
+    // Search both standard locations together so exact names beat nearby versions.
+    const auto scan = [&](const fs::path &folder) -> fs::path {
+        ec.clear();
+        for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto &file = it->path();
+            const auto ext = file.extension().u8string();
+            if (lower({ext.begin(), ext.end()}) != ".zip" || !it->is_regular_file(ec)) continue;
+            const auto bytes = file.stem().u8string();
+            const auto stem = lower({bytes.begin(), bytes.end()});
+            if (!wanted.empty() && stem == wanted) return file;
+            // Scripts can refer to an older revision of the same ZIP prefix.
+            // This compares two filenames and assigns no title to the prefix.
+            if (!shortHint.empty() && !shortVersion(stem).empty() &&
+                wanted.substr(0, wanted.find('_')) != stem.substr(0, stem.find('_'))) continue;
+            files.push_back(file);
+        }
+        return {};
+    };
+    if (auto exact = scan(root); !exact.empty()) return exact;
+    if (!table.empty() && root.lexically_normal() == (table / "kiki" / "images").lexically_normal()) {
+        const auto roms = table / "pinmame" / "roms";
+        if (!fs::equivalent(root, roms, ec)) {
+            if (auto exact = scan(roms); !exact.empty()) return exact;
+        }
     }
     if (title.empty()) return files.size() == 1 ? files.front() : fs::path{};
 
