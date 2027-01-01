@@ -9,8 +9,10 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ESLint } from 'eslint';
 import * as prettier from 'prettier';
+import { isNative, nativeFormat } from './native_format.mjs';
 
 function repositories() {
 	if (existsSync('.git')) {
@@ -45,6 +47,23 @@ function workingFiles(all) {
 }
 
 const args = process.argv.slice(2);
+if (args[0] === '--write') {
+	const paths = args.slice(1);
+	const native = paths.filter(isNative);
+	const other = paths.filter((path) => !isNative(path));
+	if (native.length) {
+		const { checked, failures } = nativeFormat(native, true);
+		console.log(`Formatted ${checked} native files, ${failures} need attention.`);
+		if (failures) {
+			process.exitCode = 1;
+		}
+	}
+	if (other.length || !paths.length) {
+		const prettierCli = fileURLToPath(import.meta.resolve('prettier/bin/prettier.cjs'));
+		execFileSync(process.execPath, [prettierCli, '--write', ...other], { stdio: 'inherit' });
+	}
+	process.exit(process.exitCode ?? 0);
+}
 const all = args.length === 1 && args[0] === '--all';
 const explicit = args.length > 0 && !all;
 let files = args;
@@ -55,6 +74,7 @@ const eslint = new ESLint();
 const ignorePath = ['.gitignore', '.prettierignore'].filter((file) => existsSync(file));
 let checked = 0;
 let failures = 0;
+const native = [];
 for (const filepath of new Set(files)) {
 	const stat = lstatSync(filepath, { throwIfNoEntry: explicit });
 	if (!explicit && !stat?.isFile()) {
@@ -62,6 +82,10 @@ for (const filepath of new Set(files)) {
 	}
 	if (!stat.isFile()) {
 		throw new Error(`Expected a regular file: ${filepath}`);
+	}
+	if (isNative(filepath)) {
+		native.push(filepath);
+		continue;
 	}
 	const { ignored, inferredParser } = await prettier.getFileInfo(filepath, {
 		ignorePath,
@@ -100,6 +124,14 @@ for (const filepath of new Set(files)) {
 		console.error(`${filepath}: ${error.message}`);
 	}
 	failures++;
+}
+if (native.length) {
+	const result = nativeFormat(native, false);
+	checked += result.checked;
+	failures += result.failures;
+	if (explicit && !result.checked) {
+		console.log('Skipped ignored native files.');
+	}
 }
 console.log(`Checked ${checked} files, ${failures} need attention.`);
 if (failures) {

@@ -1,0 +1,17 @@
+**/build/**
+**/build-*/**
+**/cmake-build-*/**
+**/_deps/**
+**/node_modules/**
+**/external/**
+**/externals/**
+**/vendor/**
+**/third_party/**
+**/third-party/**
+**/dist/**
+**/stage/**
+**/staging/**
+**/generated/**
+**/*-generated-*.h
+**/*.generated.*
+**/*.inc

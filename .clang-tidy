@@ -1,0 +1,11 @@
+# Pass --experimental-custom-checks to enable the conditional expression matcher.
+Checks: '-*,readability-braces-around-statements,custom-no-ternary'
+WarningsAsErrors: 'readability-braces-around-statements,custom-no-ternary'
+CustomChecks:
+  - Name: no-ternary
+    Query: |
+      match expr(isExpansionInMainFile(), anyOf(conditionalOperator(), binaryConditionalOperator())).bind("ternary")
+    Diagnostic:
+      - BindName: ternary
+        Message: 'Use explicit control flow instead of a ternary expression.'
+        Level: Warning
