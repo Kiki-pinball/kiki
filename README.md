@@ -20,24 +20,39 @@ Both use the same emulator.
 
 | Setup | Download | First step |
 | --- | --- | --- |
-| Gadget | [`kiki-gadget.exe`](https://github.com/Kiki-pinball/kiki/releases/latest/download/kiki-gadget.exe) | Run the EXE and choose **Guided Setup** to install VPX or select an existing copy. |
+| Gadget | [`kiki-gadget.exe`](https://github.com/Kiki-pinball/kiki/releases/latest/download/kiki-gadget.exe) | Open the library for **Run ROM** or use **Guided Setup** for VPX. |
 | Manual | `kiki-vpx-plugin-<tag>-windows-x64.zip` from the [latest release](https://github.com/Kiki-pinball/kiki/releases/latest) | [Copy the complete plugin folder](GETTING_STARTED.md#2-install-the-plugin-and-runtime-together) into your VPX installation. |
 
 In the ZIP filename, `<tag>` is the release version including the leading `v`.
-Guided Setup downloads the matching plugin and runtime. If you already have
-the ZIP and want Gadget to install it, save `kiki-stable-feed.json` from the
-same release beside the ZIP. In **Installations**, choose **Install plugin from ZIP**.
+**Windows users only need the EXE.** Gadget includes the runtime and VPX
+plugin. With your own prepared game, use **Run ROM** offline without VPX.
+For tables, select your existing VPX installation and install the included
+plugin. Downloading VPX itself requires internet access.
 
-## Linux and macOS (experimental)
+To install a separate package, choose **Installations → Install plugin from ZIP**
+and select the matching Windows plugin ZIP. Automatic updates read the signed
+feed directly. No other release files are needed for setup.
+
+## Linux and macOS
 
 The [latest release](https://github.com/Kiki-pinball/kiki/releases/latest)
-includes separate kits for Linux x64, Intel Macs and Apple Silicon Macs.
+lists the available kits for Linux x64, Intel Macs and Apple Silicon Macs.
 Each kit contains Gadget, the matching VPX plugin and runtime, and a setup
 guide. The [Linux and macOS instructions](https://kiki-pinball.com/#setup/lite)
 show which files to open on each system.
 
 Apple has not notarized the Mac builds. macOS may warn you or block
 Gadget or the VPX plugin.
+
+## Plugin and runtime downloads
+
+For manual VPX setup, use `kiki-vpx-plugin-<tag>-<platform>.<ext>` and copy
+the whole `kiki` folder into VPX's `plugins` directory. It includes the runtime.
+For another host, use `kiki-runtime-<tag>-<platform>.<ext>`. Linux uses
+`.tar.gz`, Windows and macOS use `.zip`. The runtime and any bundled
+graphics libraries are in `kiki/`. The top-level `BUILD.txt` names
+the runtime revision and host ABI. Check the release assets for available
+platforms (`windows-x64`, `linux-x64`, `macos-x64`, `macos-arm64`).
 
 ## Play a table
 
@@ -73,46 +88,67 @@ For setup, porting and troubleshooting examples, browse the
 
 ## Build locally
 
-Run `bash build.sh --local` from the root of this repository. It builds
-the runtime, runs its tests and stages the host SDK in `build/local/sdk/`.
-It does not install anything.
+Install the tools for your platform, then run the same two commands on
+Windows, Linux or macOS from the folder where you want the projects.
 
-- **Windows x64** — In MSYS2 UCRT64, install the tools below, then run
-  `bash build.sh --local` in the same shell.
-  ```bash
-  pacman -S --needed git curl tar bzip2 make perl mingw-w64-ucrt-x86_64-{gcc,nasm,cmake,python,ninja}
-  ```
-- **Linux x64** — On Ubuntu 24.04, install the packages below and run
-  `bash build.sh --local`.
-  ```bash
-  sudo apt install build-essential cmake ninja-build git ca-certificates python3 pkg-config bzip2 curl nasm libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri
-  ```
-
-The VPX plugin and Gadget both build against the staged SDK. To build
-the plugin, put `kiki` and `kiki-vpx-plugin` side by side and run these
-commands from their parent folder. The first command stages the SDK.
-You can skip it if you just built the runtime above.
+**Windows x64** — Install [MSYS2](https://www.msys2.org/) and open **MSYS2 UCRT64**.
+[Update MSYS2](https://www.msys2.org/docs/updating/) with `pacman -Syu`.
+If it closes the terminal, reopen UCRT64 and repeat the update.
 
 ```bash
-bash kiki/build.sh --local
-bash kiki-vpx-plugin/build.sh --local --sdk "$PWD/kiki/build/local/sdk"
+pacman -S --needed git curl tar bzip2 make perl mingw-w64-ucrt-x86_64-{gcc,nasm,cmake,python,ninja}
 ```
 
-The plugin output is in `kiki-vpx-plugin/build/local/stage/`. On Windows,
-put `kiki-gadget` alongside `kiki` and run the following command from the
-same parent folder to build Gadget.
+**Ubuntu 24.04 x64**
 
 ```bash
-bash kiki-gadget/build.sh --local --sdk "$PWD/kiki/build/local/sdk"
+sudo apt update
+sudo apt install build-essential cmake ninja-build git ca-certificates python3 pkg-config bzip2 curl nasm \
+  libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libglu1-mesa-dev \
+  libx11-dev libxft-dev libxext-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev \
+  libpango1.0-dev libssl-dev libcurl4-openssl-dev libarchive-dev libwebkit2gtk-4.1-dev libasound2-dev
 ```
 
-Without `--local`, `build.sh` requires a clean official checkout and writes
-the release candidate to `build/runtime/` and `build/sdk/`. For a plugin
-candidate, set `PROJECT_HOME` to the [runtime revision](tools/RELEASE.md#check-an-existing-windows-build-locally)
-of the approved checkout. The plugin checks that the SDK matches that
-revision. A documentation change alone doesn't change the runtime revision.
-[`release.lock.json`](release.lock.json) lists the plugin and Gadget commits
-for the release.
+**macOS Intel or Apple Silicon** — Install the Xcode command line tools
+with `xcode-select --install`, then use [Homebrew](https://brew.sh/).
+
+```bash
+brew install cmake ninja nasm openssl@3 python
+```
+
+### Get the source and build
+
+```bash
+git clone https://github.com/Kiki-pinball/kiki.git
+bash kiki/develop.sh
+```
+
+The script clones missing `kiki-vpx-plugin` and `kiki-gadget` siblings from
+`main`. It builds the current files, including uncommitted edits, and runs
+the local tests. It leaves existing checkouts on their current branches and
+doesn't install anything. Use `bash kiki/develop.sh --sources-only` to
+fetch missing projects without building.
+
+| Output | Directory |
+| --- | --- |
+| Runtime and SDK | `kiki/build/local/sdk/` |
+| VPX plugin | `kiki-vpx-plugin/build/local/stage/` |
+| Windows Gadget | `kiki-gadget/build/local/package/` |
+| Linux and macOS Gadget Lite | `kiki-gadget/build/local/lite/` |
+
+Rerun `bash kiki/develop.sh` after editing. To update all three checkouts
+from their tracked branches first, run this from their parent folder.
+
+```bash
+for repo in kiki kiki-vpx-plugin kiki-gadget; do git -C "$repo" pull --ff-only || break; done
+```
+
+For the runtime alone, run `bash kiki/build.sh --local`. The combined build
+records the three Git revisions and marks modified checkouts in
+`kiki/build/local/BUILD.txt`. It doesn't save the edits themselves.
+[Release preparation](tools/RELEASE.md#release-a-version) records exact host
+commits in [release.lock.json](release.lock.json). Development ignores those
+release pins. Third-party dependencies stay at the versions the project selects.
 
 On x86-64, the runtime uses Dynarmic to execute the game's 32-bit ARM code.
 
@@ -120,7 +156,8 @@ On x86-64, the runtime uses Dynarmic to execute the game's 32-bit ARM code.
 
 The runtime and VPX topper use the same static FFmpeg build. Players need
 no extra downloads. Each Windows release links the exact project commits and provides
-`Kiki-Dependencies.zip` with matching dependency sources, Windows relink kits and
+a [versioned source archive](https://github.com/Kiki-pinball/kiki/releases/tag/developer-files)
+with matching dependency sources, Windows relink kits and
 [rebuild instructions](tools/REBUILD.md). Keep those commits publicly available
 for as long as the binaries are offered.
 

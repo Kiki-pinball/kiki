@@ -3,6 +3,8 @@
 You can help by reproducing a problem, correcting a setup step or testing a
 change on a different cabinet. Start with the smallest example you can share.
 
+[Install the tools and build the public projects](README.md#build-locally).
+
 ## Commit identity across Kiki-pinball
 
 Maintainers use **Kiki Project** as both author and committer for project work
