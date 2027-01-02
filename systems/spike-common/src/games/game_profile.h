@@ -601,7 +601,7 @@ typedef struct {
  * Each instruction word is checked before installing the observer. Frame
  * adjustment and saved-LR offset must match -36/+32 on ARM32. */
 typedef struct {
-    const char *game_sha256;        /* SPIKE 3 startup observation only. */
+    const char *game_sha256;        /* Used only for startup observation. */
     uintptr_t initialization_entry_va;
     uint32_t initialization_entry_instruction;
     uintptr_t node_initialization_entry_va;
