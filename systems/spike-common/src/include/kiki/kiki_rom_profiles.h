@@ -57,7 +57,8 @@ public:
         std::error_code ec;
         const auto time = std::filesystem::last_write_time(rom, ec);
         if (ec) return;
-        stamp = std::to_string(time.time_since_epoch().count());
+        // libc++ can use a wider file clock than std::to_string supports.
+        stamp = std::to_string(static_cast<long long>(time.time_since_epoch().count()));
         section = "[" + utf8(rom.filename()) + "]";
         if (section.find_first_of("\r\n") != std::string::npos) return;
         file = rom.parent_path() / "kiki-profiles.ini";
